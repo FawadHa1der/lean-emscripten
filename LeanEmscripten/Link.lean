@@ -30,6 +30,7 @@ import LeanEmscripten.Js.Manipulation
 import LeanEmscripten.Js.Jsifier
 import LeanEmscripten.Js.Optimizer
 import LeanEmscripten.Tools.FilePackager
+import LeanEmscripten.Tools.WasmSourceMap
 
 namespace LeanEmscripten
 
@@ -226,7 +227,9 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
     IO.FS.writeBinFile dwarfPath encoded
     let stripped := (Wasm.stripDebugSectionsRaw encoded).toOption.getD encoded
     let url := if sepDwarfUrl.isEmpty then pathBasename dwarfPath.toString else sepDwarfUrl
-    let withExt := (Wasm.replaceOrAppendCustomSectionRaw stripped "external_debug_info" (Wasm.encodeExternalDebugInfoSection url)).toOption.getD stripped
+    let urlBytes := url.toUTF8
+    let payload := Encoding.encodeUleb urlBytes.size ++ urlBytes
+    let withExt := (Wasm.replaceOrAppendCustomSectionRaw stripped "external_debug_info" payload).toOption.getD stripped
     IO.FS.writeBinFile wasmTarget withExt
   else
     -- 6. Split instrumentation (`--split-module` / `SPLIT_MODULE`)
@@ -409,6 +412,12 @@ def runLink (cfg : Config) (cache : Cache) (tf : TempFiles) (s0 : SettingsManage
     else none
   let (sAfter, md, _fwd) ← runEmscript cfg cache s tempWasm wasmTarget jsTarget userRequestedExports true sourceMapUrl
   s := sAfter
+
+  -- Phase 6b: Pure Lean Source Map v3 generation when `-gsource-map` is enabled!
+  if s.getBool "GENERATE_SOURCE_MAP" && (← isRegularFile wasmTarget) then
+    let (srcs, ents) ← Tools.extractDwarfMappings cfg wasmTarget
+    let mapJson ← Tools.buildSourceMapV3Json srcs ents (s.getInt "GENERATE_SOURCE_MAP" >= 2)
+    IO.FS.writeFile (wasmTarget.toString ++ ".map") mapJson
 
   -- Phase 7: Emit TypeScript `.d.ts` if requested (`--emit-tsd`)
   if !opts.emitTsd.isEmpty then

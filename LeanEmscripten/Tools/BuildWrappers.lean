@@ -1,0 +1,86 @@
+import LeanEmscripten.Utils
+import LeanEmscripten.Config
+import LeanEmscripten.Process
+import LeanEmscripten.Cache
+import LeanEmscripten.Building
+
+namespace LeanEmscripten.Tools
+
+/-- Locate our `bin/` directory containing the Lean `emcc`/`em++`/`emar` wrappers. -/
+private def detectLeanBinDir : IO System.FilePath := do
+  if let some envDir ← IO.getEnv "LEAN_EMSCRIPTEN_BIN" then
+    if !envDir.isEmpty then return System.FilePath.mk envDir
+  let app ← IO.appPath
+  -- Binary lives at `<repo>/.lake/build/bin/lean-emscripten`; wrappers live at `<repo>/bin`
+  if let some p1 := app.parent then
+    if let some p2 := p1.parent then
+      if let some p3 := p2.parent then
+        if let some repoRoot := p3.parent then
+          let cand := repoRoot / "bin"
+          if ← (cand / "emcc").pathExists then return cand
+  let cwd ← IO.currentDir
+  if ← (cwd / "bin" / "emcc").pathExists then return cwd / "bin"
+  return app.parent.getD (System.FilePath.mk ".")
+
+/--
+`emconfigure` — run a `./configure` script with Emscripten cross-compilation environment
+(`CC`, `CXX`, `AR`, `RANLIB`, `NM`, `PKG_CONFIG_LIBDIR`, `EMMAKEN_JUST_CONFIGURE=1`).
+-/
+def runEmconfigure (cfg : Config) (args : Array String) : IO UInt32 := do
+  if args.isEmpty then
+    IO.eprintln "emconfigure: error: no command specified (usage: emconfigure ./configure [args...])"
+    return 1
+  let cache ← Cache.create cfg
+  let binDir ← detectLeanBinDir
+  let baseEnv ← getBuildingEnv cfg cache binDir
+  let env := baseEnv.push ("EMMAKEN_JUST_CONFIGURE", some "1")
+  let cmd := args[0]!
+  let rest := args.extract 1 args.size
+  execProcess cfg cmd rest none env
+
+/--
+`emmake` — run `make` (or ninja/scons) with Emscripten cross-compilation environment (`emmake.py`).
+-/
+def runEmmake (cfg : Config) (args : Array String) : IO UInt32 := do
+  if args.isEmpty then
+    IO.eprintln "emmake: error: no command specified (usage: emmake make [args...])"
+    return 1
+  let cache ← Cache.create cfg
+  let binDir ← detectLeanBinDir
+  let env ← getBuildingEnv cfg cache binDir
+  let cmd := args[0]!
+  let rest := args.extract 1 args.size
+  execProcess cfg cmd rest none env
+
+/--
+`emcmake` — run `cmake` with `-DCMAKE_TOOLCHAIN_FILE=.../Emscripten.cmake` and
+`-DCMAKE_CROSSCOMPILING_EMULATOR=<node>` plus Emscripten environment (`emcmake.py`).
+-/
+def runEmcmake (cfg : Config) (args : Array String) : IO UInt32 := do
+  if args.isEmpty then
+    IO.eprintln "emcmake: error: no command specified (usage: emcmake cmake [args...])"
+    return 1
+  let cache ← Cache.create cfg
+  let binDir ← detectLeanBinDir
+  let env ← getBuildingEnv cfg cache binDir
+  let cmd := args[0]!
+  let rest := args.extract 1 args.size
+  let toolchainFile := cfg.pathFromRoot "cmake/Modules/Platform/Emscripten.cmake"
+  let nodeExe := cfg.nodeJs[0]?.getD "node"
+  let mut cmakeArgs : Array String := #[]
+  if !rest.any (·.startsWith "-DCMAKE_TOOLCHAIN_FILE=") then
+    cmakeArgs := cmakeArgs.push s!"-DCMAKE_TOOLCHAIN_FILE={toolchainFile}"
+  if !rest.any (·.startsWith "-DCMAKE_CROSSCOMPILING_EMULATOR=") then
+    cmakeArgs := cmakeArgs.push s!"-DCMAKE_CROSSCOMPILING_EMULATOR={nodeExe}"
+  if !rest.any (·.startsWith "-DCMAKE_C_COMPILER=") then
+    cmakeArgs := cmakeArgs.push s!"-DCMAKE_C_COMPILER={(binDir / "emcc").toString}"
+  if !rest.any (·.startsWith "-DCMAKE_CXX_COMPILER=") then
+    cmakeArgs := cmakeArgs.push s!"-DCMAKE_CXX_COMPILER={(binDir / "em++").toString}"
+  if !rest.any (·.startsWith "-DCMAKE_AR=") then
+    cmakeArgs := cmakeArgs.push s!"-DCMAKE_AR={(binDir / "emar").toString}"
+  if !rest.any (·.startsWith "-DCMAKE_RANLIB=") then
+    cmakeArgs := cmakeArgs.push s!"-DCMAKE_RANLIB={(binDir / "emranlib").toString}"
+  cmakeArgs := cmakeArgs ++ rest
+  execProcess cfg cmd cmakeArgs none env
+
+end LeanEmscripten.Tools

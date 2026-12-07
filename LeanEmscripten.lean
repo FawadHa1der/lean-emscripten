@@ -41,6 +41,14 @@ import LeanEmscripten.Ports
 import LeanEmscripten.Compile
 import LeanEmscripten.Building
 import LeanEmscripten.Tools.FilePackager
+import LeanEmscripten.Tools.Binutils
+import LeanEmscripten.Tools.BuildWrappers
+import LeanEmscripten.Tools.Embuilder
+import LeanEmscripten.Tools.WasmSourceMap
+import LeanEmscripten.Tools.EmSymbolizer
+import LeanEmscripten.Tools.WebIdlBinder
+import LeanEmscripten.Tools.Emrun
+import LeanEmscripten.Tools.Profiler
 import LeanEmscripten.Emscript
 import LeanEmscripten.Link
 import LeanEmscripten.Driver.Emcc
