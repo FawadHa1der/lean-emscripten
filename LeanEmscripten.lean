@@ -14,3 +14,13 @@ import LeanEmscripten.Process
 import LeanEmscripten.Settings
 import LeanEmscripten.FeatureMatrix
 import LeanEmscripten.Cmdline
+import LeanEmscripten.Wasm.Types
+import LeanEmscripten.Wasm.Parser
+import LeanEmscripten.Wasm.Encoder
+import LeanEmscripten.Wasm.Metadata
+import LeanEmscripten.Wasm.Finalize
+import LeanEmscripten.Wasm.MetaDce
+import LeanEmscripten.Wasm.Optimize
+import LeanEmscripten.Wasm.CtorEval
+import LeanEmscripten.Wasm.Wasm2Js
+import LeanEmscripten.Wasm.Split

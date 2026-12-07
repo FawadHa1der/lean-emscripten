@@ -139,11 +139,161 @@ def testSettingsAndCmdline (r : TestRunner) : IO Unit := do
   | .ok v => r.checkEq "externalDict INITIAL_MEMORY" v.compress (toString (32 * 1024 * 1024))
   | .error e => r.check "externalDict has INITIAL_MEMORY" false e
 
+def validateWasmBytes (bytes : ByteArray) : IO Bool := do
+  let tmp ← IO.FS.createTempDir
+  try
+    let p := tmp / "check.wasm"
+    IO.FS.writeBinFile p bytes
+    let out ← IO.Process.output { cmd := "wasm-validate", args := #[p.toString] }
+    return out.exitCode == 0
+  finally
+    removeRecursive tmp
+
+def testWasmEngine (r : TestRunner) : IO Unit := do
+  -- 1. Build a rich hand-crafted Wasm module with i64 export, dead function, constant folding, ctor, and table
+  let mod0 : Wasm.WasmModule := {
+    types := #[
+      { params := #[.i32, .i32], results := #[.i32] },  -- 0: (i32, i32) -> i32
+      { params := #[.i64, .i64], results := #[.i64] },  -- 1: (i64, i64) -> i64
+      { params := #[], results := #[] }                 -- 2: () -> ()
+    ]
+    funcTypes := #[0, 1, 2, 0]
+    tables := #[{ elemType := .funcref, limits := { flags := 0, initial := 2 } }]
+    memories := #[{ flags := 0, initial := 1 }]
+    globals := #[
+      { valType := .i32, mutable := true, init := #[.i32Const 1024, .simple 0x0b] },
+      { valType := .i32, mutable := true, init := #[.i32Const 999, .simple 0x0b] } -- dead global
+    ]
+    exports := #[
+      { name := "memory", kind := .memory, index := 0 },
+      { name := "add32", kind := .func, index := 0 },
+      { name := "add64", kind := .func, index := 1 },
+      { name := "__wasm_call_ctors", kind := .func, index := 2 },
+      { name := "dead_fn", kind := .func, index := 3 }
+    ]
+    elements := #[.activeFuncs #[.i32Const 1, .simple 0x0b] #[0, 1]]
+    codes := #[
+      -- 0: add32(a, b) = (a + b) + (3 + 4) + nop
+      { locals := #[], instrs := #[.localGet 0, .localGet 1, .simple 0x6a, .simple 0x01, .i32Const 3, .i32Const 4, .simple 0x6a, .simple 0x6a, .simple 0x0b] },
+      -- 1: add64(a, b) = a + b
+      { locals := #[], instrs := #[.localGet 0, .localGet 1, .simple 0x7c, .simple 0x0b] },
+      -- 2: __wasm_call_ctors: stores 42 at addr 16 and sets global 0 to 2048
+      { locals := #[], instrs := #[.i32Const 16, .i32Const 42, .memOp 0x36 { align := 2, offset := 0 }, .i32Const 2048, .globalSet 0, .simple 0x0b] },
+      -- 3: dead_fn
+      { locals := #[], instrs := #[.globalGet 1, .simple 0x0b] }
+    ]
+    datas := #[{ flags := 0, memIdx := 0, offsetExpr := some #[.i32Const 0, .simple 0x0b], data := ByteArray.mk #[0, 0, 1, 2, 0, 0] }]
+  }
+
+  let enc0 := Wasm.encodeModule mod0
+  r.check "wasm encode valid (wasm-validate)" (← validateWasmBytes enc0)
+
+  -- Round-trip parse -> encode
+  match Wasm.parseModule enc0 with
+  | .error e => r.check "wasm parseModule roundtrip" false e
+  | .ok parsed =>
+    r.checkEq "parsed types count" parsed.types.size 3
+    r.checkEq "parsed exports count" parsed.exports.size 5
+    r.check "wasm re-encode valid" (← validateWasmBytes (Wasm.encodeModule parsed))
+
+    -- 2. Test Finalize (i64 legalization + dynCalls + sourceMappingURL)
+    let fin := Wasm.finalizeWasmModule parsed {
+      bigint := false, dyncallsAll := true, sourceMapUrl := some "test.wasm.map"
+    }
+    r.check "wasm finalize valid" (← validateWasmBytes (Wasm.encodeModule fin))
+    r.check "finalize added dynCall_jjj" ((fin.getExport? "dynCall_jjj").isSome)
+    r.check "finalize attached sourceMappingURL" (Wasm.parseSourceMappingURL fin == some "test.wasm.map")
+    match fin.getExport? "add64" with
+    | some e =>
+      match fin.getFunctionType? e.index with
+      | some ft => r.checkEq "legalized add64 takes 4 i32s" ft.params.size 4
+      | none => r.check "legalized add64 type" false
+    | none => r.check "add64 export" false
+
+    -- 3. Test MetaDCE (keep only add32, prune dead_fn and dead global)
+    let dceGraph : Array Wasm.DceGraphNode := #[
+      { name := "root_add32", root := true, reaches := #["exp_add32"] },
+      { name := "exp_add32", «export» := some "add32" },
+      { name := "exp_dead", «export» := some "dead_fn" }
+    ]
+    let dceRes := Wasm.runMetaDce parsed dceGraph
+    r.check "metadce output valid" (← validateWasmBytes (Wasm.encodeModule dceRes.wasmModule))
+    r.check "metadce reported exp_dead unused" (dceRes.unusedNodes.contains "exp_dead")
+    r.check "metadce pruned dead_fn export" ((dceRes.wasmModule.getExport? "dead_fn").isNone)
+    r.check "metadce reduced func count" (dceRes.wasmModule.codes.size < parsed.codes.size)
+
+    -- 4. Test Optimize (constant fold 3+4 -> 7, zero-filled memory trim, minify imports/exports)
+    let (optMod, minMap) := Wasm.optimizeWasmModule parsed {
+      optLevel := 2, zeroFilledMemory := true, minifyExports := true
+    }
+    r.check "wasm-opt output valid" (← validateWasmBytes (Wasm.encodeModule optMod))
+    r.check "wasm-opt folded 3+4=7" (optMod.codes[0]!.instrs.any fun ins => match ins with | .i32Const 7 => true | _ => false)
+    r.checkEq "zero-filled-memory trimmed data len" optMod.datas[0]!.data.size 2
+    r.checkEq "minifyExports renamed 5 exports" minMap.exports.size 5
+
+    -- 5. Test Asyncify pass
+    let (asyncMod, _) := Wasm.optimizeWasmModule parsed { asyncify := true }
+    r.check "asyncify output valid" (← validateWasmBytes (Wasm.encodeModule asyncMod))
+    r.check "asyncify exported start_unwind" ((asyncMod.getExport? "asyncify_start_unwind").isSome)
+
+    -- 6. Test CtorEval pass
+    let ctorRes := Wasm.evalCtors parsed #["__wasm_call_ctors"]
+    r.check "ctor-eval output valid" (← validateWasmBytes (Wasm.encodeModule ctorRes.wasmModule))
+    r.check "ctor-eval succeeded on __wasm_call_ctors" (ctorRes.succeededCtors.contains "__wasm_call_ctors")
+    r.check "ctor-eval updated global 0 to 2048" (Wasm.evalConstExpr ctorRes.wasmModule.globals[0]!.init == some 2048)
+
+    -- 7. Test Split --instrument
+    let splitMod := Wasm.instrumentForSplit parsed
+    r.check "wasm-split --instrument valid" (← validateWasmBytes (Wasm.encodeModule splitMod))
+    r.check "wasm-split exported __write_profile" ((splitMod.getExport? "__write_profile").isSome)
+
+    -- 8. Test Wasm2Js compilation & real Node.js execution!
+    let jsCode := Wasm.compileWasm2Js parsed
+    let cfg ← Config.load
+    let nodeExe := cfg.nodeJs[0]?.getD "node"
+    let driver := jsCode ++ "\nconst ex = __wasm2jsInstantiate__({}); console.log(ex.add32(10, 25), ex.add64(100n, 23n).toString());\n"
+    let nodeRes ← IO.Process.output { cmd := nodeExe, args := #["-e", driver] }
+    r.checkEq "wasm2js node exit 0" nodeRes.exitCode 0
+    r.checkEq "wasm2js computed add32(10,25)=42 & add64=123" (strTrim nodeRes.stdout) "42 123"
+
+  -- 9. Real LLVM-compiled Wasm binary decode -> encode -> wasm-validate + Metadata test!
+  let cfg ← Config.load
+  let tmp ← IO.FS.createTempDir
+  try
+    let cFile := tmp / "real.c"
+    let oFile := tmp / "real.o"
+    let wFile := tmp / "real.wasm"
+    IO.FS.writeFile cFile "int sq(int x) { return x * x; }\nint main(int argc, char** argv) { return sq(argc + 5); }\n"
+    let cOut ← IO.Process.output {
+      cmd := cfg.clangTool false
+      args := #["-target", "wasm32-unknown-emscripten", "-O2", "-c", cFile.toString, "-o", oFile.toString]
+    }
+    r.checkEq "clang compile real.c" cOut.exitCode 0
+    let lOut ← IO.Process.output {
+      cmd := cfg.llvmTool "wasm-ld"
+      args := #["--no-entry", "--export=__main_argc_argv", "--export=sq", oFile.toString, "-o", wFile.toString]
+    }
+    r.checkEq "wasm-ld link real.wasm" lOut.exitCode 0
+    if lOut.exitCode == 0 then
+      let rawBytes ← IO.FS.readBinFile wFile
+      match Wasm.parseModule rawBytes with
+      | .error e => r.check "parse real LLVM wasm" false e
+      | .ok realMod =>
+        let reEnc := Wasm.encodeModule realMod
+        r.check "re-encoded real LLVM wasm passes wasm-validate" (← validateWasmBytes reEnc)
+        let md := Wasm.extractMetadata realMod
+        r.check "real wasm metadata sees __main_argc_argv export" (md.functionExports.contains "__main_argc_argv")
+        r.check "real wasm metadata sees sq export" (md.functionExports.contains "sq")
+        r.check "real wasm mainReadsParams true" md.mainReadsParams
+  finally
+    removeRecursive tmp
+
 def main : IO UInt32 := do
   let r : TestRunner := { passed := ← IO.mkRef 0, failed := ← IO.mkRef 0 }
   testEncodings r
   testUtilsAndConfig r
   testSettingsAndCmdline r
+  testWasmEngine r
   let p ← r.passed.get
   let f ← r.failed.get
   IO.println s!"LeanEmscripten tests: {p} passed, {f} failed"
