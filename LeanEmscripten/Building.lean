@@ -213,6 +213,18 @@ def buildWasmLdFlags (cfg : Config) (cache : Cache) (s : SettingsManager) (opts 
         let (fl', ex') := addExport ehSym false flags exported
         flags := fl'; exported := ex'
 
+  -- SAFE_HEAP JS runtime (`SAFE_HEAP_INDEX`) calls `_sbrk(0)` and `_emscripten_stack_get_base()`
+  if s.getBool "SAFE_HEAP" then
+    for shSym in #["sbrk", "emscripten_stack_get_base"] do
+      let (fl', ex') := addExport shSym false flags exported
+      flags := fl'; exported := ex'
+
+  -- ASan JS runtime (`_asan_js_check_index`) calls `___asan_loadN` / `___asan_storeN`
+  if s.getBool "USE_ASAN" then
+    for asanSym in #["__asan_loadN", "__asan_storeN"] do
+      let (fl', ex') := addExport asanSym false flags exported
+      flags := fl'; exported := ex'
+
   -- Export `EXPORT_IF_DEFINED` and `REQUIRED_EXPORTS` from `settings_internal.js`
   -- (includes `__start_em_asm`, `__stop_em_asm`, `__start_em_js`, `__stop_em_js`,
   --  `__start_em_lib_deps`, `__stop_em_lib_deps`, `__start_em_embind`, `__stop_em_embind`)
@@ -246,7 +258,8 @@ def buildWasmLdFlags (cfg : Config) (cache : Cache) (s : SettingsManager) (opts 
   -- Debug info stripping when -g0
   let debugLv := s.getInt "DEBUG_LEVEL"
   let hasSourceMap := s.getBool "GENERATE_SOURCE_MAP"
-  let hasSepDwarf := !(s.getStr "SEPARATE_DWARF").isEmpty
+  let sepDwarfRaw := s.getStr "SEPARATE_DWARF"
+  let hasSepDwarf := !sepDwarfRaw.isEmpty && sepDwarfRaw != "0" && sepDwarfRaw != "false"
   if debugLv == 0 && !hasSourceMap && !hasSepDwarf then
     flags := flags.push "--strip-debug"
 

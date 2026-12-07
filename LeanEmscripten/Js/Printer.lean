@@ -91,13 +91,25 @@ partial def printExpr (e : JsExpr) (minify : Bool := false) : String :=
     let sep := if minify then "," else ", "
     "(" ++ sep.intercalate (exprs.toList.map fun x => printExpr x minify) ++ ")"
   | .member obj prop opt =>
-    s!"{printExpr obj minify}{if opt then "?." else "."}{prop}"
+    let oStr := match obj with
+      | .funcExpr .. | .arrowExpr .. | .num .. | .unary .. | .awaitExpr .. => s!"({printExpr obj minify})"
+      | _ => printExpr obj minify
+    s!"{oStr}{if opt then "?." else "."}{prop}"
   | .index obj idx opt =>
-    s!"{printExpr obj minify}{if opt then "?.[" else "["}{printExpr idx minify}]"
+    let oStr := match obj with
+      | .funcExpr .. | .arrowExpr .. | .unary .. | .awaitExpr .. => s!"({printExpr obj minify})"
+      | _ => printExpr obj minify
+    s!"{oStr}{if opt then "?.[" else "["}{printExpr idx minify}]"
   | .call callee args opt =>
-    s!"{printExpr callee minify}{if opt then "?.(" else "("}{printArgs args minify})"
+    let cStr := match callee with
+      | .funcExpr .. | .arrowExpr .. | .unary .. | .awaitExpr .. => s!"({printExpr callee minify})"
+      | _ => printExpr callee minify
+    s!"{cStr}{if opt then "?.(" else "("}{printArgs args minify})"
   | .newExpr callee args =>
-    s!"new {printExpr callee minify}({printArgs args minify})"
+    let cStr := match callee with
+      | .funcExpr .. | .arrowExpr .. | .call .. => s!"({printExpr callee minify})"
+      | _ => printExpr callee minify
+    s!"new {cStr}({printArgs args minify})"
   | .funcExpr nmOpt params body isAsync _ =>
     let hdr := (if isAsync then "async " else "") ++ "function" ++
       (match nmOpt with | some nm => " " ++ nm | none => "") ++
@@ -107,7 +119,11 @@ partial def printExpr (e : JsExpr) (minify : Bool := false) : String :=
   | .arrowExpr params body isAsync _ =>
     let hdr := (if isAsync then "async " else "") ++ s!"({printParams params minify}){sp}=>{sp}"
     match body with
-    | .inl ex => hdr ++ printExpr ex minify
+    | .inl ex =>
+      let eStr := match ex with
+        | .object .. => s!"({printExpr ex minify})"
+        | _ => printExpr ex minify
+      hdr ++ eStr
     | .inr bs => hdr ++ "{" ++ (if minify then "" else "\n") ++ printStmts bs minify ++ "}"
   | .awaitExpr arg => s!"await {printExpr arg minify}"
   | .rawJs code => code
@@ -117,7 +133,12 @@ partial def printStmt (s : JsStmt) (minify : Bool := false) : String :=
   let nl := if minify then "" else "\n"
   match s with
   | .empty => ""
-  | .exprStmt e => printExpr e minify ++ ";"
+  | .exprStmt e =>
+    let s := printExpr e minify
+    if s.startsWith "function" || s.startsWith "async function" || s.startsWith "{" then
+      s!"({s});"
+    else
+      s ++ ";"
   | .block stmts => "{" ++ nl ++ printStmts stmts minify ++ "}"
   | .varDecl kind decls =>
     let sep := if minify then "," else ", "

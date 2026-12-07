@@ -165,8 +165,17 @@ def getRequestedPorts (s : SettingsManager) (usePorts : Array String) : Array Po
       reqs := r'; seen := s'
   return reqs
 
+/-- Lookup a port spec in the official catalog, or synthesize one for an `EMCC_LOCAL_PORTS` custom port. -/
+def lookupPortSpec (nm : String) (localPorts : Std.HashMap String System.FilePath := {}) : Option PortSpec :=
+  match portsByName.get? nm with
+  | some sp => some sp
+  | none =>
+    if localPorts.contains nm then
+      some { name := nm, description := s!"local port ({nm})", libName := s!"lib{nm}.a" }
+    else none
+
 /-- Topologically resolve all transitive port dependencies (dependencies before dependents). -/
-def resolvePortOrder (reqs : Array PortRequest) : Array PortSpec := Id.run do
+def resolvePortOrder (reqs : Array PortRequest) (localPorts : Std.HashMap String System.FilePath := {}) : Array PortSpec := Id.run do
   let mut visited : Std.HashSet String := {}
   let mut out : Array PortSpec := #[]
   let mut stack : Array (String × Bool) := reqs.reverse.map fun r => (r.name, false)
@@ -174,13 +183,13 @@ def resolvePortOrder (reqs : Array PortRequest) : Array PortSpec := Id.run do
     let (nm, isPost) := stack.back!
     stack := stack.pop
     if isPost then
-      if let some sp := portsByName.get? nm then
+      if let some sp := lookupPortSpec nm localPorts then
         if !out.any (fun p => p.name == nm) then
           out := out.push sp
     else if !visited.contains nm then
       visited := visited.insert nm
       stack := stack.push (nm, true)
-      if let some sp := portsByName.get? nm then
+      if let some sp := lookupPortSpec nm localPorts then
         for d in sp.deps.reverse do
           if !visited.contains d then
             stack := stack.push (d, false)
@@ -212,6 +221,115 @@ def retrievePort (cfg : Config) (cache : Cache) (spec : PortSpec) : IO System.Fi
     checkCall cfg "tar" #["-xzf", archivePath.toString, "-C", portDir.toString, "--strip-components=1"]
   return portDir
 
+/-- Recursively copy public header files (`*.h`, `*.hpp`) from `srcDir` into `dstDir`. -/
+private partial def copyPortHeaders (srcDir dstDir : System.FilePath) : IO Unit := do
+  if !(← srcDir.isDir) then return
+  safeEnsureDirs dstDir
+  for entry in (← srcDir.readDir) do
+    let nm := entry.fileName
+    if nm.startsWith "." || nm == "test" || nm == "tests" || nm == "examples" || nm == "doc" then
+      continue
+    if ← entry.path.isDir then
+      copyPortHeaders entry.path (dstDir / nm)
+    else if nm.endsWith ".h" || nm.endsWith ".hpp" || nm.endsWith ".hh" then
+      copyFile entry.path (dstDir / nm)
+
+/-- Recursively collect C/C++ source files for a port (skipping test/example/doc trees). -/
+private partial def collectPortSources (dir : System.FilePath) : IO (Array System.FilePath) := do
+  if !(← dir.isDir) then return #[]
+  let mut out : Array System.FilePath := #[]
+  let entries := (← dir.readDir).qsort fun a b => a.fileName < b.fileName
+  for entry in entries do
+    let nm := entry.fileName
+    if nm.startsWith "." || nm == "test" || nm == "tests" || nm == "example" || nm == "examples" ||
+       nm == "bench" || nm == "benchmark" || nm == "demo" || nm == "contrib" || nm == "doc" || nm == "docs" then
+      continue
+    if ← entry.path.isDir then
+      out := out ++ (← collectPortSources entry.path)
+    else if nm.endsWith ".c" || nm.endsWith ".cc" || nm.endsWith ".cpp" || nm.endsWith ".cxx" then
+      out := out.push entry.path
+  return out
+
+/-- Install headers from a port directory into `<cache>/sysroot/include/<port>` (and top-level `include/`). -/
+def installPortHeaders (cache : Cache) (spec : PortSpec) (portDir : System.FilePath) : IO Unit := do
+  let incSub := portDir / "include"
+  let srcRoot := if ← incSub.isDir then incSub else portDir
+  let dstNamed := cache.getIncludeDir / spec.name
+  copyPortHeaders srcRoot dstNamed
+  -- Also copy top-level headers into `<sysroot>/include` so `#include <foo.h>` works directly
+  if ← srcRoot.isDir then
+    safeEnsureDirs cache.getIncludeDir
+    for entry in (← srcRoot.readDir) do
+      let nm := entry.fileName
+      if !(← entry.path.isDir) && (nm.endsWith ".h" || nm.endsWith ".hpp") then
+        copyFile entry.path (cache.getIncludeDir / nm)
+
+/--
+Build a port's static archive (`lib<port>.a`) from source (via `EMCC_LOCAL_PORTS` or `<cache>/ports/<name>`)
+using ONLY LLVM `clang`/`clang++` + `llvm-ar` (100% Pure Lean, zero Python!).
+-/
+def buildPort (cfg : Config) (cache : Cache) (s : SettingsManager) (opts : EmccOptions)
+    (spec : PortSpec) (force : Bool := false) : IO (Option System.FilePath) := do
+  let portDir ← retrievePort cfg cache spec
+  installPortHeaders cache spec portDir
+  if spec.headerOnly || spec.libName.isEmpty then
+    return none
+
+  let libPath := cache.getLibName s opts spec.libName
+  if !force && (← isRegularFile libPath) then
+    return some libPath
+
+  cache.lock.withLock do
+    if !force && (← isRegularFile libPath) then
+      return some libPath
+    let srcSub := portDir / "src"
+    let srcRoot := if ← srcSub.isDir then srcSub else portDir
+    let srcs ← collectPortSources srcRoot
+    if srcs.isEmpty then
+      return none
+
+    let buildDir := cache.rootDir / "ports-builds" / spec.name
+    safeEnsureDirs buildDir
+    safeEnsureDirs (System.FilePath.mk (pathDirname libPath.toString))
+
+    let triple := if s.getBool "MEMORY64" then "wasm64-unknown-emscripten" else "wasm32-unknown-emscripten"
+    let mut commonFlags : Array String := #[
+      "-target", triple,
+      s!"--sysroot={cache.rootDir / "sysroot"}",
+      "-O2",
+      "-Wno-unused-command-line-argument",
+      "-I" ++ portDir.toString,
+      "-I" ++ (portDir / "include").toString,
+      "-I" ++ (cache.getIncludeDir / spec.name).toString,
+      "-I" ++ cache.getIncludeDir.toString
+    ]
+    if s.getBool "RELOCATABLE" then
+      commonFlags := commonFlags ++ #["-fPIC", "-fvisibility=default"]
+    if s.getBool "SHARED_MEMORY" then
+      commonFlags := commonFlags ++ #["-pthread", "-matomics", "-mbulk-memory"]
+    if let some lto := opts.lto then
+      commonFlags := commonFlags.push (if lto == "thin" then "-flto=thin" else "-flto")
+
+    let mut objs : Array String := #[]
+    for idx in [:srcs.size] do
+      let src := srcs[idx]!
+      let isCxx := src.toString.endsWith ".cpp" || src.toString.endsWith ".cc" || src.toString.endsWith ".cxx"
+      let objPath := buildDir / s!"{idx}_{unsuffixedBasename src.toString}.o"
+      let compiler := cfg.clangTool isCxx
+      let mut cmd := commonFlags
+      if isCxx then
+        cmd := cmd ++ #[
+          "-I" ++ (cache.getIncludeDir / "c++" / "v1").toString,
+          "-fno-exceptions"
+        ]
+      cmd := cmd ++ #["-c", src.toString, "-o", objPath.toString]
+      checkCall cfg compiler cmd
+      objs := objs.push objPath.toString
+
+    removeRecursive libPath
+    checkCall cfg (cfg.llvmTool "llvm-ar") (#["rcs", libPath.toString] ++ objs)
+    return some libPath
+
 /-- Print `--show-ports` catalog to stdout. -/
 def showPorts : IO Unit := do
   IO.println "Available ports:"
@@ -241,16 +359,53 @@ def portsAddCflags (cache : Cache) (s : SettingsManager) (usePorts : Array Strin
       flags := flags.push ("-I" ++ (cache.getIncludeDir / "freetype2").toString)
   return flags
 
-/-- Collect port library paths (`.a`) to pass to `wasm-ld` for active ports. -/
-def portsGetLibs (cache : Cache) (s : SettingsManager) (opts : EmccOptions) (usePorts : Array String) : IO (Array String) := do
+/-- Prepare headers & return extra `-I` flags for active ports (including `EMCC_LOCAL_PORTS`) prior to compilation. -/
+def portsPrepareHeaders (cfg : Config) (cache : Cache) (s : SettingsManager) (usePorts : Array String) : IO (Array String) := do
   let reqs := getRequestedPorts s usePorts
-  let ordered := resolvePortOrder reqs
+  if reqs.isEmpty then return #[]
+  let localPorts ← parseLocalPortsEnv
+  let ordered := resolvePortOrder reqs localPorts
+  let mut flags : Array String := #[]
+  for p in ordered do
+    let mut pDirOpt : Option System.FilePath := localPorts.get? p.name
+    if pDirOpt.isNone then
+      let cachedDir := cache.rootDir / "ports" / p.name
+      if ← cachedDir.pathExists then pDirOpt := some cachedDir
+    if let some pDir := pDirOpt then
+      installPortHeaders cache p pDir
+      flags := flags.push ("-I" ++ (cache.getIncludeDir / p.name).toString)
+      flags := flags.push ("-I" ++ pDir.toString)
+      if ← (pDir / "include").isDir then
+        flags := flags.push ("-I" ++ (pDir / "include").toString)
+    else
+      let _ := cfg
+      flags := flags.push ("-I" ++ (cache.getIncludeDir / p.name).toString)
+  return dedupPreserveOrder flags
+
+/-- Collect (and build on-demand from `EMCC_LOCAL_PORTS` or `<cache>/ports`) port library paths (`.a`) to pass to `wasm-ld`. -/
+def portsGetLibs (cfg : Config) (cache : Cache) (s : SettingsManager) (opts : EmccOptions) (usePorts : Array String) : IO (Array String) := do
+  let reqs := getRequestedPorts s usePorts
+  if reqs.isEmpty then return #[]
+  let localPorts ← parseLocalPortsEnv
+  let ordered := resolvePortOrder reqs localPorts
   let mut libs : Array String := #[]
   for p in ordered do
     if !p.headerOnly && !p.libName.isEmpty then
       let libPath := cache.getLibName s opts p.libName
+      let hasLocal := localPorts.contains p.name
+      let hasCachedSrc ← (cache.rootDir / "ports" / p.name).pathExists
       if ← isRegularFile libPath then
-        libs := libs.push libPath.toString
+        if hasLocal then
+          -- Rebuild local port if local override is active so edits are always reflected
+          if let some built ← buildPort cfg cache s opts p true then
+            libs := libs.push built.toString
+          else
+            libs := libs.push libPath.toString
+        else
+          libs := libs.push libPath.toString
+      else if hasLocal || hasCachedSrc then
+        if let some built ← buildPort cfg cache s opts p false then
+          libs := libs.push built.toString
   return libs
 
 /-- Apply port linker setup (`JS_LIBRARIES` additions, etc.) to `SettingsManager`. -/

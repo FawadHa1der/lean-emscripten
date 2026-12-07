@@ -83,6 +83,7 @@ def runEmbuilder (cfg0 : Config) (args : Array String) : IO UInt32 := do
 
   resolvedTargets := dedupPreserveOrder resolvedTargets
 
+  let localPorts ← parseLocalPortsEnv
   for tgt in resolvedTargets do
     if tgt == "sysroot" then
       if op == "clear" || op == "rebuild" then
@@ -98,12 +99,20 @@ def runEmbuilder (cfg0 : Config) (args : Array String) : IO UInt32 := do
       if op == "build" || op == "rebuild" then
         let outP ← buildSystemLib cfg cache s opts spec (force || op == "rebuild")
         IO.eprintln s!"embuilder:INFO: built {tgt} -> {outP}"
-    else if let some pSpec := portsByName.get? tgt then
+    else if let some pSpec := lookupPortSpec tgt localPorts then
       if op == "clear" || op == "rebuild" then
         removeRecursive (cache.rootDir / "ports" / pSpec.name)
+        removeRecursive (cache.rootDir / "ports-builds" / pSpec.name)
+        if !pSpec.libName.isEmpty then
+          removeRecursive (cache.getLibName s opts pSpec.libName)
       if op == "build" || op == "rebuild" then
-        let dir ← retrievePort cfg cache pSpec
-        IO.eprintln s!"embuilder:INFO: prepared port {pSpec.name} at {dir}"
+        ensureSysroot cfg cache
+        let ordered := resolvePortOrder #[{ name := pSpec.name }] localPorts
+        for depSpec in ordered do
+          let outOpt ← buildPort cfg cache s opts depSpec (force || op == "rebuild")
+          match outOpt with
+          | some libP => IO.eprintln s!"embuilder:INFO: built port {depSpec.name} -> {libP}"
+          | none => IO.eprintln s!"embuilder:INFO: installed port headers for {depSpec.name}"
     else
       -- Try matching by resolved filename (e.g. `libc-mt-debug` or `libdlmalloc`)
       match usable.toList.find? (fun p => unsuffixed p.2.fileName == tgt || p.2.fileName == tgt) with

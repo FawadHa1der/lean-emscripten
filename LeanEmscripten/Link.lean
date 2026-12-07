@@ -60,6 +60,10 @@ def phaseLinkerSetup (s : SettingsManager) (fm : FeatureMatrix) (opts : EmccOpti
     if cur.getInt "ASSERTIONS" >= 1 then
       cur := cur.setRaw "STACK_OVERFLOW_CHECK" (.int 1)
 
+  -- SAFE_HEAP and USE_ASAN already trap null reads/writes; disable stack cookie's addr-0 canary
+  if cur.getBool "SAFE_HEAP" || cur.getBool "USE_ASAN" then
+    cur := cur.setRaw "CHECK_NULL_WRITES" (.int 0)
+
   -- --no-entry disables EXPECT_MAIN (selects crt1_reactor.o for STANDALONE_WASM)
   if opts.noEntry then
     cur := cur.setRaw "EXPECT_MAIN" (.int 0)
@@ -71,6 +75,10 @@ def phaseLinkerSetup (s : SettingsManager) (fm : FeatureMatrix) (opts : EmccOpti
   if oformat == .wasm then
     if !cur.userSettings.contains "STANDALONE_WASM" && !cur.getBool "SIDE_MODULE" then
       cur := cur.setRaw "STANDALONE_WASM" (.int 1)
+
+  -- MODULARIZE=instance implies EXPORT_ES6=1 (tools/link.py:935)
+  if cur.getStr "MODULARIZE" == "instance" && !cur.userSettings.contains "EXPORT_ES6" then
+    cur := cur.setRaw "EXPORT_ES6" (.int 1)
 
   -- EXPORT_ES6 implies MODULARIZE unless MODULARIZE=0 explicitly
   if cur.getBool "EXPORT_ES6" && !cur.userSettings.contains "MODULARIZE" then
@@ -217,13 +225,23 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
   let hasSepDwarf := !sepDwarfRaw.isEmpty && sepDwarfRaw != "0" && sepDwarfRaw != "false"
   let sepDwarfUrl := s.getStr "SEPARATE_DWARF_URL"
 
+  let minMapFile := s.getStr "MINIFICATION_MAP"
+  let canMinifyNames :=
+    !s.getBool "MAIN_MODULE" && !s.getBool "SIDE_MODULE" &&
+    !s.getBool "STANDALONE_WASM" && s.getBool "WASM" &&
+    jsTarget.isSome && s.getInt "ASYNCIFY" != 2 &&
+    !s.getBool "AUTODEBUG" && s.getBool "MINIFY_WASM_EXPORT_NAMES"
+  let doMinifyNames :=
+    canMinifyNames &&
+    (s.getBool "MINIFY_WASM_IMPORTS_AND_EXPORTS" || !minMapFile.isEmpty)
+  let doMinifyMods := doMinifyNames && s.getBool "MINIFY_WASM_IMPORTED_MODULES"
+
   -- 1. Pure Lean Wasm optimization + instrumentation passes (replaces `wasm-opt`!)
   let needOpt := optLevel >= 1 || shrinkLevel >= 1 ||
     s.getBool "SAFE_HEAP" || s.getInt "ASYNCIFY" == 1 ||
-    s.getInt "MEMORY64" == 2 ||
+    s.getInt "MEMORY64" == 2 || s.getBool "EMULATE_FUNCTION_POINTER_CASTS" ||
     (debugLevel == 0 && !hasSourceMap && !hasSepDwarf)
 
-  let mut minifyMap : Wasm.MinifyMapping := {}
   if needOpt then
     let optOpts : Wasm.WasmOptOptions := {
       optLevel := optLevel
@@ -231,8 +249,10 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
       stripDebug := debugLevel == 0 && !hasSourceMap && !hasSepDwarf
       stripDwarf := debugLevel < 3 && !hasSourceMap && !hasSepDwarf
       stripProducers := optLevel >= 2 || shrinkLevel >= 1
+      stripTargetFeatures := !s.getBool "MAIN_MODULE" && !s.getBool "SIDE_MODULE" && debugLevel == 0 && (optLevel >= 2 || shrinkLevel >= 1)
       zeroFilledMemory := !s.getBool "IMPORTED_MEMORY" && !s.getBool "SIDE_MODULE"
       safeHeap := s.getBool "SAFE_HEAP"
+      fpcastEmu := s.getBool "EMULATE_FUNCTION_POINTER_CASTS"
       asyncify := s.getInt "ASYNCIFY" == 1
       asyncifyImports := s.getList "ASYNCIFY_IMPORTS" ++ asyncFuncs
       asyncifyAddList := s.getList "ASYNCIFY_ADD"
@@ -242,23 +262,29 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
       memory64Lowering := s.getInt "MEMORY64" == 2
       minifyImports := false
       minifyExports := false
+      minifyImportedModules := false
     }
-    let (optMod, mm) := Wasm.optimizeWasmModule wasmMod optOpts
+    let (optMod, _) := Wasm.optimizeWasmModule wasmMod optOpts
     wasmMod := optMod
-    minifyMap := mm
 
   -- 2. Pure Lean `wasm-ctor-eval` (when `-sEVAL_CTORS`)
   if s.getBool "EVAL_CTORS" && !s.getBool "SIDE_MODULE" then
     let ctorRes := Wasm.evalCtors wasmMod #[wasmCallCtorsName]
     wasmMod := ctorRes.wasmModule
 
-  -- 3. Pure Lean `wasm-metadce` + JSDCE (at `-O3` / `-Os` / `-Oz` when JS glue exists!)
+  -- 3. Pure Lean `wasm-metadce` + JS heap transforms + import/export minification + `--js-transform`!
   if let some jsPath := jsTarget then
     let mut jsCode ← IO.FS.readFile jsPath
     if s.getBool "SHARED_MEMORY" && s.getBool "ALLOW_MEMORY_GROWTH" then
       jsCode := Js.runHeapTransform jsCode .growableHeap
     if s.getBool "CAN_ADDRESS_2GB" then
       jsCode := Js.runHeapTransform jsCode .unsignPointers
+    if s.getBool "SAFE_HEAP" then
+      jsCode := Js.runHeapTransform jsCode .safeHeap
+    if s.getBool "USE_ASAN" then
+      jsCode := Js.runHeapTransform jsCode .asanify
+    if s.getBool "SUPPORT_BIG_ENDIAN" then
+      jsCode := Js.runHeapTransform jsCode .littleEndianHeap
     if (optLevel >= 3 || shrinkLevel >= 1) && !s.getBool "MAIN_MODULE" && !s.getBool "LINKABLE" then
       let wasmExports := wasmMod.exports.map (·.name)
       let wasmImports := wasmMod.imports.map fun imp => (imp.module, imp.field)
@@ -268,11 +294,33 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
       wasmMod := dceRes.wasmModule
       jsCode := Js.applyDceGraphRemovals jsCode dceRes.unusedNodes
       jsCode := Js.runJsDce jsCode false
-    if !minifyMap.imports.isEmpty || !minifyMap.exports.isEmpty then
+
+    -- 3b. Import/export minification AFTER MetaDCE so DCE sees real names!
+    if doMinifyNames then
+      let (minMod, minifyMap) := Wasm.minifyImportsAndExports wasmMod true true doMinifyMods
+      wasmMod := minMod
       jsCode := Js.applyImportAndExportNameChanges jsCode minifyMap
+      if !minMapFile.isEmpty then
+        let mut mapLines : Array String := #[]
+        for (_, oldImp, newImp) in minifyMap.imports do
+          mapLines := mapLines.push s!"{newImp}:{oldImp}"
+        for (oldExp, newExp) in minifyMap.exports do
+          mapLines := mapLines.push s!"{newExp}:{oldExp}"
+        for (oldMod, newMod) in minifyMap.modules do
+          mapLines := mapLines.push s!"{newMod}:{oldMod}"
+        IO.FS.writeFile minMapFile ("\n".intercalate mapLines.toList ++ (if mapLines.isEmpty then "" else "\n"))
+
     if (optLevel >= 2 || shrinkLevel >= 1) && debugLevel == 0 && !opts.noMinify then
       jsCode := Js.minifyJsWhitespace jsCode
     IO.FS.writeFile jsPath jsCode
+
+    -- 3c. Run user `--js-transform <cmd>` in place on `jsPath` if requested
+    if let some transformCmd := opts.jsTransform then
+      let parts := (transformCmd.splitOn " ").filter (!·.isEmpty) |>.toArray
+      if h : parts.size > 0 then
+        let prog := parts[0]
+        let tArgs := (parts.extract 1 parts.size).push jsPath.toString
+        checkCall cfg prog tArgs
 
   -- 4. Emit symbol map (`--emit-symbol-map`) from Wasm `name` section
   if opts.emitSymbolMap then
@@ -458,7 +506,7 @@ def runLink (cfg : Config) (cache : Cache) (tf : TempFiles) (s0 : SettingsManage
       (.list (dedupPreserveOrder (s.getList "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE" ++ symInfo.extraLibraryFuncs)))
 
   -- Phase 4: Port libraries + System libraries (`SystemLibs.lean`)
-  let portLibs ← portsGetLibs cache s opts opts.usePorts
+  let portLibs ← portsGetLibs cfg cache s opts opts.usePorts
   let sysLibFlags ← calculateSystemLibs cfg cache s opts
   let mut linkInputsWithPorts := allLinkerInputs ++ portLibs
 

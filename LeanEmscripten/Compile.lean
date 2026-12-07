@@ -190,9 +190,10 @@ def compileSourceFile (cfg : Config) (cache : Cache) (s : SettingsManager) (opts
     (srcFile : System.FilePath) (outFile : System.FilePath)
     (extraClangArgs : Array String) (forceCxx : Bool := false) : IO Unit := do
   ensureSysroot cfg cache
+  let portHdrFlags ← portsPrepareHeaders cfg cache s opts.usePorts
   let isCxx := forceCxx || isCxxSourceFile srcFile.toString
   let compiler := cfg.clangTool isCxx
-  let baseFlags := getCflags cfg cache s opts isCxx extraClangArgs
+  let baseFlags := getCflags cfg cache s opts isCxx extraClangArgs ++ portHdrFlags
   let filteredUser := filterCompileArgs extraClangArgs
 
   let modeFlag : Array String :=

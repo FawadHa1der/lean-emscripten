@@ -1,9 +1,17 @@
 namespace LeanEmscripten.Encoding
 
-private def base64Chars : Array Char :=
+def base64Chars : Array Char :=
   "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".toList.toArray
 
-private def base64Val (c : Char) : Option Nat :=
+def base64CharOfVal (d : Nat) : Char :=
+  if d < 26 then Char.ofNat ('A'.toNat + d)
+  else if d < 52 then Char.ofNat ('a'.toNat + (d - 26))
+  else if d < 62 then Char.ofNat ('0'.toNat + (d - 52))
+  else if d == 62 then '+'
+  else if d == 63 then '/'
+  else '='
+
+def base64Val (c : Char) : Option Nat :=
   let n := c.toNat
   if n >= 'A'.toNat && n <= 'Z'.toNat then some (n - 'A'.toNat)
   else if n >= 'a'.toNat && n <= 'z'.toNat then some (n - 'a'.toNat + 26)
