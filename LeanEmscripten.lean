@@ -11,3 +11,6 @@ import LeanEmscripten.FileLock
 import LeanEmscripten.TempFiles
 import LeanEmscripten.Config
 import LeanEmscripten.Process
+import LeanEmscripten.Settings
+import LeanEmscripten.FeatureMatrix
+import LeanEmscripten.Cmdline

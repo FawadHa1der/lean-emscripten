@@ -92,10 +92,58 @@ def testUtilsAndConfig (r : TestRunner) : IO Unit := do
   r.check "config binaryen wasm-opt exists" (← isRegularFile (cfg.binaryenTool "wasm-opt"))
   r.check "config emscriptenRoot src exists" (← (cfg.pathFromRoot "src").pathExists)
 
+def testSettingsAndCmdline (r : TestRunner) : IO Unit := do
+  let cfg ← Config.load
+  let diag ← DiagnosticsState.init "emcc"
+  let sm ← SettingsManager.load cfg.emscriptenRoot
+  r.checkEq "public settings count" sm.publicKeys.size 227
+  r.checkEq "internal settings count" sm.internalKeys.size 76
+  r.checkEq "legacy settings count" sm.legacyKeys.size 85
+  r.checkEq "STACK_SIZE default 64*1024" (sm.getInt "STACK_SIZE") 65536
+  r.checkEq "MEMORY_GROWTH_GEOMETRIC_CAP default 96MB" (sm.getInt "MEMORY_GROWTH_GEOMETRIC_CAP") (96 * 1024 * 1024)
+  r.check "WASM default truthy" (sm.getBool "WASM")
+  r.checkEq "EXPORTED_FUNCTIONS default empty" (sm.getList "EXPORTED_FUNCTIONS").size 0
+  r.check "INCOMING_MODULE_JS_API non-empty" ((sm.getList "INCOMING_MODULE_JS_API").size > 10)
+
+  -- Cmdline parsing: -O3, -gsource-map, -s, -jsD, --oformat, -pthread, -fwasm-exceptions
+  let rawArgs : Array String := #[
+    "-O3", "-gsource-map", "-pthread", "-fwasm-exceptions",
+    "-sINITIAL_MEMORY=32MB", "-sNO_EXIT_RUNTIME=0", "-sEXPORTED_FUNCTIONS=_main,_add",
+    "-s", "MODULARIZE=1", "-jsDMY_CUSTOM=hello",
+    "--preload-file", "assets@/data", "--oformat=mjs", "-o", "out.mjs", "main.cpp"
+  ]
+  let parsed ← parseArguments cfg diag {} sm rawArgs
+  r.checkEq "OPT_LEVEL -O3" (parsed.settings.getInt "OPT_LEVEL") 3
+  r.checkEq "GENERATE_SOURCE_MAP" (parsed.settings.getInt "GENERATE_SOURCE_MAP") 1
+  r.check "PTHREADS set" (parsed.settings.getBool "PTHREADS")
+  r.check "SHARED_MEMORY set" (parsed.settings.getBool "SHARED_MEMORY")
+  r.check "WASM_EXCEPTIONS set" (parsed.settings.getBool "WASM_EXCEPTIONS")
+  r.checkEq "INITIAL_MEMORY 32MB" (parsed.settings.getInt "INITIAL_MEMORY") (32 * 1024 * 1024)
+  r.check "NO_EXIT_RUNTIME=0 flips EXIT_RUNTIME=1" (parsed.settings.getBool "EXIT_RUNTIME")
+  r.checkEq "EXPORTED_FUNCTIONS parsed" (parsed.settings.getList "EXPORTED_FUNCTIONS").size 2
+  r.check "MODULARIZE set" (parsed.settings.getBool "MODULARIZE")
+  r.checkEq "jsD custom setting" (parsed.settings.getStr "MY_CUSTOM") "hello"
+  r.check "oformat mjs" (parsed.options.oformat == some .mjs)
+  r.check "outputFile out.mjs" (parsed.options.outputFile == some "out.mjs")
+  r.checkEq "preloadFiles count" parsed.options.preloadFiles.size 1
+  r.checkEq "inputFiles count" parsed.options.inputFiles.size 1
+
+  -- FeatureMatrix checks
+  let (fm', sm') ← parsed.fm.applyMinBrowserVersions parsed.settings parsed.diag
+  r.check "feature matrix bumped chrome for wasm legacy exceptions" (sm'.getInt "MIN_CHROME_VERSION" >= 95)
+  r.check "caniuse wasmLegacyExceptions" (fm'.caniuse sm' .wasmLegacyExceptions)
+
+  -- Delta externalDict only contains changed keys
+  let extJson := parsed.settings.externalDict
+  match extJson.getObjVal? "INITIAL_MEMORY" with
+  | .ok v => r.checkEq "externalDict INITIAL_MEMORY" v.compress (toString (32 * 1024 * 1024))
+  | .error e => r.check "externalDict has INITIAL_MEMORY" false e
+
 def main : IO UInt32 := do
   let r : TestRunner := { passed := ← IO.mkRef 0, failed := ← IO.mkRef 0 }
   testEncodings r
   testUtilsAndConfig r
+  testSettingsAndCmdline r
   let p ← r.passed.get
   let f ← r.failed.get
   IO.println s!"LeanEmscripten tests: {p} passed, {f} failed"
