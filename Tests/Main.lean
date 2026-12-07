@@ -356,6 +356,169 @@ def testJsCompilerAndOptimizer (r : TestRunner) : IO Unit := do
   let minOut := Js.minifyJsWhitespace "// comment\nfunction foo() {\n  /* block */\n  return 1;\n}\n"
   r.check "minifyJsWhitespace stripped comments" (!strContainsSubstr minOut "comment" && !strContainsSubstr minOut "block")
 
+def testSystemLibsPortsAndCompile (r : TestRunner) : IO Unit := do
+  let cfg ← Config.load
+  let sm ← SettingsManager.load cfg.emscriptenRoot
+
+  -- 1. SystemLibs: all 39 concrete libraries and exact variant suffix ordering
+  let libsDefault := getUsableSystemLibraries sm
+  r.check "all 39 system libraries registered" (libsDefault.size == 39)
+  r.checkEq "default libc filename" (libsDefault.get? "libc" |>.map (·.fileName)) (some "libc-debug.a")
+  r.checkEq "default libc++ filename" (libsDefault.get? "libc++" |>.map (·.fileName)) (some "libc++-debug-noexcept.a")
+  r.checkEq "default crt1 filename" (libsDefault.get? "crt1" |>.map (·.fileName)) (some "crt1.o")
+
+  let smMtWasmEh := sm.setRaw "PTHREADS" (.int 1)
+    |>.setRaw "SHARED_MEMORY" (.int 1)
+    |>.setRaw "ASSERTIONS" (.int 0)
+    |>.setRaw "WASM_EXCEPTIONS" (.int 1)
+    |>.setRaw "WASM_LEGACY_EXCEPTIONS" (.int 0)
+    |>.setRaw "SUPPORT_LONGJMP" (.str "wasm")
+  let libsMt := getUsableSystemLibraries smMtWasmEh
+  r.checkEq "mt libc filename" (libsMt.get? "libc" |>.map (·.fileName)) (some "libc-mt.a")
+  r.checkEq "mt+wasmexcept libc++ filename" (libsMt.get? "libc++" |>.map (·.fileName)) (some "libc++-mt-wasmexcept.a")
+  r.checkEq "mt+wasmsjlj libc++abi filename" (libsMt.get? "libc++abi" |>.map (·.fileName)) (some "libc++abi-mt-wasmexcept.a")
+
+  let smLegacyEh := sm.setRaw "ASSERTIONS" (.int 1)
+    |>.setRaw "WASM_EXCEPTIONS" (.int 1)
+    |>.setRaw "WASM_LEGACY_EXCEPTIONS" (.int 1)
+  let libsLeg := getUsableSystemLibraries smLegacyEh
+  r.checkEq "legacyexcept libc++ filename" (libsLeg.get? "libc++" |>.map (·.fileName)) (some "libc++-debug-legacyexcept.a")
+
+  let smAsan := sm.setRaw "USE_ASAN" (.int 1) |>.setRaw "ASSERTIONS" (.int 0)
+  let libsAsan := getUsableSystemLibraries smAsan
+  r.checkEq "asan libc filename" (libsAsan.get? "libc" |>.map (·.fileName)) (some "libc-asan.a")
+
+  -- 2. Ports: all 26 official ports, option parsing, and topological dependency ordering
+  r.checkEq "26 official ports registered" allOfficialPorts.size 26
+  let req := parsePortSpec "sdl2_image:formats=png,jpg"
+  r.checkEq "parsePortSpec name" req.name "sdl2_image"
+  r.checkEq "parsePortSpec options" (req.options.get? "formats") (some "png,jpg")
+
+  let resolved := resolvePortOrder #[parsePortSpec "sdl2_ttf", parsePortSpec "sdl2_image"]
+  let resolvedNames := resolved.map (·.name)
+  r.check "resolvePortOrder pulls in sdl2" (resolvedNames.contains "sdl2")
+  r.check "resolvePortOrder pulls in freetype" (resolvedNames.contains "freetype")
+  r.check "resolvePortOrder pulls in zlib" (resolvedNames.contains "zlib")
+  let idxOf (n : String) : Nat := (resolvedNames.findIdx? (· == n)).getD 999
+  r.check "resolvePortOrder puts zlib before freetype" (idxOf "zlib" < idxOf "freetype")
+  r.check "resolvePortOrder puts freetype before sdl2_ttf" (idxOf "freetype" < idxOf "sdl2_ttf")
+  r.check "resolvePortOrder puts sdl2 before sdl2_image" (idxOf "sdl2" < idxOf "sdl2_image")
+
+  -- 3. Compile target triple & cflags
+  r.checkEq "wasm32 triple" (getTargetTriple sm) "wasm32-unknown-emscripten"
+  let sm64 := sm.setRaw "MEMORY64" (.int 1)
+  r.checkEq "wasm64 triple" (getTargetTriple sm64) "wasm64-unknown-emscripten"
+  let cache ← Cache.create cfg
+  let cflagsMt := getCflags cfg cache smMtWasmEh {} false #[]
+  r.check "cflags includes -pthread" (cflagsMt.contains "-pthread")
+  r.check "cflags includes -fwasm-exceptions" (cflagsMt.contains "-fwasm-exceptions")
+
+def testCompanionTools (r : TestRunner) : IO Unit := do
+  let cfg ← Config.load
+  -- 1. FilePackager: parseSrcDstSpec (including @@ escape) & --preload + --lz4
+  let (s1, d1) := Tools.parseSrcDstSpec "assets/hello.txt@/data/hello.txt"
+  r.checkEq "parseSrcDstSpec src" s1 "assets/hello.txt"
+  r.checkEq "parseSrcDstSpec dst" d1 "/data/hello.txt"
+  let (s2, d2) := Tools.parseSrcDstSpec "dir@@1/file.txt"
+  r.checkEq "parseSrcDstSpec @@ unescape" s2 "dir@1/file.txt"
+  r.checkEq "parseSrcDstSpec default dst" d2 "/dir@1/file.txt"
+
+  let tmp ← IO.FS.createTempDir
+  try
+    let dataSrc := tmp / "sample.txt"
+    let repeated := String.intercalate " " (List.replicate 60 "lean-emscripten-virtual-fs-lz4-payload")
+    IO.FS.writeFile dataSrc repeated
+    let outData := tmp / "pkg.data"
+    let outJs := tmp / "pkg.js"
+    let jsOut ← Tools.runFilePackager cfg {
+      dataTarget := outData.toString
+      jsOutput := some outJs.toString
+      preloadSpecs := #[s!"{dataSrc}@/vfs/sample.txt"]
+      lz4 := true
+    }
+    r.check "file_packager created pkg.data" (← isRegularFile outData)
+    r.check "file_packager created pkg.js" (← isRegularFile outJs)
+    r.check "file_packager lz4 metadata present" (strContainsSubstr jsOut "['LZ4'].loadPackage" && strContainsSubstr jsOut "decompressLz4Package")
+    r.check "file_packager mapped /vfs/sample.txt" (strContainsSubstr jsOut "/vfs/sample.txt")
+  finally
+    removeRecursive tmp
+
+  -- 2. WasmSourceMap: unescapeDwarfOctal, buildSourceMapV3Json -> parseSourceMapJson -> lookup floor search
+  r.checkEq "unescapeDwarfOctal space" (Tools.unescapeDwarfOctal "hello\\040world") "hello world"
+  let entries : Array Tools.SourceMapEntry := #[
+    { address := 0x100, file := "src/a.c", line := 10, column := 4 },
+    { address := 0x120, file := "src/a.c", line := 15, column := 2 },
+    { address := 0x200, file := "src/b.c", line := 3,  column := 1 }
+  ]
+  let smJson ← Tools.buildSourceMapV3Json #["src/a.c", "src/b.c"] entries false
+  match Tools.parseSourceMapJson smJson with
+  | .error e => r.check "parseSourceMapJson roundtrip" false e
+  | .ok parsedSm =>
+    r.checkEq "source map entries count" parsedSm.entries.size 3
+    match parsedSm.lookup 0x110 with
+    | some e =>
+      r.checkEq "source map floor lookup 0x110 file" e.file "src/a.c"
+      r.checkEq "source map floor lookup 0x110 line" e.line 10
+    | none => r.check "source map floor lookup 0x110" false
+    match parsedSm.lookup 0x200 with
+    | some e =>
+      r.checkEq "source map exact lookup 0x200 file" e.file "src/b.c"
+      r.checkEq "source map exact lookup 0x200 line" e.line 3
+    | none => r.check "source map exact lookup 0x200" false
+    r.check "source map lookup before first returns none" (parsedSm.lookup 0x50 |>.isNone)
+
+  -- 3. WebIdlBinder: parseWebIdl & generateWebIdlGlue
+  let idlSrc := "
+    enum Color { \"Color::RED\", \"Color::GREEN\" };
+    interface Base {
+      long getId();
+    };
+    interface Vec2 : Base {
+      void Vec2(float x, float y);
+      void Vec2();
+      attribute float x;
+      readonly attribute float y;
+      float dot([Const, Ref] Vec2 other);
+      [Operator=\"+=\"] void add([Const, Ref] Vec2 other);
+    };
+  "
+  match Tools.parseWebIdl idlSrc with
+  | .error e => r.check "parseWebIdl" false e
+  | .ok decls =>
+    r.checkEq "parseWebIdl decl count" decls.size 3
+    let (cppGlue, jsGlue) := Tools.generateWebIdlGlue decls
+    r.check "webidl cpp has emscripten_bind_Vec2_Vec2_2" (strContainsSubstr cppGlue "emscripten_bind_Vec2_Vec2_2")
+    r.check "webidl cpp has emscripten_bind_Vec2_Vec2_0" (strContainsSubstr cppGlue "emscripten_bind_Vec2_Vec2_0")
+    r.check "webidl cpp has operator +=" (strContainsSubstr cppGlue "+=")
+    r.check "webidl cpp has Color enum" (strContainsSubstr cppGlue "Color::RED")
+    r.check "webidl js defines Vec2 subclass of Base" (strContainsSubstr jsGlue "Vec2.prototype = Object.create(Base.prototype)")
+    r.check "webidl js defines x getter/setter" (strContainsSubstr jsGlue "get_x" && strContainsSubstr jsGlue "set_x")
+    r.check "webidl js defines readonly y without setter" (strContainsSubstr jsGlue "get_y" && !strContainsSubstr jsGlue "set_y")
+
+  -- 4. Emrun: MIME types & out-of-order sequenced POST buffering
+  r.checkEq "emrunMimeType wasm" (Tools.emrunMimeType "app.wasm") "application/wasm"
+  r.checkEq "emrunMimeType html" (Tools.emrunMimeType "index.html") "text/html; charset=utf-8"
+  r.checkEq "emrunMimeType js" (Tools.emrunMimeType "app.js") "application/javascript; charset=utf-8"
+  let st : Tools.EmrunState := {
+    serveRoot := "."
+    pageLoaded := ← IO.mkRef false
+    exitCode := ← IO.mkRef none
+    nextOutSeq := ← IO.mkRef 0
+    pendingOut := ← IO.mkRef {}
+    serverRef := ← IO.mkRef none
+  }
+  Tools.handleEmrunPostMessage st "^pageload^"
+  r.check "emrun ^pageload^ sets pageLoaded" (← st.pageLoaded.get)
+  -- Out-of-order message seq=1 should stay buffered until seq=0 arrives
+  Tools.handleEmrunPostMessage st "^out^1^second-line"
+  r.checkEq "emrun buffers out-of-order seq=1" (← st.nextOutSeq.get) 0
+  r.checkEq "emrun pendingOut has 1 entry" (← st.pendingOut.get).size 1
+  Tools.handleEmrunPostMessage st "^out^0^first-line"
+  r.checkEq "emrun flushed seq 0 and 1 in order" (← st.nextOutSeq.get) 2
+  r.checkEq "emrun pendingOut now empty" (← st.pendingOut.get).size 0
+  Tools.handleEmrunPostMessage st "^exit^42"
+  r.checkEq "emrun ^exit^42 sets exitCode" (← st.exitCode.get) (some 42)
+
 def main : IO UInt32 := do
   let r : TestRunner := { passed := ← IO.mkRef 0, failed := ← IO.mkRef 0 }
   testEncodings r
@@ -363,6 +526,8 @@ def main : IO UInt32 := do
   testSettingsAndCmdline r
   testWasmEngine r
   testJsCompilerAndOptimizer r
+  testSystemLibsPortsAndCompile r
+  testCompanionTools r
   let p ← r.passed.get
   let f ← r.failed.get
   IO.println s!"LeanEmscripten tests: {p} passed, {f} failed"

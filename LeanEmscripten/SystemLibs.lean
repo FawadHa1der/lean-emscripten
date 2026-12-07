@@ -20,6 +20,7 @@ structure SysLibSpec where
   forceObjectFiles  : Bool := false
   srcDirs           : Array String := #[]
   srcFiles          : Array String := #[]
+  excludes          : Array String := #[]
   includes          : Array String := #[]
   extraCflags       : Array String := #[]
   isCxx             : Bool := false
@@ -111,15 +112,31 @@ def getUsableSystemLibraries (s : SettingsManager) : Std.HashMap String SysLibSp
   let specs : Array SysLibSpec := #[
     -- 1. libemcc: [-legacysjlj|-wasmsjlj][-mt|-ww]
     { name := "libemcc", fileName := s!"libemcc{sjljSuf}{mtSuf}.a",
-      forceObjectFiles := true, srcDirs := #["system/lib/libc/emscripten"],
-      extraCflags := #["-fno-builtin"] ++ sjljFlags ++ mtFlags },
-    -- 2. libclang_rt.builtins: [-mt|-ww]
+      forceObjectFiles := true, includes := #["system/lib/libc"],
+      srcFiles := #[
+        "system/lib/libemcc/stack_ops.S", "system/lib/libemcc/stack_limits.S",
+        "system/lib/libemcc/emscripten_setjmp.c", "system/lib/libemcc/emscripten_exception_builtins.c",
+        "system/lib/libemcc/emscripten_tempret.s", "system/lib/libemcc/__c_longjmp.S",
+        "system/lib/libemcc/__trap.c"
+      ],
+      extraCflags := #["-DNDEBUG", "-fno-builtin"] ++ sjljFlags ++ mtFlags },
+    -- 2. libclang_rt.builtins: [-mt|-ww] (matches upstream tools/system_libs.py:982-1016)
     { name := "libclang_rt.builtins", fileName := s!"libclang_rt.builtins{mtSuf}.a",
-      forceObjectFiles := true, srcDirs := #["system/lib/compiler-rt/lib/builtins"],
-      extraCflags := #["-fno-builtin", "-fvisibility=hidden"] ++ mtFlags },
+      forceObjectFiles := true, includes := #["system/lib/libc"],
+      srcDirs := #["system/lib/compiler-rt/lib/builtins"],
+      excludes := #[
+        "gcc_personality_v0.c", "emutls.c",
+        "extendbfsf2.c", "truncdfbf2.c", "truncxfbf2.c", "truncsfbf2.c", "trunctfbf2.c",
+        "crtbegin.c", "crtend.c",
+        "divxc3.c", "extendhfxf2.c", "extendxftf2.c", "fixxfdi.c", "fixxfti.c",
+        "fixunsxfdi.c", "fixunsxfsi.c", "fixunsxfti.c", "floatdixf.c", "floattixf.c",
+        "floatundixf.c", "floatuntixf.c", "mulxc3.c", "powixf2.c", "trunctfxf2.c", "truncxfhf2.c"
+      ],
+      extraCflags := #["-DNDEBUG", "-fno-builtin", "-fvisibility=hidden"] ++ mtFlags },
     -- 3. libclang_rt.profile: [-mt|-ww]
     { name := "libclang_rt.profile", fileName := s!"libclang_rt.profile{mtSuf}.a",
       neverForce := true, forceObjectFiles := true,
+      includes := #["system/lib/libc", "system/lib/compiler-rt/include"],
       srcDirs := #["system/lib/compiler-rt/lib/profile"], extraCflags := mtFlags },
     -- 4. libnoexit
     { name := "libnoexit", fileName := "libnoexit.a",
@@ -127,29 +144,103 @@ def getUsableSystemLibraries (s : SettingsManager) : Std.HashMap String SysLibSp
     -- 5. libllvmlibc
     { name := "libllvmlibc", fileName := s!"libllvmlibc{mtSuf}{asanSuf}{dbgSuf}.a",
       neverForce := true, extraCflags := mtFlags ++ asanFlags ++ dbgFlags },
-    -- 6. libc: [-mt|-ww][-asan][-debug]
+    -- 6. libc: [-mt|-ww][-asan][-debug] (matches upstream tools/system_libs.py:1096-1435)
     { name := "libc", fileName := s!"libc{mtSuf}{asanSuf}{dbgSuf}.a",
-      includes := muslIncludes,
-      srcDirs := #["system/lib/libc/musl/src/string", "system/lib/libc/musl/src/stdlib",
-                   "system/lib/libc/musl/src/stdio", "system/lib/libc/musl/src/math",
-                   "system/lib/libc/musl/src/ctype", "system/lib/libc/musl/src/errno",
-                   "system/lib/libc/musl/src/time", "system/lib/libc/musl/src/unistd",
-                   "system/lib/libc/musl/src/fcntl", "system/lib/libc/musl/src/stat",
-                   "system/lib/libc/musl/src/exit", "system/lib/libc/musl/src/env",
-                   "system/lib/libc/musl/src/misc", "system/lib/libc/musl/src/internal",
-                   "system/lib/libc/musl/src/locale", "system/lib/libc/musl/src/multibyte",
-                   "system/lib/libc/musl/src/network", "system/lib/libc/musl/src/signal",
-                   "system/lib/libc/musl/src/thread", "system/lib/libc/musl/src/mman",
-                   "system/lib/libc/musl/src/prng", "system/lib/libc/musl/src/regex",
-                   "system/lib/libc/musl/src/search", "system/lib/libc/musl/src/select",
-                   "system/lib/libc/musl/src/termios", "system/lib/libc/musl/src/dirent",
-                   "system/lib/libc/musl/src/complex", "system/lib/libc/musl/src/fenv",
-                   "system/lib/libc/musl/src/conf", "system/lib/libc/musl/src/crypt",
-                   "system/lib/libc/musl/src/ipc", "system/lib/libc/musl/src/linux",
-                   "system/lib/libc/musl/src/passwd", "system/lib/libc/musl/src/process",
-                   "system/lib/libc/musl/src/sched", "system/lib/libc/musl/src/temp",
-                   "system/lib/libc"],
-      extraCflags := muslFlags ++ mtFlags ++ asanFlags ++ dbgFlags },
+      includes := muslIncludes ++ #["system/lib/libc", "system/lib/pthread"],
+      srcDirs := #[
+        "system/lib/libc/musl/src/string", "system/lib/libc/musl/src/stdlib",
+        "system/lib/libc/musl/src/stdio", "system/lib/libc/musl/src/math",
+        "system/lib/libc/musl/src/ctype", "system/lib/libc/musl/src/errno",
+        "system/lib/libc/musl/src/unistd", "system/lib/libc/musl/src/fcntl",
+        "system/lib/libc/musl/src/stat", "system/lib/libc/musl/src/exit",
+        "system/lib/libc/musl/src/env", "system/lib/libc/musl/src/misc",
+        "system/lib/libc/musl/src/internal", "system/lib/libc/musl/src/locale",
+        "system/lib/libc/musl/src/multibyte", "system/lib/libc/musl/src/network",
+        "system/lib/libc/musl/src/mman", "system/lib/libc/musl/src/prng",
+        "system/lib/libc/musl/src/regex", "system/lib/libc/musl/src/search",
+        "system/lib/libc/musl/src/select", "system/lib/libc/musl/src/termios",
+        "system/lib/libc/musl/src/dirent", "system/lib/libc/musl/src/complex",
+        "system/lib/libc/musl/src/fenv", "system/lib/libc/musl/src/conf",
+        "system/lib/libc/musl/src/crypt", "system/lib/libc/musl/src/process",
+        "system/lib/libc/musl/src/temp", "system/lib/libc/compat"
+      ] ++ (if s.getBool "PTHREADS" then #["system/lib/libc/musl/src/thread"] else #[]),
+      srcFiles := #[
+        "system/lib/libc/emscripten_console.c", "system/lib/libc/emscripten_fiber.c",
+        "system/lib/libc/emscripten_get_heap_size.c", "system/lib/libc/emscripten_memcpy.c",
+        "system/lib/libc/emscripten_memmove.c", "system/lib/libc/emscripten_memset.c",
+        "system/lib/libc/emscripten_mmap.c", "system/lib/libc/emscripten_scan_stack.c",
+        "system/lib/libc/emscripten_time.c", "system/lib/libc/mktime.c",
+        "system/lib/libc/kill.c", "system/lib/libc/lookup_name.c",
+        "system/lib/libc/pthread_sigmask.c", "system/lib/libc/raise.c",
+        "system/lib/libc/sigaction.c", "system/lib/libc/sigtimedwait.c",
+        "system/lib/libc/wasi-helpers.c", "system/lib/libc/system.c",
+        "system/lib/libc/musl/src/time/clock_gettime.c", "system/lib/libc/musl/src/time/clock_getres.c",
+        "system/lib/libc/musl/src/time/clock_settime.c", "system/lib/libc/musl/src/time/clock.c",
+        "system/lib/libc/musl/src/time/clock_nanosleep.c", "system/lib/libc/musl/src/time/nanosleep.c",
+        "system/lib/libc/musl/src/time/difftime.c", "system/lib/libc/musl/src/time/gmtime.c",
+        "system/lib/libc/musl/src/time/localtime.c", "system/lib/libc/musl/src/time/strftime.c",
+        "system/lib/libc/musl/src/time/asctime.c", "system/lib/libc/musl/src/time/asctime_r.c",
+        "system/lib/libc/musl/src/time/ctime.c", "system/lib/libc/musl/src/time/ctime_r.c",
+        "system/lib/libc/musl/src/time/ftime.c", "system/lib/libc/musl/src/time/timespec_get.c",
+        "system/lib/libc/musl/src/time/utime.c", "system/lib/libc/musl/src/time/__map_file.c",
+        "system/lib/libc/musl/src/time/__tz.c", "system/lib/libc/musl/src/time/__utc.c",
+        "system/lib/libc/musl/src/time/__tm_to_secs.c", "system/lib/libc/musl/src/time/__year_to_secs.c",
+        "system/lib/libc/musl/src/time/__month_to_secs.c", "system/lib/libc/musl/src/time/wcsftime.c",
+        "system/lib/libc/musl/src/legacy/getpagesize.c", "system/lib/libc/musl/src/legacy/err.c",
+        "system/lib/libc/musl/src/legacy/euidaccess.c", "system/lib/libc/musl/src/legacy/getpass.c",
+        "system/lib/libc/musl/src/linux/getdents.c", "system/lib/libc/musl/src/linux/gettid.c",
+        "system/lib/libc/musl/src/linux/utimes.c", "system/lib/libc/musl/src/linux/statx.c",
+        "system/lib/libc/musl/src/linux/wait4.c", "system/lib/libc/musl/src/linux/wait3.c",
+        "system/lib/libc/musl/src/linux/epoll.c",
+        "system/lib/libc/musl/src/malloc/reallocarray.c",
+        "system/lib/libc/musl/src/sched/sched_yield.c",
+        "system/lib/libc/musl/src/ldso/dladdr.c", "system/lib/libc/musl/src/ldso/dlerror.c",
+        "system/lib/libc/musl/src/ldso/dlsym.c", "system/lib/libc/musl/src/ldso/dlclose.c",
+        "system/lib/libc/musl/src/signal/block.c", "system/lib/libc/musl/src/signal/sigemptyset.c",
+        "system/lib/libc/musl/src/signal/sigfillset.c", "system/lib/libc/musl/src/signal/sigaddset.c",
+        "system/lib/libc/musl/src/signal/sigdelset.c", "system/lib/libc/musl/src/signal/sigismember.c",
+        "system/lib/libc/musl/src/signal/sigisemptyset.c", "system/lib/libc/musl/src/signal/sigandset.c",
+        "system/lib/libc/musl/src/signal/sigorset.c", "system/lib/libc/musl/src/signal/sigprocmask.c",
+        "system/lib/libc/musl/src/signal/signal.c", "system/lib/libc/musl/src/signal/siginterrupt.c",
+        "system/lib/libc/musl/src/signal/sigwait.c", "system/lib/libc/musl/src/signal/sigwaitinfo.c",
+        "system/lib/libc/musl/src/signal/sigrtmax.c", "system/lib/libc/musl/src/signal/sigrtmin.c",
+        "system/lib/libc/musl/src/signal/getitimer.c", "system/lib/libc/musl/src/signal/setitimer.c",
+        "system/lib/libc/musl/src/signal/killpg.c"
+      ] ++ (if s.getBool "PTHREADS" then #[
+          "system/lib/pthread/library_pthread.c", "system/lib/pthread/em_task_queue.c",
+          "system/lib/pthread/proxying.c", "system/lib/pthread/proxying_legacy.c",
+          "system/lib/pthread/thread_mailbox.c", "system/lib/pthread/pthread_create.c",
+          "system/lib/pthread/pthread_kill.c", "system/lib/pthread/emscripten_thread_init.c",
+          "system/lib/pthread/emscripten_yield.c", "system/lib/pthread/thread_profiler.c",
+          "system/lib/pthread/emscripten_get_next_tid.c", "system/lib/pthread/emscripten_thread_state.S",
+          "system/lib/pthread/emscripten_thread_primitives.c", "system/lib/pthread/emscripten_futex_wait.c",
+          "system/lib/pthread/emscripten_futex_wake.c", "system/lib/pthread/emscripten_atomic_wait_suspending.c"
+        ] else #[
+          "system/lib/libc/emscripten_yield_stub.c",
+          "system/lib/pthread/library_pthread_stub.c", "system/lib/pthread/pthread_self_stub.c",
+          "system/lib/pthread/proxying_stub.c",
+          "system/lib/libc/musl/src/thread/pthread_self.c",
+          "system/lib/libc/musl/src/thread/pthread_cleanup_push.c",
+          "system/lib/libc/musl/src/thread/default_attr.c",
+          "system/lib/libc/musl/src/thread/call_once.c",
+          "system/lib/libc/musl/src/thread/sem_destroy.c",
+          "system/lib/libc/musl/src/thread/sem_init.c"
+        ]) ++ (if s.getBool "MAIN_MODULE" || s.getBool "SIDE_MODULE" then #["system/lib/libc/dynlink.c"] else #[]),
+      excludes := #[
+        "memcpy.c", "memset.c", "memmove.c", "getaddrinfo.c", "getnameinfo.c",
+        "res_query.c", "res_querydomain.c", "proto.c", "syscall.c", "popen.c", "pclose.c",
+        "getgrouplist.c", "initgroups.c", "wordexp.c", "timer_create.c", "getauxval.c",
+        "lookup_name.c", "fork.c", "vfork.c", "posix_spawn.c", "execve.c", "waitid.c",
+        "system.c", "_Fork.c", "__reset_tls.c", "__init_tls.c", "__libc_start_main.c",
+        "assert.c", "exit.c", "pow_small.c", "log_small.c", "log2_small.c",
+        "accept.c", "accept4.c", "bind.c", "connect.c", "getpeername.c", "getsockname.c",
+        "getsockopt.c", "listen.c", "recv.c", "recvfrom.c", "recvmsg.c", "send.c",
+        "sendmsg.c", "sendto.c", "setsockopt.c", "shutdown.c", "socket.c", "socketpair.c",
+        "clone.c", "pthread_create.c", "pthread_kill.c", "pthread_sigmask.c",
+        "__set_thread_area.c", "synccall.c", "__syscall_cp.c", "__tls_get_addr.c",
+        "__unmapself.c", "syscall_cp.c", "tls.c", "pthread_setname_np.c", "pthread_getname_np.c"
+      ],
+      extraCflags := #["-Os", "-fno-inline-functions", "-fno-builtin"] ++ muslFlags ++ mtFlags ++ asanFlags ++ dbgFlags },
     -- 7. libc_optz
     { name := "libc_optz", fileName := s!"libc_optz{mtSuf}{asanSuf}{dbgSuf}.a",
       includes := muslIncludes, extraCflags := muslFlags ++ mtFlags ++ asanFlags ++ dbgFlags },
@@ -175,25 +266,67 @@ def getUsableSystemLibraries (s : SettingsManager) : Std.HashMap String SysLibSp
     { name := "crt1_proxy_main", fileName := "crt1_proxy_main.o", ext := ".o", forceObjectFiles := true,
       srcFiles := #["system/lib/libc/crt1_proxy_main.c"] },
     { name := "crtbegin-mt", fileName := "crtbegin-mt.o", ext := ".o", forceObjectFiles := true,
-      srcFiles := #["system/lib/libc/crtbegin.c"], extraCflags := #["-pthread"] },
-    -- 16. libc++abi: [-debug][-mt|-ww][-noexcept|-legacyexcept|-wasmexcept]
+      includes := muslIncludes ++ #["system/lib/libc"],
+      srcFiles := #["system/lib/pthread/emscripten_tls_init.c"],
+      extraCflags := muslFlags ++ #["-pthread"] },
+    -- 16. libc++abi: [-debug][-mt|-ww][-noexcept|-legacyexcept|-wasmexcept] (matches tools/system_libs.py:1648-1720)
     { name := "libc++abi", fileName := s!"libc++abi{cxxAbiDbgSuf}{mtSuf}{ehSuf}.a",
-      isCxx := true, srcDirs := #["system/lib/libcxxabi/src"],
-      includes := #["system/lib/libcxxabi/include", "system/lib/libcxx/include"],
-      extraCflags := #["-std=c++20", "-D_LIBCPP_BUILDING_LIBRARY"] ++ ehFlags ++ mtFlags ++ (if cxxAbiDbg then #[] else #["-DNDEBUG"]) },
-    -- 17. libc++: [-debug][-mt|-ww][-noexcept|-legacyexcept|-wasmexcept]
+      isCxx := true,
+      includes := #["system/lib/libcxx/src", "system/lib/libunwind/include"],
+      srcFiles := #[
+        "system/lib/libcxxabi/src/abort_message.cpp", "system/lib/libcxxabi/src/cxa_aux_runtime.cpp",
+        "system/lib/libcxxabi/src/cxa_default_handlers.cpp", "system/lib/libcxxabi/src/cxa_demangle.cpp",
+        "system/lib/libcxxabi/src/cxa_guard.cpp", "system/lib/libcxxabi/src/cxa_handlers.cpp",
+        "system/lib/libcxxabi/src/cxa_virtual.cpp", "system/lib/libcxxabi/src/cxa_thread_atexit.cpp",
+        "system/lib/libcxxabi/src/fallback_malloc.cpp", "system/lib/libcxxabi/src/stdlib_new_delete.cpp",
+        "system/lib/libcxxabi/src/stdlib_exception.cpp", "system/lib/libcxxabi/src/stdlib_stdexcept.cpp",
+        "system/lib/libcxxabi/src/stdlib_typeinfo.cpp", "system/lib/libcxxabi/src/private_typeinfo.cpp",
+        "system/lib/libcxxabi/src/cxa_exception_js_utils.cpp"
+      ] ++ (if s.getBool "WASM_EXCEPTIONS" then #[
+          "system/lib/libcxxabi/src/cxa_exception_storage.cpp",
+          "system/lib/libcxxabi/src/cxa_exception.cpp",
+          "system/lib/libcxxabi/src/cxa_personality.cpp"
+        ] else if s.getInt "DISABLE_EXCEPTION_CATCHING" == 1 then #[
+          "system/lib/libcxxabi/src/cxa_noexception.cpp"
+        ] else #[
+          "system/lib/libcxxabi/src/cxa_exception_emscripten.cpp"
+        ]),
+      extraCflags := #[
+        "-Oz", "-D_LIBCXXABI_USE_FUTEX", "-D_LIBCPP_BUILDING_LIBRARY",
+        "-D_LIBCPP_AVAILABILITY_MINIMUM_HEADER_VERSION=23", "-D_LIBCXXABI_BUILDING_LIBRARY",
+        "-DLIBCXXABI_NON_DEMANGLING_TERMINATE", "-std=c++23"
+      ] ++ ehFlags ++ mtFlags ++
+        (if !s.getBool "PTHREADS" && !s.getBool "SHARED_MEMORY" then #["-D_LIBCXXABI_HAS_NO_THREADS"] else #[]) ++
+        (if s.getBool "WASM_EXCEPTIONS" then #[]
+         else if s.getInt "DISABLE_EXCEPTION_CATCHING" == 1 then #["-D_LIBCXXABI_NO_EXCEPTIONS"]
+         else #["-D__EMSCRIPTEN_EXCEPTIONS__", "-DLIBCXXABI_SILENT_TERMINATE"]) ++
+        (if cxxAbiDbg then #[] else #["-DNDEBUG"]) },
+    -- 17. libc++: [-debug][-mt|-ww][-noexcept|-legacyexcept|-wasmexcept] (matches tools/system_libs.py:1722-1765)
     { name := "libc++", fileName := s!"libc++{dbgSuf}{mtSuf}{ehSuf}.a",
-      isCxx := true, srcDirs := #["system/lib/libcxx/src"],
-      includes := #["system/lib/libcxx/include", "system/lib/libcxxabi/include"],
-      extraCflags := #["-std=c++26", "-Oz", "-D_LIBCPP_BUILDING_LIBRARY"] ++ ehFlags ++ mtFlags ++ dbgFlags },
-    -- 18. libunwind: [-mt|-ww][-noexcept|-legacyexcept|-wasmexcept]
+      isCxx := true,
+      srcDirs := #["system/lib/libcxx/src", "system/lib/libcxx/src/filesystem", "system/lib/libcxx/src/ryu", "system/lib/libcxx/src/experimental"],
+      excludes := #[
+        "xlocale_zos.cpp", "mbsnrtowcs.cpp", "wcsnrtombs.cpp", "int128_builtins.cpp", "libdispatch.cpp",
+        "locale_win32.cpp", "thread_win32.cpp", "support.cpp", "compiler_rt_shims.cpp",
+        "time_zone.cpp", "tzdb.cpp", "tzdb_list.cpp"
+      ],
+      includes := #["system/lib/libcxx/src", "system/lib/llvm-libc"],
+      extraCflags := #[
+        "-std=c++26", "-Oz", "-DLIBCXX_BUILDING_LIBCXXABI=1", "-D_LIBCPP_BUILDING_LIBRARY",
+        "-D_LIBCPP_AVAILABILITY_MINIMUM_HEADER_VERSION=23", "-D_LIBCPP_DISABLE_VISIBILITY_ANNOTATIONS",
+        "-D_LIBCPP_HAS_NO_PRAGMA_SYSTEM_HEADER", "-DLIBC_NAMESPACE=__llvm_libc"
+      ] ++ ehFlags ++ mtFlags ++ dbgFlags },
+    -- 18. libunwind: [-mt|-ww][-noexcept|-legacyexcept|-wasmexcept] (matches tools/system_libs.py:1766-1795)
     { name := "libunwind", fileName := s!"libunwind{mtSuf}{ehSuf}.a",
-      forceObjectFiles := true, srcDirs := #["system/lib/libunwind/src"],
-      includes := #["system/lib/libunwind/include"], extraCflags := ehFlags ++ mtFlags },
+      forceObjectFiles := true, srcFiles := #["system/lib/libunwind/src/Unwind-wasm.c"],
+      includes := #["system/lib/libunwind/include"],
+      extraCflags := #["-Oz", "-D_LIBUNWIND_HIDE_SYMBOLS", "-DNDEBUG"] ++ ehFlags ++ mtFlags ++
+        (if !s.getBool "PTHREADS" && !s.getBool "SHARED_MEMORY" then #["-D_LIBUNWIND_HAS_NO_THREADS"] else #[]) },
     -- 19. libmalloc
     { name := "libmalloc", fileName := s!"{mallocBase}{mtSuf}{mallocDbgSuf}{mallocTraceSuf}.a",
-      forceObjectFiles := true, srcFiles := #["system/lib/dlmalloc.c", "system/lib/sbrk.c"],
-      extraCflags := mtFlags ++ dbgFlags },
+      forceObjectFiles := true, includes := #["system/lib/libc"],
+      srcFiles := #["system/lib/dlmalloc.c", "system/lib/libc/sbrk.c"],
+      extraCflags := #["-fno-builtin"] ++ mtFlags ++ dbgFlags },
     -- 20. libmimalloc
     { name := "libmimalloc", fileName := s!"libmimalloc{mtSuf}.a",
       forceObjectFiles := true, srcDirs := #["system/lib/mimalloc/src"],
@@ -201,7 +334,9 @@ def getUsableSystemLibraries (s : SettingsManager) : Std.HashMap String SysLibSp
     -- 21. libal
     { name := "libal", fileName := "libal.a", srcFiles := #["system/lib/al.c"] },
     -- 22. libGL
-    { name := "libGL", fileName := s!"libGL{glSuf}.a", srcDirs := #["system/lib/gl"], extraCflags := mtFlags },
+    { name := "libGL", fileName := s!"libGL{glSuf}.a",
+      srcFiles := #["system/lib/gl/gl.c", "system/lib/gl/webgl1.c", "system/lib/gl/libprocaddr.c", "system/lib/gl/webgl2.c"],
+      extraCflags := #["-Oz"] ++ mtFlags },
     -- 23. libembind
     { name := "libembind", fileName := s!"libembind{mtSuf}{if s.getBool "USE_RTTI" then "-rtti" else ""}.a",
       neverForce := true, isCxx := true, srcDirs := #["system/lib/embind"],
@@ -220,7 +355,9 @@ def getUsableSystemLibraries (s : SettingsManager) : Std.HashMap String SysLibSp
     { name := "libwasmfs_noderawfs", fileName := "libwasmfs_noderawfs.a",
       isCxx := true, srcFiles := #["system/lib/wasmfs/noderawfs_root.cpp"] },
     -- 29. libhtml5
-    { name := "libhtml5", fileName := "libhtml5.a", srcDirs := #["system/lib/html5"] },
+    { name := "libhtml5", fileName := "libhtml5.a",
+      includes := #["system/lib/libc"], srcDirs := #["system/lib/html5"],
+      extraCflags := #["-Oz"] },
     -- 30..35. Sanitizer libraries
     { name := "libclang_rt.ubsan_minimal", fileName := s!"libclang_rt.ubsan_minimal{mtSuf}.a",
       neverForce := true, forceObjectFiles := true, isCxx := true,
@@ -242,13 +379,15 @@ def getUsableSystemLibraries (s : SettingsManager) : Std.HashMap String SysLibSp
       srcDirs := #["system/lib/compiler-rt/lib/asan"], extraCflags := mtFlags },
     -- 36. libstandalonewasm
     { name := "libstandalonewasm", fileName := s!"libstandalonewasm{saSuf}.a",
-      forceObjectFiles := true, includes := muslIncludes,
+      forceObjectFiles := true, includes := muslIncludes ++ #["system/lib/libc"],
       srcDirs := #["system/lib/standalone"], extraCflags := muslFlags ++ mtFlags },
     -- 37. libjsmath
     { name := "libjsmath", fileName := "libjsmath.a", srcDirs := #["system/lib/jsmath"] },
     -- 38. libstubs
     { name := "libstubs", fileName := s!"libstubs{dbgSuf}.a",
-      srcDirs := #["system/lib/libc"], extraCflags := dbgFlags },
+      includes := #["system/lib/libc/musl/src/include"],
+      srcFiles := #["system/lib/libc/emscripten_syscall_stubs.c", "system/lib/libc/emscripten_libc_stubs.c"],
+      extraCflags := dbgFlags },
     -- 39. libopenmp
     { name := "libopenmp", fileName := "libopenmp.a",
       neverForce := true, srcDirs := #["system/lib/openmp"], extraCflags := #["-O3", "-pthread"] }
@@ -313,18 +452,20 @@ private def cleanBuildEnv : EnvOverlay := #[
 
 /-- Collect C/C++ source files for a `SysLibSpec` relative to `emscriptenRoot`. -/
 private partial def collectSourceFiles (cfg : Config) (spec : SysLibSpec) : IO (Array System.FilePath) := do
+  let exclSet := Std.HashSet.ofList spec.excludes.toList
   let mut out : Array System.FilePath := #[]
   for f in spec.srcFiles do
     let p := cfg.pathFromRoot f
-    if ← isRegularFile p then out := out.push p
+    if ← isRegularFile p then
+      out := out.push p
   for d in spec.srcDirs do
     let dp := cfg.pathFromRoot d
     if ← dp.pathExists then
       let entries ← dp.readDir
       for e in entries do
-        if ← isRegularFile e.path then
+        if (← isRegularFile e.path) && !exclSet.contains e.fileName then
           let ext := getFileSuffix e.fileName
-          if ext == ".c" || ext == ".cpp" || ext == ".cc" || ext == ".S" then
+          if ext == ".c" || ext == ".S" || ext == ".s" || (spec.isCxx && (ext == ".cpp" || ext == ".cc")) then
             out := out.push e.path
   return out
 
@@ -350,6 +491,8 @@ def buildSystemLib (cfg : Config) (cache : Cache) (s : SettingsManager) (opts : 
     let mut baseFlags : Array String := #[
       "-target", targetTriple,
       "--sysroot=" ++ cache.getSysroot.toString,
+      "-DEMSCRIPTEN", "-D__EMSCRIPTEN__",
+      "-Xclang", "-iwithsysroot/include/compat",
       "-O2", "-g", "-fno-unroll-loops", "-Wno-everything"
     ]
     if let some lto := opts.lto then

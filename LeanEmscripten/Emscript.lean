@@ -134,7 +134,7 @@ def makeInvokeWrapper (sig : String) : String := Id.run do
   s!"    {retPrefix}getWasmTableEntry(index)({callArgs});\n" ++
   "  } catch(e) {\n" ++
   "    stackRestore(sp);\n" ++
-  "    if (e !== e+0) throw e;\n" ++
+  "    if (!(e instanceof EmscriptenEH)) throw e;\n" ++
   s!"    _setThrew(1, 0);{defaultRet}\n" ++
   "  }\n" ++
   "}"
@@ -202,6 +202,29 @@ def updateSettingsGlue (s : SettingsManager) (md : Wasm.Metadata)
   cur := cur.setRaw "RODATA_END" (.int (Int.ofNat md.rodataEnd))
   cur := cur.setRaw "HAVE_EM_ASM" (.bool (cur.getBool "MAIN_MODULE" || !md.emAsmConsts.isEmpty))
 
+  -- Expand Embind / Emval AOT invoker signatures (exact port of `tools/emscripten.py:109-130`)
+  let tf (b : Bool) : String := if b then "t" else "f"
+  if !md.embindInvokers.isEmpty then
+    let impSet := Std.HashSet.ofList md.imports.toList
+    let hasValueTypes := impSet.contains "_embind_register_value_object" || impSet.contains "_embind_register_value_array"
+    let hasSmartPtr := impSet.contains "_embind_register_smart_ptr"
+    let mut expanded : Std.HashSet String := {}
+    for inv in md.embindInvokers do
+      let pfx := s!"{tf inv.isMethod}{tf inv.returns}{tf inv.isAsync}"
+      expanded := expanded.insert s!"{pfx}n{inv.argCount}"
+      if hasValueTypes && inv.argCount > 0 && !inv.isAsync && cur.getInt "ASYNCIFY" != 1 then
+        expanded := expanded.insert s!"{pfx}s{inv.argCount}"
+      if (hasValueTypes && inv.argCount > 0) || (hasSmartPtr && (inv.argCount > 0 || inv.isMethod)) then
+        expanded := expanded.insert s!"{pfx}d{inv.argCount}"
+    let sortedInv := expanded.toList.toArray.qsort (· < ·)
+    cur := cur.setRaw "EMBIND_INVOKERS" (.list sortedInv)
+  if !md.emvalInvokers.isEmpty then
+    let mut emvalSet : Std.HashSet String := {}
+    for inv in md.emvalInvokers do
+      emvalSet := emvalSet.insert s!"{inv.kind}{tf inv.returns}{inv.argCount}"
+    let sortedEmval := emvalSet.toList.toArray.qsort (· < ·)
+    cur := cur.setRaw "EMVAL_INVOKERS" (.list sortedEmval)
+
   let hasMain := cur.getBool "MAIN_MODULE" || cur.getBool "PROXY_TO_PTHREAD" || cur.getBool "STANDALONE_WASM" ||
     wasmExports.contains "main" || wasmExports.contains "__main_argc_argv"
   cur := cur.setRaw "HAS_MAIN" (.bool hasMain)
@@ -216,7 +239,7 @@ def updateSettingsGlue (s : SettingsManager) (md : Wasm.Metadata)
   if hasMain && mainReadsParams then
     defInc := defInc.push (if cur.getBool "MEMORY64" then "$HEAPU64" else "$HEAPU32")
   if !md.invokeFuncs.isEmpty then
-    defInc := defInc.push "$getWasmTableEntry"
+    defInc := defInc ++ #["$getWasmTableEntry", "$stackSave", "$stackRestore"]
   for depStr in md.jsDeps do
     for d in depStr.splitOn "," do
       let td := strTrim d
@@ -505,6 +528,67 @@ def runEmscript (cfg : Config) (cache : Cache) (s : SettingsManager)
     for inv in md.invokeFuncs do
       let sig := if inv.startsWith "invoke_" then strDrop inv 7 else inv
       modParts := modParts.push (makeInvokeWrapper sig)
+
+  -- Emit `applySignatureConversions(wasmExports)` when MEMORY64 or CAN_ADDRESS_2GB is enabled!
+  if cur.getBool "MEMORY64" || cur.getBool "CAN_ADDRESS_2GB" then
+    let mem64 := cur.getBool "MEMORY64"
+    let mut nativeSigs : Std.HashMap String String := Std.HashMap.ofList [
+      ("malloc", "pp"), ("calloc", "ppp"), ("realloc", "ppp"), ("free", "_p"),
+      ("memalign", "ppp"), ("aligned_alloc", "ppp"), ("sbrk", "pp"),
+      ("emscripten_stack_get_current", "p"), ("emscripten_stack_restore", "_p"),
+      ("emscripten_stack_alloc", "pp"), ("emscripten_stack_get_base", "p"),
+      ("emscripten_stack_get_end", "p"), ("emscripten_stack_get_free", "p"),
+      ("stackSave", "p"), ("stackRestore", "_p"), ("stackAlloc", "pp"),
+      ("__main_argc_argv", "__p"), ("main", "__p"),
+      ("_emscripten_stack_restore", "_p"), ("_emscripten_stack_alloc", "pp")
+    ]
+    for sc in cur.getList "SIGNATURE_CONVERSIONS" do
+      match sc.splitOn ":" with
+      | [sym, sig] => nativeSigs := nativeSigs.insert sym sig
+      | _ => pure ()
+    let mut seenSigs : Std.HashSet String := {}
+    let mut wrapLines : Array String := #["function applySignatureConversions(wasmExports) {"]
+    let mut wrappedFns : Array (String × String) := #[]
+    for (sym, ft) in md.functionExports.toList do
+      let sigOpt :=
+        match nativeSigs.get? sym with
+        | some s => some s
+        | none =>
+          if sym.startsWith "dynCall_" && ft.params[0]? == some Wasm.ValType.i64 then
+            let raw := (sym.splitOn "_").getLastD ""
+            let chars := raw.toList.map fun c => if c == 'p' then 'p' else '_'
+            some (String.ofList (match chars with | r :: ps => r :: 'p' :: ps | [] => ['_', 'p']))
+          else none
+      if let some sig := sigOpt then
+        let chars := sig.toList
+        let retCh := chars.headD '_'
+        let paramChs := chars.tailD []
+        if mem64 || retCh == 'p' then
+          if !seenSigs.contains sig then
+            seenSigs := seenSigs.insert sig
+            let pNames := (List.range paramChs.length).map fun i => s!"a{i}"
+            let callArgs := (List.range paramChs.length).map fun i =>
+              let p := s!"a{i}"
+              let ch := paramChs[i]!
+              if mem64 && ch == 'p' then s!"BigInt({p})"
+              else if mem64 && ch == 'P' then s!"({p} !== undefined ? BigInt({p}) : 0n)"
+              else p
+            let callExpr := s!"f({", ".intercalate callArgs})"
+            let retExpr :=
+              if mem64 && retCh == 'p' then s!"Number({callExpr})"
+              else if !mem64 && retCh == 'p' then s!"({callExpr}) >>> 0"
+              else callExpr
+            wrapLines := wrapLines.push s!"  function makeWrapper_{sig}(f) \{ return ({", ".intercalate pNames}) => {retExpr}; }"
+          wrappedFns := wrappedFns.push (sym, sig)
+    if !wrappedFns.isEmpty then
+      wrapLines := wrapLines.push "  var origExports = wasmExports;"
+      wrapLines := wrapLines.push "  wasmExports = {};"
+      for (sym, sig) in wrappedFns do
+        wrapLines := wrapLines.push s!"  wasmExports['{sym}'] = makeWrapper_{sig}(origExports['{sym}']);"
+      wrapLines := wrapLines.push "  Object.setPrototypeOf(wasmExports, origExports);"
+    wrapLines := wrapLines.push "  return wasmExports;"
+    wrapLines := wrapLines.push "}"
+    modParts := modParts.push ("\n".intercalate wrapLines.toList)
 
   let moduleSection := "\n\n".intercalate modParts.toList ++ "\n"
   let fullJs := applyStaticCodeHooks fwd (pre ++ moduleSection ++ post)

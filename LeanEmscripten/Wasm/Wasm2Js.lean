@@ -557,12 +557,11 @@ def compileWasm2Js (m : WasmModule) : String := Id.run do
     let ft := m.getFunctionType? fIdx |>.getD { params := #[], results := #[] }
     out := out.push (compileFuncToJs m fIdx body ft funcNames globalNames)
 
-  -- Initialize table elements
+  -- Initialize table elements (pure JS table — zero WebAssembly.Table dependency!)
   let hasTable := !m.tables.isEmpty || m.numImportedTables > 0
   if hasTable then
     let initSz := match m.tables[0]? with | some t => t.limits.initial | none => 16
-    out := out.push s!"  if (!wasmTable) wasmTable = new WebAssembly.Table(\{ initial: {initSz}, element: 'anyfunc' });"
-    out := out.push "  var __tblArr = [];"
+    out := out.push s!"  var __tblArr = new Array({initSz});"
     for el in m.elements do
       match el with
       | .activeFuncs offExpr fidxs =>

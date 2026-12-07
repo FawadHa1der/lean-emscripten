@@ -205,20 +205,25 @@ def installParseTools (env : JsScope) (cts : CompileTimeState) : IO Unit := do
   let wasmWorkers := s.getBool "WASM_WORKERS"
   let exportEs6 := s.getBool "EXPORT_ES6"
 
-  -- Static hook arrays & addAt* helpers
-  let regHook (fnName : String) (ref : IO.Ref (Array String)) : IO Unit := do
+  -- Static hook arrays & addAt* helpers (expose real JS globals ATPRERUNS, ATINITS, etc. so postsets can .push/.unshift!)
+  let regHook (arrName fnName : String) (ref : IO.Ref (Array String)) : IO Unit := do
+    let arrVal ← env.mkArr #[]
+    env.define arrName arrVal
     let _ ← env.defineNative fnName fun sc _ args => do
       let code ← sc.toJsString (args.getD 0 (.str ""))
-      if !code.isEmpty then ref.modify (·.push code)
+      if !code.isEmpty then
+        ref.modify (·.push code)
+        if let .arr aid := arrVal then
+          sc.setArr aid ((← sc.getArr aid).push (.str code))
       return .str ""
 
-  regHook "addAtModule" cts.atModules
-  regHook "addAtPreRun" cts.atPreRuns
-  regHook "addAtInit" cts.atInits
-  regHook "addAtPostCtor" cts.atPostCtors
-  regHook "addAtPreMain" cts.atMains
-  regHook "addAtPostRun" cts.atPostRuns
-  regHook "addAtExit" cts.atExits
+  regHook "ATMODULES" "addAtModule" cts.atModules
+  regHook "ATPRERUNS" "addAtPreRun" cts.atPreRuns
+  regHook "ATINITS" "addAtInit" cts.atInits
+  regHook "ATPOSTCTORS" "addAtPostCtor" cts.atPostCtors
+  regHook "ATMAINS" "addAtPreMain" cts.atMains
+  regHook "ATPOSTRUNS" "addAtPostRun" cts.atPostRuns
+  regHook "ATEXITS" "addAtExit" cts.atExits
 
   -- Diagnostics inside JS compiler
   let _ ← env.defineNative "assert" fun sc _ args => do

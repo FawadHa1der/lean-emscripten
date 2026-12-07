@@ -387,7 +387,7 @@ def runJsify (s : SettingsManager) (srcDir : System.FilePath) : IO (String × Fo
     return .str out
 
   let libFiles := calculateLibraries s srcDir
-  let libMap ← loadAllLibraries env cts libFiles
+  let mut libMap ← loadAllLibraries env cts libFiles
 
   -- Determine root JS symbols to include
   let mut toInclude : Array String := #["$wasmMemory", "$wasmTable"]
@@ -396,6 +396,9 @@ def runJsify (s : SettingsManager) (srcDir : System.FilePath) : IO (String × Fo
       "$noExitRuntime",
       "$HEAP8", "$HEAPU8", "$HEAP16", "$HEAPU16", "$HEAP32", "$HEAPU32", "$HEAPF32", "$HEAPF64"
     ]
+    let incomingApi := s.getList "INCOMING_MODULE_JS_API"
+    if incomingApi.contains "preRun" then toInclude := toInclude.push "$onPreRuns"
+    if incomingApi.contains "postRun" then toInclude := toInclude.push "$onPostRuns"
     if s.getBool "WASM_BIGINT" then
       toInclude := toInclude ++ #["$HEAP64", "$HEAPU64"]
   -- Scan PRE_JS_FILES, POST_JS_FILES, and EM_JS_SNIPPETS for implicit runtime helpers (matching jsifier.mjs:683-691)
@@ -464,21 +467,76 @@ def runJsify (s : SettingsManager) (srcDir : System.FilePath) : IO (String × Fo
       librarySymbols := librarySymbols.push mangled
       if entry.isExport then extraExports := extraExports.push mangled
 
+      let wasmBigInt := s.getBool "WASM_BIGINT"
+      let mem64 := s.getBool "MEMORY64"
+      let canAddr2Gb := s.getBool "CAN_ADDRESS_2GB"
+
       let emitDecl (trimmed : String) : String :=
-        if trimmed.startsWith "function(" || trimmed.startsWith "function (" then
-          s!"  function {mangled}{strDrop trimmed 8}"
-        else if trimmed.startsWith "async function(" || trimmed.startsWith "async function (" then
-          s!"  async function {mangled}{strDrop trimmed 14}"
-        else if trimmed.startsWith (sym ++ "(") || trimmed.startsWith (sym ++ " (") then
-          s!"  function {mangled}{strDrop trimmed sym.length}"
-        else if trimmed.startsWith ("async " ++ sym ++ "(") || trimmed.startsWith ("async " ++ sym ++ " (") then
-          s!"  async function {mangled}{strDrop trimmed (6 + sym.length)}"
-        else if trimmed.startsWith (mangled ++ "(") || trimmed.startsWith (mangled ++ " (") then
-          s!"  function {mangled}{strDrop trimmed mangled.length}"
-        else if trimmed.startsWith ("async " ++ mangled ++ "(") || trimmed.startsWith ("async " ++ mangled ++ " (") then
-          s!"  async function {mangled}{strDrop trimmed (6 + mangled.length)}"
-        else
-          s!"  var {mangled} = {trimmed};"
+        -- Compute base declaration (named `targetName`)
+        let mkBase (targetName : String) : String :=
+          if trimmed.startsWith "function(" || trimmed.startsWith "function (" then
+            s!"  function {targetName}{strDrop trimmed 8}"
+          else if trimmed.startsWith "async function(" || trimmed.startsWith "async function (" then
+            s!"  async function {targetName}{strDrop trimmed 14}"
+          else if trimmed.startsWith (sym ++ "(") || trimmed.startsWith (sym ++ " (") then
+            s!"  function {targetName}{strDrop trimmed sym.length}"
+          else if trimmed.startsWith ("async " ++ sym ++ "(") || trimmed.startsWith ("async " ++ sym ++ " (") then
+            s!"  async function {targetName}{strDrop trimmed (6 + sym.length)}"
+          else if trimmed.startsWith (mangled ++ "(") || trimmed.startsWith (mangled ++ " (") then
+            s!"  function {targetName}{strDrop trimmed mangled.length}"
+          else if trimmed.startsWith ("async " ++ mangled ++ "(") || trimmed.startsWith ("async " ++ mangled ++ " (") then
+            s!"  async function {targetName}{strDrop trimmed (6 + mangled.length)}"
+          else
+            s!"  var {targetName} = {trimmed};"
+        -- Apply upstream `jsifier.mjs:445-516` `i53abi` / `MEMORY64` BigInt <-> Number ABI wrapper when needed!
+        match entry.sig with
+        | some sigStr =>
+          let sigChars := sigStr.toList
+          let retTy := sigChars.headD 'v'
+          let paramTys := sigChars.tailD []
+          let needsParamConv := paramTys.any fun t =>
+            (wasmBigInt && ((mem64 && t == 'p') || (entry.isI53Abi && t == 'j'))) ||
+            (!wasmBigInt && entry.isI53Abi && t == 'j') ||
+            (canAddr2Gb && t == 'p')
+          let needsRetConv := (retTy == 'j' && entry.isI53Abi) || (retTy == 'p' && mem64)
+          if !isJsOnlySymbol sym && (needsParamConv || needsRetConv) then
+            let innerName := mangled ++ "__inner"
+            let baseDecl := mkBase innerName
+            let (outerParams, callArgs) := Id.run do
+              let mut op : Array String := #[]
+              let mut ca : Array String := #[]
+              let mut idx : Nat := 0
+              for t in paramTys do
+                let nm := s!"_a{idx}"
+                idx := idx + 1
+                if wasmBigInt && ((mem64 && t == 'p') || (entry.isI53Abi && t == 'j')) then
+                  op := op.push nm
+                  ca := ca.push s!"bigintToI53Checked({nm})"
+                else if !wasmBigInt && entry.isI53Abi && t == 'j' then
+                  op := op.push (nm ++ "_lo")
+                  op := op.push (nm ++ "_hi")
+                  ca := ca.push s!"convertI32PairToI53Checked({nm}_lo, {nm}_hi)"
+                else if canAddr2Gb && t == 'p' then
+                  op := op.push nm
+                  ca := ca.push s!"({nm} >>> 0)"
+                else
+                  op := op.push nm
+                  ca := ca.push nm
+              return (op, ca)
+            let asyncPfx := if entry.isAsync then "async " else ""
+            let awaitPfx := if entry.isAsync then "await " else ""
+            let callExpr := s!"{awaitPfx}{innerName}({", ".intercalate callArgs.toList})"
+            let bodyLine :=
+              if retTy == 'v' then s!"    {callExpr};"
+              else if needsRetConv then
+                if wasmBigInt then s!"    return BigInt({callExpr});"
+                else s!"    var _r = {callExpr}; setTempRet0(Math.floor(_r / 4294967296)); return _r | 0;"
+              else s!"    return {callExpr};"
+            baseDecl ++ "\n" ++
+              s!"  {asyncPfx}function {mangled}({", ".intercalate outerParams.toList}) \{\n{bodyLine}\n  }"
+          else
+            mkBase mangled
+        | none => mkBase mangled
 
       -- Handle string values: alias vs `=expr` vs const string literal vs raw JS snippet
       match entry.val with
@@ -527,10 +585,40 @@ def runJsify (s : SettingsManager) (srcDir : System.FilePath) : IO (String × Fo
         proxiedFuncs := proxiedFuncs.push mangled
     else
       if visiting.contains sym then continue
-      let some entry := libMap.get? sym | continue
+      let entryOpt := libMap.get? sym
+      let mkCatchSynth (base : LibSymbol) : LibSymbol :=
+        let nStr := strDrop sym 26
+        let n := nStr.toNat?.getD 0
+        let argNames := (List.range n).map fun i => s!"a{i}"
+        let argList := ", ".intercalate argNames
+        let fnCode := s!"function({argList}) \{ return findMatchingCatch([{argList}]); }"
+        { base with val := .str fnCode, deps := base.deps.push "$findMatchingCatch" }
+      let entry ← match entryOpt with
+        | some e =>
+          if sym.startsWith "__cxa_find_matching_catch_" && e.val.typeofStr == "undefined" then
+            let synth := mkCatchSynth e
+            libMap := libMap.insert sym synth
+            pure synth
+          else pure e
+        | none =>
+          if sym.startsWith "__cxa_find_matching_catch_" then
+            let synth := mkCatchSynth {}
+            libMap := libMap.insert sym synth
+            pure synth
+          else continue
       visiting := visiting.insert sym
       stack := stack.push (sym, true)
       let mut deps : Array String := entry.deps
+      -- Add i53abi / MEMORY64 conversion helpers as dependencies if this symbol's sig needs them
+      if !isJsOnlySymbol sym then
+        if let some sigStr := entry.sig then
+          let paramTys := sigStr.toList.tailD []
+          let wasmBigInt := s.getBool "WASM_BIGINT"
+          let mem64 := s.getBool "MEMORY64"
+          if wasmBigInt && paramTys.any (fun t => (mem64 && t == 'p') || (entry.isI53Abi && t == 'j')) then
+            deps := deps.push "$bigintToI53Checked"
+          if !wasmBigInt && entry.isI53Abi && paramTys.any (fun t => t == 'j') then
+            deps := deps.push "$convertI32PairToI53Checked"
       for dynFn in entry.dynDeps do
         let res ← callJsVal env dynFn .undef #[]
         match res with
@@ -607,6 +695,18 @@ def runJsify (s : SettingsManager) (srcDir : System.FilePath) : IO (String × Fo
   if modVal.isTruthy && modVal.asString != "instance" then
     outParts := outParts.push (← renderTemplate postModularizeFile)
 
+  let readHookArr (arrName : String) (ref : IO.Ref (Array String)) : IO String := do
+    let mut items : Array String := #[]
+    match (← env.lookup? arrName) with
+    | some (.arr aid) =>
+      for v in (← env.getArr aid) do
+        let s ← env.toJsString v
+        if !s.isEmpty then items := items.push s
+    | _ => pure ()
+    for s in (← ref.get) do
+      if !s.isEmpty && !items.contains s then items := items.push s
+    return "\n  ".intercalate items.toList
+
   let glue := "\n".intercalate outParts.toList
   let forwarded : ForwardedData := {
     librarySymbols := dedupPreserveOrder librarySymbols
@@ -615,13 +715,13 @@ def runJsify (s : SettingsManager) (srcDir : System.FilePath) : IO (String × Fo
     warnings := ← cts.warningsRef.get
     asyncFuncs := dedupPreserveOrder asyncFuncs
     libraryDefinitions := libDefs
-    atModules := "\n  ".intercalate (← cts.atModules.get).toList
-    atPreRuns := "\n  ".intercalate (← cts.atPreRuns.get).toList
-    atInits := "\n  ".intercalate (← cts.atInits.get).toList
-    atPostCtors := "\n  ".intercalate (← cts.atPostCtors.get).toList
-    atMains := "\n  ".intercalate (← cts.atMains.get).toList
-    atPostRuns := "\n  ".intercalate (← cts.atPostRuns.get).toList
-    atExits := "\n  ".intercalate (← cts.atExits.get).toList
+    atModules := ← readHookArr "ATMODULES" cts.atModules
+    atPreRuns := ← readHookArr "ATPRERUNS" cts.atPreRuns
+    atInits := ← readHookArr "ATINITS" cts.atInits
+    atPostCtors := ← readHookArr "ATPOSTCTORS" cts.atPostCtors
+    atMains := ← readHookArr "ATMAINS" cts.atMains
+    atPostRuns := ← readHookArr "ATPOSTRUNS" cts.atPostRuns
+    atExits := ← readHookArr "ATEXITS" cts.atExits
   }
   return (glue, forwarded)
 

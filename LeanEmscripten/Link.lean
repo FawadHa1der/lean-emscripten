@@ -27,6 +27,9 @@ import LeanEmscripten.Wasm.CtorEval
 import LeanEmscripten.Wasm.Wasm2Js
 import LeanEmscripten.Wasm.Split
 import LeanEmscripten.Js.Manipulation
+import LeanEmscripten.Js.Eval
+import LeanEmscripten.Js.Preprocessor
+import LeanEmscripten.Js.ParseTools
 import LeanEmscripten.Js.Jsifier
 import LeanEmscripten.Js.Optimizer
 import LeanEmscripten.Tools.FilePackager
@@ -57,6 +60,10 @@ def phaseLinkerSetup (s : SettingsManager) (fm : FeatureMatrix) (opts : EmccOpti
     if cur.getInt "ASSERTIONS" >= 1 then
       cur := cur.setRaw "STACK_OVERFLOW_CHECK" (.int 1)
 
+  -- --no-entry disables EXPECT_MAIN (selects crt1_reactor.o for STANDALONE_WASM)
+  if opts.noEntry then
+    cur := cur.setRaw "EXPECT_MAIN" (.int 0)
+
   -- Output format implications
   if oformat == .mjs then
     if !cur.userSettings.contains "EXPORT_ES6" then
@@ -86,10 +93,17 @@ def phaseLinkerSetup (s : SettingsManager) (fm : FeatureMatrix) (opts : EmccOpti
   -- Auto-enable features from browser/Node minimum version matrix
   cur := fm.autoEnableFeatures cur
 
-  -- WASM=0 (Wasm2Js) disables WASM_BIGINT
+  -- WASM=0 (Wasm2Js) sets WASM2JS=1 and disables WASM_BIGINT
   if !cur.getBool "WASM" then
+    cur := cur.setRaw "WASM2JS" (.int 1)
     cur := cur.setRaw "WASM_BIGINT" (.int 0)
     cur := cur.setRaw "IMPORTED_MEMORY" (.int 0)
+
+  -- SINGLE_FILE without binary encoding needs $base64Decode
+  if cur.getBool "SINGLE_FILE" && cur.getBool "WASM" && !cur.getBool "SINGLE_FILE_BINARY_ENCODE" then
+    cur := cur.setRaw "SUPPORT_BASE64_EMBEDDING" (.int 1)
+    cur := cur.setRaw "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE"
+      (.list (dedupPreserveOrder (cur.getList "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE" |>.push "$base64Decode")))
 
   -- Memory page alignment (64KB); default INITIAL_MEMORY = -1 -> 16MB (link.py:515)
   let rawInitMem := cur.getInt "INITIAL_MEMORY"
@@ -128,14 +142,66 @@ def phaseLinkerSetup (s : SettingsManager) (fm : FeatureMatrix) (opts : EmccOpti
   return cur
 
 /--
+Encode a Wasm binary as a JS string literal matching `tools/link.py:binary_encode`
+for `SINGLE_FILE && SINGLE_FILE_BINARY_ENCODE` (decoded by `src/binaryDecode.js`).
+Uses `\x00` for NUL bytes so the JS source remains NUL-free while preserving exact `.length`.
+-/
+def binaryEncodeJsString (data : ByteArray) : String := Id.run do
+  let mut singleQuotes : Nat := 0
+  let mut doubleQuotes : Nat := 0
+  for b in data.data do
+    if b == 0x27 then singleQuotes := singleQuotes + 1
+    else if b == 0x22 then doubleQuotes := doubleQuotes + 1
+  let quoteByte : UInt8 := if singleQuotes < doubleQuotes then 0x27 else 0x22
+  let quoteChar : Char := Char.ofNat quoteByte.toNat
+  let mut out := String.singleton quoteChar
+  for b in data.data do
+    if b == quoteByte then
+      out := out.push '\\'
+      out := out.push quoteChar
+    else if b == 0x00 then
+      out := out ++ "\\x00"
+    else if b == 0x0d then
+      out := out ++ "\\r"
+    else if b == 0x0a then
+      out := out ++ "\\n"
+    else if b == 0x5c then
+      out := out ++ "\\\\"
+    else
+      out := out.push (Char.ofNat b.toNat)
+  out := out.push quoteChar
+  return out
+
+/--
+Wrap generated JS in upstream `src/modularize.js` factory function (`tools/link.py:modularize`)
+supporting `MODULARIZE=1`, `EXPORT_ES6=1`, CJS/AMD UMD exports, pthreads, and wasm workers.
+-/
+def modularizeJs (cfg : Config) (s : SettingsManager) (innerJs : String) : IO String := do
+  let srcDir := cfg.pathFromRoot "src"
+  let modTemplatePath := srcDir / "modularize.js"
+  if !(← isRegularFile modTemplatePath) then
+    let exportName := s.getStr "EXPORT_NAME"
+    let expLine :=
+      if s.getBool "EXPORT_ES6" then s!"export default {exportName};"
+      else s!"if (typeof exports === 'object' && typeof module === 'object') \{ module.exports = {exportName}; module.exports.default = {exportName}; }"
+    return s!"async function {exportName}(moduleArg = \{}) \{\n  var Module = moduleArg;\n{innerJs}\n  return Module;\n}\n{expLine}\n"
+  let env ← Js.JsScope.mkRoot
+  Js.installStdJsBuiltins env
+  let cts ← Js.CompileTimeState.init srcDir s
+  Js.hydrateSettingsIntoEnv env s
+  Js.installParseTools env cts
+  let pre ← Js.preprocessFile env srcDir modTemplatePath
+  let modSrc ← Js.processMacros env s pre modTemplatePath.toString
+  return modSrc.replace "\"<<< INNER_JS_CODE >>>\"" innerJs
+
+/--
 Pure Lean replacement for `tools/link.py:phase_binaryen` + `phase_source_transforms`.
 Runs ALL Wasm optimizations, ctor-eval, MetaDCE, import/export minification, Wasm2Js,
-symbol map emission, separate-DWARF, and SINGLE_FILE embedding 100% natively in Lean 4!
+symbol map emission, separate-DWARF, SINGLE_FILE embedding, and MODULARIZE wrapping 100% natively in Lean 4!
 -/
 def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptions)
     (wasmTarget : System.FilePath) (jsTarget : Option System.FilePath)
     (md : Wasm.Metadata) (asyncFuncs : Array String) : IO Wasm.Metadata := do
-  let _ := cfg
   let rawBytes ← IO.FS.readBinFile wasmTarget
   let mut wasmMod ←
     match Wasm.parseModule rawBytes with
@@ -147,22 +213,23 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
   let shrinkLevel := (s.getInt "SHRINK_LEVEL").toNat
   let debugLevel := (s.getInt "DEBUG_LEVEL").toNat
   let hasSourceMap := s.getBool "GENERATE_SOURCE_MAP"
-  let sepDwarf := s.getStr "SEPARATE_DWARF"
+  let sepDwarfRaw := s.getStr "SEPARATE_DWARF"
+  let hasSepDwarf := !sepDwarfRaw.isEmpty && sepDwarfRaw != "0" && sepDwarfRaw != "false"
   let sepDwarfUrl := s.getStr "SEPARATE_DWARF_URL"
 
   -- 1. Pure Lean Wasm optimization + instrumentation passes (replaces `wasm-opt`!)
   let needOpt := optLevel >= 1 || shrinkLevel >= 1 ||
     s.getBool "SAFE_HEAP" || s.getInt "ASYNCIFY" == 1 ||
     s.getInt "MEMORY64" == 2 ||
-    (debugLevel == 0 && !hasSourceMap && sepDwarf.isEmpty)
+    (debugLevel == 0 && !hasSourceMap && !hasSepDwarf)
 
   let mut minifyMap : Wasm.MinifyMapping := {}
   if needOpt then
     let optOpts : Wasm.WasmOptOptions := {
       optLevel := optLevel
       shrinkLevel := shrinkLevel
-      stripDebug := debugLevel == 0 && !hasSourceMap && sepDwarf.isEmpty
-      stripDwarf := debugLevel < 3 && !hasSourceMap && sepDwarf.isEmpty
+      stripDebug := debugLevel == 0 && !hasSourceMap && !hasSepDwarf
+      stripDwarf := debugLevel < 3 && !hasSourceMap && !hasSepDwarf
       stripProducers := optLevel >= 2 || shrinkLevel >= 1
       zeroFilledMemory := !s.getBool "IMPORTED_MEMORY" && !s.getBool "SIDE_MODULE"
       safeHeap := s.getBool "SAFE_HEAP"
@@ -221,8 +288,10 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
     IO.FS.writeFile mapPath ("\n".intercalate symLines.toList ++ (if symLines.isEmpty then "" else "\n"))
 
   -- 5. Separate DWARF (`-gseparate-dwarf[=file]`)
-  if !sepDwarf.isEmpty then
-    let dwarfPath := if sepDwarf == "1" then System.FilePath.mk (wasmTarget.toString ++ ".debug.wasm") else System.FilePath.mk sepDwarf
+  if hasSepDwarf then
+    let dwarfPath :=
+      if sepDwarfRaw == "1" || sepDwarfRaw == "true" then System.FilePath.mk (wasmTarget.toString ++ ".debug.wasm")
+      else System.FilePath.mk sepDwarfRaw
     let encoded := Wasm.encodeModule wasmMod
     IO.FS.writeBinFile dwarfPath encoded
     let stripped := (Wasm.stripDebugSectionsRaw encoded).toOption.getD encoded
@@ -242,13 +311,12 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
         let jsCode ← IO.FS.readFile jsPath
         let injected :=
           w2jsCode ++ "\n" ++
-          "if (typeof Module !== 'undefined') {\n" ++
-          "  Module['instantiateWasm'] = (imports, cb) => {\n" ++
-          "    var exp = __wasm2jsInstantiate__(imports);\n" ++
-          "    cb({ exports: exp }, {});\n" ++
-          "    return exp;\n" ++
-          "  };\n" ++
-          "}\n" ++ jsCode
+          "if (typeof Module === 'undefined') var Module = {};\n" ++
+          "Module['instantiateWasm'] = (imports, cb) => {\n" ++
+          "  var exp = __wasm2jsInstantiate__(imports);\n" ++
+          "  cb({ exports: exp }, {});\n" ++
+          "  return exp;\n" ++
+          "};\n" ++ jsCode
         IO.FS.writeFile jsPath injected
         removeRecursive wasmTarget
     else
@@ -260,27 +328,29 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
           outBytes := Wasm.encodeModule rewritten
       IO.FS.writeBinFile wasmTarget outBytes
 
-  -- 8. SINGLE_FILE=1: embed Wasm binary directly inside JS as base64 data URI!
+  -- 8. SINGLE_FILE=1: substitute upstream `<<< WASM_BINARY_DATA >>>` placeholder directly inside JS!
   if s.getBool "SINGLE_FILE" && s.getBool "WASM" then
     if let some jsPath := jsTarget then
       if ← isRegularFile wasmTarget then
         let wBytes ← IO.FS.readBinFile wasmTarget
-        let b64 := Encoding.base64Encode wBytes
-        let dataUri := s!"data:application/octet-stream;base64,{b64}"
-        let jsCode ← IO.FS.readFile jsPath
-        let wBase := pathBasename wasmTarget.toString
-        let replaced := jsCode.replace s!"wasmBinaryFile = '{wBase}'" s!"wasmBinaryFile = '{dataUri}'"
-          |>.replace s!"\"{wBase}\"" s!"\"{dataUri}\""
-          |>.replace s!"'{wBase}'" s!"'{dataUri}'"
-        let withInline :=
-          s!"var wasmBinaryFile = '{dataUri}';\n" ++
-          "if (typeof wasmBinary === 'undefined') {\n" ++
-          s!"  var _b64 = '{b64}';\n" ++
-          "  if (typeof Buffer === 'function') wasmBinary = new Uint8Array(Buffer.from(_b64, 'base64'));\n" ++
-          "  else { var _bin = atob(_b64); wasmBinary = new Uint8Array(_bin.length); for (var _i = 0; _i < _bin.length; _i++) wasmBinary[_i] = _bin.charCodeAt(_i); }\n" ++
-          "}\n" ++ replaced
-        IO.FS.writeFile jsPath withInline
+        let mut jsCode ← IO.FS.readFile jsPath
+        if s.getBool "SINGLE_FILE_BINARY_ENCODE" then
+          let binLit := binaryEncodeJsString wBytes
+          jsCode := jsCode.replace "\"<<< WASM_BINARY_DATA >>>\"" binLit
+          jsCode := jsCode.replace "\"<<< WASM_BINARY_SIZE >>>\"" (toString wBytes.size)
+        else
+          let b64 := Encoding.base64Encode wBytes
+          jsCode := jsCode.replace "<<< WASM_BINARY_DATA >>>" b64
+        IO.FS.writeFile jsPath jsCode
         removeRecursive wasmTarget
+
+  -- 9. MODULARIZE=1 / EXPORT_ES6=1: wrap generated JS using upstream `src/modularize.js`!
+  if s.getBool "MODULARIZE" && s.getStr "MODULARIZE" != "instance" then
+    if let some jsPath := jsTarget then
+      if ← isRegularFile jsPath then
+        let innerJs ← IO.FS.readFile jsPath
+        let wrapped ← modularizeJs cfg s innerJs
+        IO.FS.writeFile jsPath wrapped
 
   curMd := Wasm.updateMetadata wasmMod curMd
   return curMd
@@ -314,9 +384,9 @@ def phaseFinalEmitting (cfg : Config) (s : SettingsManager) (opts : EmccOptions)
   if oformat == .html then
     if let some jp := jsTarget then
       if s.getBool "MINIMAL_RUNTIME" then
-        generateMinimalRuntimeHtml cfg.emscriptenRoot s opts.shellHtml target jp wasmTarget
+        generateMinimalRuntimeHtml cfg.emscriptenRoot s opts.shellHtml jp wasmTarget target
       else
-        generateTraditionalHtml cfg.emscriptenRoot s opts.shellHtml target jp
+        generateTraditionalHtml cfg.emscriptenRoot s opts.shellHtml jp target
 
 /--
 Execute the full 10-phase Emscripten link pipeline (100% Pure Lean 4 + LLVM `wasm-ld` ONLY!).

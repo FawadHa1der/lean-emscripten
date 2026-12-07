@@ -41,7 +41,6 @@ def getLlvmBackendFlags (s : SettingsManager) : Array String := Id.run do
     else
       flags := flags ++ #["-mllvm", "-wasm-use-legacy-eh=0"]
   else if s.getInt "DISABLE_EXCEPTION_CATCHING" != 1 then
-    flags := flags ++ #["-mllvm", "-enable-emscripten-cxx-exceptions"]
     let allow := s.getList "EXCEPTION_CATCHING_ALLOWED"
     if !allow.isEmpty then
       flags := flags ++ #["-mllvm", "-emscripten-cxx-exceptions-allowed=" ++ ",".intercalate allow.toList]
@@ -106,14 +105,15 @@ def getCflags (cfg : Config) (cache : Cache) (s : SettingsManager) (opts : EmccO
   else
     flags := flags ++ #["-mthread-model", "single"]
 
-  -- Exceptions
+  -- Exceptions (matching upstream `tools/compile.py:38-41`)
   if s.getBool "WASM_EXCEPTIONS" then
     flags := flags.push "-fwasm-exceptions"
   else if isCxx && s.getInt "DISABLE_EXCEPTION_CATCHING" == 1 && s.getBool "DISABLE_EXCEPTION_THROWING" then
     if !userFlags.contains "-fexceptions" then
       flags := flags.push "-fno-exceptions"
-  else if isCxx && s.getInt "DISABLE_EXCEPTION_CATCHING" != 1 then
-    flags := flags.push "-fexceptions"
+  else if s.getInt "DISABLE_EXCEPTION_CATCHING" != 1 then
+    flags := flags.push "-femscripten-exceptions"
+    if isCxx then flags := flags.push "-fexceptions"
 
   if s.getStr "SUPPORT_LONGJMP" == "wasm" then
     flags := flags.push "-D__WASM_SJLJ__"
@@ -164,10 +164,12 @@ def filterCompileArgs (args : Array String) : Array String := Id.run do
     let a := args[i]!
     if a == "-Wl" || a.startsWith "-Wl," || a == "-L" || a.startsWith "-L" ||
        a == "-l" || a.startsWith "-l" || a == "-Xlinker" ||
+       a == "-o" || a.startsWith "-o" ||
+       a == "--js-library" || a.startsWith "--js-library=" ||
        a == "-rpath" || a == "--rpath" || a == "-shared" || a == "-r" ||
        a == "-nostdlib" || a == "-nodefaultlibs" || a == "-nostartfiles" ||
        a == "-nostdlib++" || a == "-nolibc" then
-      if a == "-L" || a == "-l" || a == "-Xlinker" || a == "-rpath" then
+      if a == "-L" || a == "-l" || a == "-Xlinker" || a == "-rpath" || a == "-o" || a == "--js-library" then
         i := i + 2
       else
         i := i + 1

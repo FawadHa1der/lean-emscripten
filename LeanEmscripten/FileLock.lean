@@ -26,6 +26,8 @@ def FileLock.acquire (lock : FileLock) : IO Unit := do
     return
   if let some parent := lock.path.parent then
     safeEnsureDirs parent
+  if !(← lock.path.pathExists) then
+    try IO.FS.writeFile lock.path "" catch _ => pure ()
   let h ← IO.FS.Handle.mk lock.path .readWrite
   h.lock (exclusive := true)
   lock.handleRef.set (some h)

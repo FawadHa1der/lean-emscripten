@@ -679,6 +679,9 @@ def parseArguments (cfg : Config) (diag : DiagnosticsState) (fm : FeatureMatrix)
       else if v == "linux" then opts := { opts with outputEol := "\n" }
       else exitWithError s!"Invalid --output_eol value: '{v}'" diag1.toolName diag1.colorEnabled
       i := i + step; continue
+    if let some (v, step) ← matchOptVal "--js-library" then
+      st := st.setRaw "JS_LIBRARIES" (.list (st.getList "JS_LIBRARIES" |>.push v))
+      i := i + step; continue
     if let some (v, step) ← matchOptVal "--pre-js" then
       opts := { opts with preJs := opts.preJs.push v }
       i := i + step; continue

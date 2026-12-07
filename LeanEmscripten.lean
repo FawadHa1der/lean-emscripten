@@ -52,3 +52,4 @@ import LeanEmscripten.Tools.Profiler
 import LeanEmscripten.Emscript
 import LeanEmscripten.Link
 import LeanEmscripten.Driver.Emcc
+import LeanEmscripten.Proofs

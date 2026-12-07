@@ -1399,6 +1399,53 @@ def installStdJsBuiltins (sc : JsScope) : IO Unit := do
     return .regex (← env.toJsString (args.getD 0 (.str ""))) (← env.toJsString (args.getD 1 (.str "")))
   let _ ← sc.defineNative "Error" fun env _ args => do
     env.mkObj #[("message", .str (← env.toJsString (args.getD 0 (.str "")))), ("name", .str "Error")]
+  let _ ← sc.defineNative "Function" fun env _ args => do
+    if args.isEmpty then
+      return ← env.mkClosure {
+        name := some "anonymous", params := #[], body := .inr #[], scopeId := env.scopeId
+        rawSource := "function anonymous() {\n\n}"
+      }
+    let body ← env.toJsString args[args.size - 1]!
+    let mut paramNames : Array String := #[]
+    for i in [:args.size - 1] do
+      match args[i]! with
+      | .arr aid =>
+        for x in (← env.getArr aid) do
+          let s ← env.toJsString x
+          for p in s.splitOn "," do
+            let t := strTrim p
+            if !t.isEmpty then paramNames := paramNames.push t
+      | other =>
+        let s ← env.toJsString other
+        for p in s.splitOn "," do
+          let t := strTrim p
+          if !t.isEmpty then paramNames := paramNames.push t
+    let rawSrc := s!"function anonymous({", ".intercalate paramNames.toList}) \{\n{body}\n}"
+    let parsedBody : Array JsStmt := match parseJsProgram body with | .ok prog => prog.stmts | .error _ => #[]
+    env.mkClosure {
+      name := some "anonymous"
+      params := paramNames.map fun p => (p, false, none)
+      body := .inr parsedBody
+      scopeId := env.scopeId
+      rawSource := rawSrc
+    }
+  let _ ← sc.defineNative "eval" fun env _ args => do
+    match (args[0]? : Option JsVal) with
+    | some (.str code) =>
+      match parseJsExpr code with
+      | .ok e => evalExpr env e
+      | .error _ =>
+        match parseJsProgram code with
+        | .ok prog =>
+          let mut lastVal := JsVal.undef
+          for st in prog.stmts do
+            match st with
+            | .exprStmt e => lastVal ← evalExpr env e
+            | _ => let _ ← evalStmt env st
+          return lastVal
+        | .error _ => return .undef
+    | some v => return v
+    | none => return .undef
   let _ ← sc.defineNative "parseInt" fun env _ args => do
     let s ← env.toJsString (args.getD 0 (.str ""))
     let rad := match args[1]? with

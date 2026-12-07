@@ -184,7 +184,8 @@ def buildWasmLdFlags (cfg : Config) (cache : Cache) (s : SettingsManager) (opts 
     for reqExp in #[
       "__wasm_call_ctors", "emscripten_stack_init", "emscripten_stack_get_current",
       "emscripten_stack_get_free", "emscripten_stack_get_base", "emscripten_stack_get_end",
-      "_emscripten_stack_restore", "_emscripten_stack_alloc", "stackSave", "stackRestore", "stackAlloc"
+      "_emscripten_stack_restore", "_emscripten_stack_alloc", "stackSave", "stackRestore", "stackAlloc",
+      "_emscripten_tempret_set", "_emscripten_tempret_get"
     ] do
       let (fl', ex') := addExport reqExp false flags exported
       flags := fl'; exported := ex'
@@ -200,6 +201,15 @@ def buildWasmLdFlags (cfg : Config) (cache : Cache) (s : SettingsManager) (opts 
         flags := fl'; exported := ex'
     if s.getBool "WASM_EXCEPTIONS" then
       for ehSym in #["__cpp_exception", "__c_longjmp"] do
+        let (fl', ex') := addExport ehSym false flags exported
+        flags := fl'; exported := ex'
+    else if s.getInt "DISABLE_EXCEPTION_CATCHING" != 1 then
+      flags := flags ++ #["-u__cxa_can_catch", "-u_emscripten_tempret_set", "-u_emscripten_tempret_get"]
+      for ehSym in #[
+        "__cxa_can_catch", "__cxa_increment_exception_refcount",
+        "__cxa_decrement_exception_refcount", "__cxa_is_pointer_type",
+        "__cxa_free_exception", "__get_exception_message"
+      ] do
         let (fl', ex') := addExport ehSym false flags exported
         flags := fl'; exported := ex'
 

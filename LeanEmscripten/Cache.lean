@@ -132,8 +132,8 @@ def Cache.checkSanity (c : Cache) (cfg : Config) (force : Bool := false) : IO Un
   if !force then
     if cfg.skipSubprocs || c.frozenCache || ((← IO.getEnv "EMCC_SKIP_SANITY_CHECK").getD "" == "1") then
       return
-  let expected := s!"{emscriptenVersion}|{cfg.llvmRoot}"
-  let sanityFile := c.rootDir / "sanity.txt"
+  let expected := s!"{emscriptenVersion}"
+  let sanityFile := c.rootDir / "sanity_lean.txt"
   if !force && (← isRegularFile sanityFile) then
     let cur := strTrim (← IO.FS.readFile sanityFile)
     if cur == expected then return
