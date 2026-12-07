@@ -1,0 +1,263 @@
+import Std.Data.HashMap
+import Std.Data.HashSet
+import LeanEmscripten.Utils
+import LeanEmscripten.Settings
+import LeanEmscripten.Js.Eval
+import LeanEmscripten.Js.Preprocessor
+import LeanEmscripten.Js.ParseTools
+
+namespace LeanEmscripten.Js
+
+/-- Entry in the JS `LibraryManager` table for a single library symbol (port of `src/modules.mjs`). -/
+structure LibSymbol where
+  val        : JsVal := .undef
+  deps       : Array String := #[]
+  dynDeps    : Array JsVal := #[]
+  sig        : Option String := none
+  postset    : Option JsVal := none
+  proxy      : Option String := none
+  isAsync    : Bool := false
+  isInternal : Bool := false
+  isExport   : Bool := false
+  isConst    : Bool := false
+  isForce    : Bool := false
+  isI53Abi   : Bool := false
+  docs       : Option String := none
+
+def isJsOnlySymbol (sym : String) : Bool :=
+  sym.startsWith "$"
+
+def mangleCSymbolName (f : String) : String :=
+  let base := if f == "__main_argc_argv" then "main" else f
+  if base.startsWith "$" then strDrop base 1 else "_" ++ base
+
+/-- Compute exact ordered list of JS library files to load (port of `src/modules.mjs:calculateLibraries`). -/
+def calculateLibraries (s : SettingsManager) (srcDir : System.FilePath) : Array System.FilePath := Id.run do
+  let sysLibDir := srcDir / "lib"
+  let mut libs : Array String := #[]
+
+  if s.getBool "BOOTSTRAPPING_STRUCT_INFO" then
+    libs := #["libbootstrap.js", "libstrings.js", "libint53.js"]
+  else
+    libs := #[
+      "libint53.js", "libcore.js", "libsigs.js", "libccall.js",
+      "libaddfunction.js", "libgetvalue.js", "libmath.js", "libpath.js",
+      "libstrings.js", "libhtml5.js", "libstack_trace.js", "libwasi.js",
+      "libeventloop.js", "libpromise.js", "libsyscall_shared.js"
+    ]
+    if s.getBool "LINK_AS_CXX" then
+      if s.getBool "DISABLE_EXCEPTION_THROWING" && !s.getBool "WASM_EXCEPTIONS" then
+        libs := libs.push "libexceptions_stub.js"
+      else
+        libs := libs.push "libexceptions.js"
+    if !s.getBool "WASM_EXCEPTIONS" then
+      libs := libs.push "libunwind.js"
+    if !s.getBool "MINIMAL_RUNTIME" then
+      libs := libs.push "libbrowser.js" |>.push "libwget.js"
+    if !s.getBool "STANDALONE_WASM" then
+      libs := libs.push "libtime.js"
+    if s.getBool "SUPPORT_BASE64_EMBEDDING" || s.getBool "ENVIRONMENT_MAY_BE_SHELL" then
+      libs := libs.push "libbase64.js"
+    if s.getBool "AUTODEBUG" then
+      libs := libs.push "libautodebug.js"
+    if !s.getBool "WASMFS" then
+      libs := libs.push "libsyscall.js"
+    if s.getBool "MAIN_MODULE" then
+      libs := libs.push "libdylink.js"
+    if s.getBool "FILESYSTEM" then
+      libs := libs.push "libfs_shared.js"
+      if s.getBool "WASMFS" then
+        libs := libs ++ #[
+          "libwasmfs.js", "libwasmfs_js_file.js", "libwasmfs_jsimpl.js",
+          "libwasmfs_fetch.js", "libwasmfs_node.js", "libwasmfs_opfs.js"
+        ]
+      else
+        libs := libs ++ #["libfs.js", "libmemfs.js", "libtty.js", "libpipefs.js", "libsockfs.js", "libepoll.js"]
+        if s.getBool "NODERAWSOCKETS" then libs := libs.push "libsockfs_node.js"
+        if s.getBool "NODERAWFS" then
+          libs := libs ++ #["libnodefs.js", "libnoderawfs.js", "libnodepath.js"]
+    if s.getBool "AUTO_JS_LIBRARIES" then
+      libs := libs ++ #[
+        "libwebgl.js", "libhtml5_webgl.js", "libopenal.js", "libglut.js",
+        "libxlib.js", "libegl.js", "libuuid.js", "libglew.js",
+        "libidbstore.js", "libasync.js"
+      ]
+      if s.getInt "USE_SDL" != 2 then libs := libs.push "libsdl.js"
+    else
+      if s.getBool "ASYNCIFY" then libs := libs.push "libasync.js"
+      if s.getInt "USE_SDL" == 1 then libs := libs.push "libsdl.js"
+      if s.getInt "USE_SDL" == 2 then libs := libs ++ #["libegl.js", "libwebgl.js", "libhtml5_webgl.js"]
+    if s.getBool "USE_GLFW" then libs := libs.push "libglfw.js"
+    if s.getBool "LZ4" then libs := libs.push "liblz4.js"
+    if s.getBool "SHARED_MEMORY" then libs := libs.push "libatomic.js"
+    if s.getInt "MAX_WEBGL_VERSION" >= 2 then
+      libs := libs.push "libwebgl.js" |>.push "libwebgl2.js"
+    if s.getBool "GL_EXPLICIT_UNIFORM_LOCATION" || s.getBool "GL_EXPLICIT_UNIFORM_BINDING" then
+      libs := libs.push "libc_preprocessor.js"
+    if s.getBool "LEGACY_GL_EMULATION" then libs := libs.push "libglemu.js"
+    if !s.getBool "STRICT" then libs := libs.push "liblegacy.js"
+    if s.getBool "SUPPORT_BIG_ENDIAN" then libs := libs.push "liblittle_endian_heap.js"
+    if s.getBool "PTHREADS" then libs := libs.push "libpthread.js"
+    if s.getBool "WASM_WORKERS" then libs := libs.push "libwasm_worker.js"
+    if s.getBool "EMBIND" then libs := libs ++ #["libembind_shared.js", "libemval.js", "libembind.js"]
+
+  let mut resolved : Array System.FilePath := libs.map fun (f : String) => sysLibDir / f
+  -- Append user/extra JS_LIBRARIES
+  for userLib in s.getList "JS_LIBRARIES" do
+    let fp := System.FilePath.mk userLib
+    let full := if fp.isAbsolute then fp else
+      if userLib.startsWith "lib" && !userLib.contains '/' then sysLibDir / userLib
+      else fp
+    resolved := resolved.push full
+  return dedupPreserveOrder resolved
+
+/-- Split a JS library property key like `foo__deps` into `("foo", some "deps")`. -/
+def splitDecorator (key : String) : String × Option String :=
+  let decorators := #["deps", "sig", "postset", "proxy", "async", "internal", "export", "const", "force", "docs", "i53abi", "nothrow"]
+  match decorators.find? (fun d => key.endsWith ("__" ++ d)) with
+  | some d => (strDropEnd key (d.length + 2), some d)
+  | none => (key, none)
+
+/-- Load all JS library files into `libMap` using our Pure Lean `Js.Eval` engine (port of `src/modules.mjs:LibraryManager.load`). -/
+def loadAllLibraries (env : JsScope) (cts : CompileTimeState)
+    (libFiles : Array System.FilePath) : IO (Std.HashMap String LibSymbol) := do
+  let libRef ← IO.mkRef ({} : Std.HashMap String LibSymbol)
+  let libObj ← env.mkObj #[]
+
+  let mergeObjIntoLib (sc : JsScope) (objVal : JsVal) : IO Unit := do
+    match objVal with
+    | .obj oid =>
+      let pairs ← sc.getObjPairs oid
+      for (k, v) in pairs do
+        sc.objSet libObj k v
+        let (baseName, decOpt) := splitDecorator k
+        match decOpt with
+        | none =>
+          libRef.modify fun m =>
+            let cur := m.getD baseName {}
+            m.insert baseName { cur with val := v }
+        | some "deps" =>
+          let (arr, dyn) : Array String × Array JsVal ← match v with
+            | .arr aid => do
+              let xs ← sc.getArr aid
+              let mut out : Array String := #[]
+              let mut dynOut : Array JsVal := #[]
+              for x in xs do
+                match x with
+                | .str s => out := out.push s
+                | .closure .. | .native .. => dynOut := dynOut.push x
+                | _ => pure ()
+              pure (out, dynOut)
+            | _ => pure (#[], #[])
+          libRef.modify fun m =>
+            let cur := m.getD baseName {}
+            m.insert baseName { cur with deps := arr, dynDeps := dyn }
+        | some "sig" =>
+          let sig ← sc.toJsString v
+          libRef.modify fun m =>
+            let cur := m.getD baseName {}
+            m.insert baseName { cur with sig := some sig }
+        | some "postset" =>
+          libRef.modify fun m =>
+            let cur := m.getD baseName {}
+            m.insert baseName { cur with postset := some v }
+        | some "proxy" =>
+          let px ← sc.toJsString v
+          libRef.modify fun m =>
+            let cur := m.getD baseName {}
+            m.insert baseName { cur with proxy := some px }
+        | some "async" =>
+          libRef.modify fun m =>
+            let cur := m.getD baseName {}
+            m.insert baseName { cur with isAsync := v.isTruthy }
+        | some "internal" =>
+          libRef.modify fun m =>
+            let cur := m.getD baseName {}
+            m.insert baseName { cur with isInternal := v.isTruthy }
+        | some "export" =>
+          libRef.modify fun m =>
+            let cur := m.getD baseName {}
+            m.insert baseName { cur with isExport := v.isTruthy }
+        | some "const" =>
+          libRef.modify fun m =>
+            let cur := m.getD baseName {}
+            m.insert baseName { cur with isConst := v.isTruthy }
+        | some "force" =>
+          libRef.modify fun m =>
+            let cur := m.getD baseName {}
+            m.insert baseName { cur with isForce := v.isTruthy }
+        | some "i53abi" =>
+          libRef.modify fun m =>
+            let cur := m.getD baseName {}
+            m.insert baseName { cur with isI53Abi := v.isTruthy }
+        | some "docs" =>
+          let ds ← sc.toJsString v
+          libRef.modify fun m =>
+            let cur := m.getD baseName {}
+            m.insert baseName { cur with docs := some ds }
+        | _ => pure ()
+    | _ => pure ()
+
+  let _ ← env.defineNative "addToLibrary" fun sc _ args => do
+    mergeObjIntoLib sc (args.getD 0 .undef)
+    return .undef
+  let _ ← env.defineNative "mergeInto" fun sc _ args => do
+    let tgt := args.getD 0 .undef
+    let src := args.getD 1 .undef
+    if let .obj sid := src then
+      for (k, v) in (← sc.getObjPairs sid) do sc.objSet tgt k v
+    mergeObjIntoLib sc src
+    return .undef
+  let _ ← env.defineNative "autoAddDeps" fun sc _ args => do
+    let objVal := args.getD 0 .undef
+    let depName ← sc.toJsString (args.getD 1 (.str ""))
+    if let .obj oid := objVal then
+      let pairs ← sc.getObjPairs oid
+      for (k, _) in pairs do
+        if !strContainsSubstr k "__" && k != depName then
+          let depsKey := k ++ "__deps"
+          let existing ← sc.objGet objVal depsKey
+          match existing with
+          | .arr aid => sc.setArr aid ((← sc.getArr aid).push (.str depName))
+          | _ => sc.objSet objVal depsKey (← sc.mkArr #[.str depName])
+    return .undef
+  let libBases := Std.HashSet.ofList (libFiles.map fun p => pathBasename p.toString).toList
+  let hasFn ← env.mkNative "has" fun sc _ args => do
+    let raw ← sc.toJsString (args.getD 0 (.str ""))
+    let base := pathBasename raw
+    let norm := if base.startsWith "library_" then "lib" ++ strDrop base 8 else base
+    return .bool (libBases.contains norm || libBases.contains base)
+  let lmObj ← env.mkObj #[("library", libObj), ("has", hasFn)]
+  env.define "LibraryManager" lmObj
+  env.define "extraLibraryFuncs" (← env.mkArr #[])
+
+  -- Populate C_DEFINES into LibraryManager.library as `$KEY` constants (matching modules.mjs:557)
+  if let some (.obj did) ← env.lookup? "C_DEFINES" then
+    for (k, v) in (← env.getObjPairs did) do
+      if !k.contains ':' then
+        let sym := "$" ++ k
+        env.objSet libObj sym v
+        env.objSet libObj (sym ++ "__const") (.bool true)
+        env.objSet libObj (sym ++ "__internal") (.bool true)
+        libRef.modify fun m =>
+          m.insert sym { val := v, isConst := true, isInternal := true }
+
+  -- Load each library file in order: preprocess -> processMacros -> eval (matching modules.mjs:245)
+  for libPath in libFiles do
+    if ← isRegularFile libPath then
+      try
+        let pre ← preprocessFile env cts.srcDir libPath
+        let mac ← processMacros env cts.settings pre libPath.toString
+        let _ ← evalJsProgramStr env mac libPath.toString
+      catch _ =>
+        pure ()
+
+  -- Also pull any extraLibraryFuncs appended by libraries
+  if let some (.arr aid) ← env.lookup? "extraLibraryFuncs" then
+    for x in (← env.getArr aid) do
+      let nm ← env.toJsString x
+      cts.extraLibFuncs.modify (·.push nm)
+
+  return (← libRef.get)
+
+end LeanEmscripten.Js

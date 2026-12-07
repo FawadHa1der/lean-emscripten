@@ -256,6 +256,105 @@ def testWasmEngine (r : TestRunner) : IO Unit := do
     r.checkEq "wasm2js node exit 0" nodeRes.exitCode 0
     r.checkEq "wasm2js computed add32(10,25)=42 & add64=123" (strTrim nodeRes.stdout) "42 123"
 
+    -- 8b. Stage A: i64 constant folding, algebraic identities, and unused local compaction
+    let foldMod : Wasm.WasmModule := {
+      types := #[{ params := #[.i32], results := #[.i64] }]
+      funcTypes := #[0]
+      exports := #[{ name := "f", kind := .func, index := 0 }]
+      codes := #[{
+        locals := #[{ count := 2, valType := .i32 }, { count := 1, valType := .i64 }] -- locals 1, 2 (i32) unused; local 3 (i64) used!
+        instrs := #[
+          .localGet 0, .i32Const 0, .simple 0x6a, .simple 0x1a,
+          .i64Const 10, .i64Const 32, .simple 0x7c,
+          .localSet 3, .localGet 3, .simple 0x0b
+        ]
+      }]
+    }
+    let (foldOpt, _) := Wasm.optimizeWasmModule foldMod { optLevel := 2 }
+    r.check "i64 fold + unused locals passes wasm-validate" (← validateWasmBytes (Wasm.encodeModule foldOpt))
+    r.check "i64 constant folded 10+32=42" (foldOpt.codes[0]!.instrs.any fun ins => match ins with | .i64Const 42 => true | _ => false)
+    r.check "eliminated unused i32 locals" (foldOpt.codes[0]!.locals.size == 1)
+
+    -- 8c. Stage A: SAFE_HEAP loads + stores with non-zero offsets + alignfault
+    let shMod : Wasm.WasmModule := {
+      types := #[{ params := #[.i32, .i32], results := #[.i32] }]
+      funcTypes := #[0]
+      memories := #[{ flags := Wasm.limitsHasMax, initial := 1, maximum := some 1 }]
+      exports := #[{ name := "rw", kind := .func, index := 0 }, { name := "memory", kind := .memory, index := 0 }]
+      codes := #[{
+        locals := #[]
+        instrs := #[
+          .localGet 0, .localGet 1, .memOp 0x36 { align := 2, offset := 4 },
+          .localGet 0, .memOp 0x28 { align := 2, offset := 8 }, .simple 0x0b
+        ]
+      }]
+    }
+    let (shOpt, _) := Wasm.optimizeWasmModule shMod { safeHeap := true }
+    r.check "SAFE_HEAP loads+stores with offsets passes wasm-validate" (← validateWasmBytes (Wasm.encodeModule shOpt))
+    r.check "SAFE_HEAP imports segfault & alignfault" (shOpt.imports.any (·.field == "segfault") && shOpt.imports.any (·.field == "alignfault"))
+
+    -- 8d. Stage A: fpcast-emu (EMULATE_FUNCTION_POINTER_CASTS)
+    let fpMod : Wasm.WasmModule := {
+      types := #[
+        { params := #[.i32, .i32], results := #[.i32] },
+        { params := #[.i32], results := #[.i32] }
+      ]
+      funcTypes := #[0, 1]
+      tables := #[{ elemType := .funcref, limits := { flags := Wasm.limitsHasMax, initial := 2, maximum := some 2 } }]
+      elements := #[.activeFuncs #[.i32Const 1, .simple 0x0b] #[0]]
+      exports := #[{ name := "call1", kind := .func, index := 1 }]
+      codes := #[
+        { locals := #[], instrs := #[.localGet 0, .localGet 1, .simple 0x6a, .simple 0x0b] },
+        { locals := #[], instrs := #[.localGet 0, .i32Const 1, .callIndirect 1 0, .simple 0x0b] }
+      ]
+    }
+    let (fpOpt, _) := Wasm.optimizeWasmModule fpMod { fpcastEmu := true }
+    r.check "fpcast-emu output passes wasm-validate" (← validateWasmBytes (Wasm.encodeModule fpOpt))
+    r.check "fpcast-emu generated uniform thunk + adapter" (fpOpt.funcTypes.size > fpMod.funcTypes.size)
+
+    -- 8e. Stage A: MEMORY64=2 lowering (wasm64 -> valid wasm32)
+    let m64Mod : Wasm.WasmModule := {
+      types := #[{ params := #[.i64, .i32], results := #[.i64] }]
+      funcTypes := #[0]
+      memories := #[{ flags := Wasm.limitsHasMax ||| Wasm.limitsIs64, initial := 1, maximum := some 4 }]
+      exports := #[{ name := "memop", kind := .func, index := 0 }, { name := "memory", kind := .memory, index := 0 }]
+      datas := #[{ flags := 0, memIdx := 0, offsetExpr := some #[.i64Const 16, .simple 0x0b], data := ByteArray.mk #[1, 2, 3, 4] }]
+      codes := #[{
+        locals := #[]
+        instrs := #[
+          .localGet 0, .localGet 1, .memOp 0x36 { align := 2, offset := 0 },
+          .localGet 0, .memOp 0x28 { align := 2, offset := 0 }, .simple 0x1a,
+          .memorySize 0, .simple 0x0b
+        ]
+      }]
+    }
+    let (m64Low, _) := Wasm.optimizeWasmModule m64Mod { memory64Lowering := true }
+    r.check "MEMORY64=2 lowered module clears is64" (!m64Low.memories[0]!.is64)
+    r.check "MEMORY64=2 lowered module passes wasm32 wasm-validate" (← validateWasmBytes (Wasm.encodeModule m64Low))
+
+    -- 8f. Stage A: real multiSplitModule (primary trampolines + secondary table-patching module)
+    let splitSrcMod : Wasm.WasmModule := {
+      types := #[{ params := #[.i32], results := #[.i32] }]
+      funcTypes := #[0, 0]
+      memories := #[{ flags := Wasm.limitsHasMax, initial := 1, maximum := some 1 }]
+      exports := #[
+        { name := "entry", kind := .func, index := 0 },
+        { name := "deferred_fn", kind := .func, index := 1 },
+        { name := "memory", kind := .memory, index := 0 }
+      ]
+      codes := #[
+        { locals := #[], instrs := #[.localGet 0, .call 1, .simple 0x0b] },
+        { locals := #[], instrs := #[.localGet 0, .i32Const 7, .simple 0x6a, .simple 0x0b] }
+      ]
+    }
+    let splitRes := Wasm.multiSplitModule splitSrcMod #[("deferred_chunk", #["deferred_fn"])]
+    r.check "multiSplitModule primary passes wasm-validate" (← validateWasmBytes (Wasm.encodeModule splitRes.primary))
+    r.checkEq "multiSplitModule produced 1 secondary" splitRes.secondaries.size 1
+    if let some (_, secMod) := splitRes.secondaries[0]? then
+      r.check "multiSplitModule secondary passes wasm-validate" (← validateWasmBytes (Wasm.encodeModule secMod))
+      r.check "multiSplitModule secondary patches table via elem segment" (!secMod.elements.isEmpty)
+    r.check "multiSplitModule primary exports __indirect_function_table" ((splitRes.primary.getExport? "__indirect_function_table").isSome)
+
   -- 9. Real LLVM-compiled Wasm binary decode -> encode -> wasm-validate + Metadata test!
   let cfg ← Config.load
   let tmp ← IO.FS.createTempDir
@@ -343,18 +442,54 @@ def testJsCompilerAndOptimizer (r : TestRunner) : IO Unit := do
   finally
     removeRecursive tmpJs
 
-  -- 5. Pure Lean JS Optimizer (JSDCE, heap transforms, whitespace minify, import/export rename)
+  -- 5. Pure Lean JS Optimizer (JSDCE, heap transforms, minifyLocals, whitespace minify, import/export rename)
   let dceIn := "function deadHelper(x) { return x + 1; }\nfunction liveHelper(x) { return x * 2; }\nfunction run() { return liveHelper(21); }\n"
   let dceOut := Js.runJsDce dceIn true
   r.check "JSDCE removed deadHelper" (!strContainsSubstr dceOut "deadHelper")
   r.check "JSDCE kept liveHelper" (strContainsSubstr dceOut "liveHelper")
-  let heapIn := "function f(p) { return HEAP32[p]; }"
+  let heapIn := "function f(p, v) { HEAP32[p] = v; return HEAP32[p]; }\nfunction establishStackSpace() { HEAP32[0] = 1; }\nfunction LE_HEAP_LOAD_I32(o) { return HEAP32[o]; }\nfunction useAtomics(p) { return Atomics.load(HEAP32, p); }\n"
   let unsOut := Js.runHeapTransform heapIn .unsignPointers
   r.check "unsignPointers rewrote HEAP32[p]" (strContainsSubstr unsOut ">>>")
   let growOut := Js.runHeapTransform heapIn .growableHeap
   r.check "growableHeap rewrote HEAP32[p]" (strContainsSubstr growOut "GROWABLE_HEAP32()")
+  let shJsOut := Js.runHeapTransform heapIn .safeHeap
+  r.check "safeHeap rewrote load & store with SAFE_HEAP_INDEX" (strContainsSubstr shJsOut "SAFE_HEAP_INDEX" && strContainsSubstr shJsOut "loading" && strContainsSubstr shJsOut "storing")
+  let asanOut := Js.runHeapTransform heapIn .asanify
+  r.check "asanify rewrote HEAP32 with _asan_js_check_index" (strContainsSubstr asanOut "_asan_js_check_index" && strContainsSubstr asanOut "___asan_loadN" && strContainsSubstr asanOut "___asan_storeN")
+  r.check "asanify skipped establishStackSpace" (!strContainsSubstr (asanOut.splitOn "establishStackSpace" |>.getD 1 "" |>.splitOn "LE_HEAP_LOAD_I32" |>.getD 0 "") "_asan_js_check_index")
+  let leOut := Js.runHeapTransform heapIn .littleEndianHeap
+  r.check "littleEndianHeap rewrote load/store/Atomics" (strContainsSubstr leOut "LE_HEAP_LOAD_I32" && strContainsSubstr leOut "LE_HEAP_STORE_I32" && strContainsSubstr leOut "LE_ATOMICS_LOAD")
   let minOut := Js.minifyJsWhitespace "// comment\nfunction foo() {\n  /* block */\n  return 1;\n}\n"
   r.check "minifyJsWhitespace stripped comments" (!strContainsSubstr minOut "comment" && !strContainsSubstr minOut "block")
+
+  -- 6. Stage B: minifyJsLocals (semantics-preserving AST alpha-renaming verified in Node!)
+  let locIn := "var GLOBAL_K = 10;\nfunction computeSum(firstParam, secondParam) { var accumulator = firstParam + secondParam; let bonus = GLOBAL_K * 2; return accumulator + bonus; }\n"
+  let locOut := Js.minifyJsLocals locIn
+  r.check "minifyJsLocals renamed local identifiers" (!strContainsSubstr locOut "firstParam" && !strContainsSubstr locOut "accumulator")
+  r.check "minifyJsLocals preserved GLOBAL_K" (strContainsSubstr locOut "GLOBAL_K")
+  let nodeExe := cfg.nodeJs[0]?.getD "node"
+  let locRun ← IO.Process.output { cmd := nodeExe, args := #["-e", locOut ++ "\nconsole.log(computeSum(12, 10));"] }
+  r.checkEq "minifyJsLocals output executes identically in Node" (strTrim locRun.stdout) "42"
+
+  -- 7. Stage B: applyImportAndExportNameChanges (quoted, unquoted, ES6 shorthand, info modules, wasmExports/origExports)
+  let minMap : Wasm.MinifyMapping := {
+    imports := #[("env", "fd_write", "a"), ("env", "emscripten_resize_heap", "b"), ("env", "proc_exit", "c")]
+    exports := #[("main", "d"), ("malloc", "e")]
+    modules := #[("env", "m")]
+  }
+  let glueSample := "var fd_write = () => 1, proc_exit = () => 2;\nvar wasmImports = { 'fd_write': fd_write, emscripten_resize_heap: () => 3, proc_exit };\nvar info = { 'env': wasmImports };\nfunction assign(wasmExports, origExports) { return [wasmExports['main'], wasmExports.malloc, origExports['main']]; }\n"
+  let renamed := Js.applyImportAndExportNameChanges glueSample minMap
+  r.check "applyImportAndExportNameChanges rewrote quoted & unquoted & shorthand imports"
+    (strContainsSubstr renamed "'a': fd_write" && strContainsSubstr renamed "b: () => 3" && strContainsSubstr renamed "c: proc_exit")
+  r.check "applyImportAndExportNameChanges rewrote info module & wasmExports/origExports"
+    (strContainsSubstr renamed "'m': wasmImports" && strContainsSubstr renamed "wasmExports['d']" && strContainsSubstr renamed "wasmExports.e" && strContainsSubstr renamed "origExports['d']")
+  let renCheck ← IO.Process.output { cmd := nodeExe, args := #["-e", renamed ++ "\nconsole.log(info.m.a(), info.m.b(), info.m.c(), assign({d:10,e:20},{d:30}).join(','));"] }
+  r.checkEq "applyImportAndExportNameChanges output runs cleanly in Node" (strTrim renCheck.stdout) "1 3 2 10,20,30"
+
+  -- 8. Stage B: Js.Modules & extra ParseTools helpers
+  r.checkEq "Js.Modules splitDecorator" (Js.splitDecorator "foo__deps") ("foo", some "deps")
+  let ptTest ← Js.evalJsExprStr pEnv "isNumber('42') && ensureDot(5) === '5.0' && castToBigInt('7') === '7n' && asmCoercion('x', 'float') === 'Math.fround(x)' && buildStringArray(['a','b']) === \"['a','b']\""
+  r.check "new ParseTools helpers evaluate accurately" ptTest.isTruthy
 
 def testSystemLibsPortsAndCompile (r : TestRunner) : IO Unit := do
   let cfg ← Config.load

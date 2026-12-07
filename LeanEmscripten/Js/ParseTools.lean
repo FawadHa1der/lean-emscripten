@@ -65,11 +65,25 @@ def hydrateSettingsIntoEnv (env : JsScope) (s : SettingsManager) : IO Unit := do
   let allIn := dedupPreserveOrder (s.getList "INCOMING_MODULE_JS_API" ++ s.getList "EXTRA_INCOMING_JS_API")
   env.define "ALL_INCOMING_MODULE_JS_API" (← env.mkSet (allIn.map JsVal.str))
   -- Also expose `ENVIRONMENT_MAY_BE_*` booleans & `POINTER_SIZE`
-  let ptrSize : Float := if s.getBool "MEMORY64" then 8.0 else 4.0
+  let mem64 := s.getBool "MEMORY64"
+  let ptrSize : Float := if mem64 then 8.0 else 4.0
   env.define "POINTER_SIZE" (.num ptrSize)
+  env.define "POINTER_TYPE" (.str (if mem64 then "u53" else "u32"))
   env.define "FOUR_GB" (.num (4.0 * 1024.0 * 1024.0 * 1024.0))
   env.define "WASM_PAGE_SIZE" (.num 65536.0)
   env.define "TARGET_NOT_SUPPORTED" (.num 2147483647.0)
+  env.define "FLOAT_TYPES" (← env.mkSet #[.str "float", .str "double"])
+  if !s.getBool "STRICT" then
+    let ptrBits : Float := ptrSize * 8.0
+    env.define "STACK_ALIGN" (.num 16.0)
+    env.define "POINTER_BITS" (.num ptrBits)
+    env.define "POINTER_HEAP" (.str (if mem64 then "HEAP64" else "HEAP32"))
+    env.define "POINTER_JS_TYPE" (.str (if mem64 then "'bigint'" else "'number'"))
+    env.define "POINTER_MAX" (.str (if mem64 then "Number.MAX_SAFE_INTEGER" else "0xFFFFFFFF"))
+    env.define "POINTER_SHIFT" (.str (if mem64 then "3" else "2"))
+    env.define "POINTER_WASM_TYPE" (.str (if mem64 then "i64" else "i32"))
+    let rtObj ← env.mkObj #[("POINTER_SIZE", .num ptrSize), ("QUANTUM_SIZE", .num ptrSize)]
+    env.define "Runtime" rtObj
 
 /-- Load `struct_info_generated[_wasm64].json` into `cDefs` (`C_STRUCTS`, `C_DEFINES`). -/
 def loadStructInfoIntoEnv (env : JsScope) (srcDir : System.FilePath) (memory64 : Bool) : IO Unit := do
@@ -569,5 +583,115 @@ def installParseTools (env : JsScope) (cts : CompileTimeState) : IO Unit := do
         res := res ++ s!"  assert(wasmExports['{target}'], 'alias target \"{target}\" not found in wasmExports');\n"
       res := res ++ s!"  globalThis['{aliasName}'] = wasmExports['{target}'];\n"
     return .str res
+
+  -- Remaining parseTools.mjs & parseTools_legacy.mjs helpers
+  let isNumberStr (x : String) : Bool :=
+    let t := strTrim x
+    if t.isEmpty then false
+    else if t == "NaN" || t == "Infinity" || t == "-Infinity" then true
+    else
+      let s' := if t.startsWith "-" || t.startsWith "+" then strDrop t 1 else t
+      !s'.isEmpty && s'.all fun c => c.isDigit || c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-'
+
+  let ensureDotStr (v : String) : String :=
+    if v.contains '.' || v.contains 'I' || v.contains 'N' then v
+    else
+      match v.splitOn "e" with
+      | [a, b] => s!"{a}.0e{b}"
+      | _ => v ++ ".0"
+
+  let asmEnsureFloatStr (v ty : String) : String :=
+    if !isNumberStr v then v
+    else if ty == "float" then
+      if v == "0" then "Math.fround(0)" else s!"Math.fround({ensureDotStr v})"
+    else if ty == "double" then ensureDotStr v
+    else v
+
+  let _ ← env.defineNative "makeInlineCalculation" fun sc _ args => do
+    let expr ← sc.toJsString (args.getD 0 (.str ""))
+    let value ← sc.toJsString (args.getD 1 (.str ""))
+    let tempVar ← sc.toJsString (args.getD 2 (.str "tempDouble"))
+    if !isJsIdentifier value then
+      let expr' := s!"{tempVar} = {value},{expr}"
+      return .str s!"({expr'.replace "VALUE" tempVar})"
+    else
+      return .str s!"({expr.replace "VALUE" value})"
+
+  let _ ← env.defineNative "castToBigInt" fun sc _ args => do
+    let x ← sc.toJsString (args.getD 0 (.str "0"))
+    match parseIntAuto (strTrim x) with
+    | some iv =>
+      if iv > -9007199254740991 && iv < 9007199254740991 then
+        return .str s!"{strTrim x}n"
+      else
+        return .str s!"BigInt({x})"
+    | none => return .str s!"BigInt({x})"
+
+  let _ ← env.defineNative "ensureDot" fun sc _ args => do
+    return .str (ensureDotStr (← sc.toJsString (args.getD 0 (.str "0"))))
+
+  let _ ← env.defineNative "isNumber" fun sc _ args => do
+    match args.getD 0 .undef with
+    | .num _ => return .bool true
+    | v => return .bool (isNumberStr (← sc.toJsString v))
+
+  let _ ← env.defineNative "asmEnsureFloat" fun sc _ args => do
+    let v ← sc.toJsString (args.getD 0 (.str "0"))
+    let ty ← sc.toJsString (args.getD 1 (.str "double"))
+    return .str (asmEnsureFloatStr v ty)
+
+  let _ ← env.defineNative "asmCoercion" fun sc _ args => do
+    let v ← sc.toJsString (args.getD 0 (.str "0"))
+    let ty ← sc.toJsString (args.getD 1 (.str "i32"))
+    if ty == "void" then return .str v
+    else if ty == "float" || ty == "double" then
+      if isNumberStr v then return .str (asmEnsureFloatStr v ty)
+      else if ty == "float" then return .str s!"Math.fround({v})"
+      else return .str s!"(+({v}))"
+    else
+      return .str s!"(({v})|0)"
+
+  let _ ← env.defineNative "asmFloatToInt" fun sc _ args => do
+    let x ← sc.toJsString (args.getD 0 (.str "0"))
+    return .str s!"(~~({x}))"
+
+  let _ ← env.defineNative "checkReceiving" fun sc _ args => do
+    let nm ← sc.toJsString (args.getD 0 (.str ""))
+    if assertions && !incomingSet.contains nm then
+      return .str s!"assert(!Module['{nm}'], 'Module.{nm} was not in INCOMING_MODULE_JS_API');"
+    else
+      return .str ""
+
+  let _ ← env.defineNative "buildStringArray" fun sc _ args => do
+    match args.getD 0 .undef with
+    | .arr aid =>
+      let xs ← sc.getArr aid
+      if xs.isEmpty then return .str "[]"
+      else
+        let mut ss : Array String := #[]
+        for x in xs do ss := ss.push (← sc.toJsString x)
+        return .str ("['" ++ "','".intercalate ss.toList ++ "']")
+    | _ => return .str "[]"
+
+  let _ ← env.defineNative "receiveI64ParamAsDouble" fun sc _ args => do
+    let nm ← sc.toJsString (args.getD 0 (.str "x"))
+    if wasmBigInt then return .str s!"{nm} = Number({nm});"
+    else return .str s!"var {nm} = {nm}_high * 0x100000000 + ({nm}_low >>> 0);"
+
+  let _ ← env.defineNative "receiveI64ParamAsI32s" fun sc _ args => do
+    let nm ← sc.toJsString (args.getD 0 (.str "x"))
+    if wasmBigInt then
+      return .str s!"var {nm}_low = Number({nm} & 0xffffffffn) | 0, {nm}_high = Number({nm} >> 32n) | 0;"
+    else
+      return .str ""
+
+  let _ ← env.defineNative "makeMalloc" fun sc _ args => do
+    let param ← sc.toJsString (args.getD 1 (.str "0"))
+    return .str s!"_malloc({param})"
+
+  let _ ← env.defineNative "runOnMainThread" fun sc _ args => do
+    let code ← sc.toJsString (args.getD 0 (.str ""))
+    if pthreads || wasmWorkers then return .str s!"if ({envMainExpr}) \{\n{code}\n}"
+    else return .str code
 
 end LeanEmscripten.Js

@@ -32,6 +32,7 @@ import LeanEmscripten.Js.Manipulation
 import LeanEmscripten.Js.Eval
 import LeanEmscripten.Js.Preprocessor
 import LeanEmscripten.Js.ParseTools
+import LeanEmscripten.Js.Modules
 import LeanEmscripten.Js.Jsifier
 import LeanEmscripten.Js.Optimizer
 import LeanEmscripten.Html
