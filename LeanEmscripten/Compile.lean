@@ -175,7 +175,7 @@ def filterCompileArgs (args : Array String) : Array String := Id.run do
         i := i + 1
     else if a == "-msse" || a == "-msse2" || a == "-msse3" || a == "-mssse3" ||
             a == "-msse4.1" || a == "-msse4.2" || a == "-mavx" || a == "-mavx2" ||
-            a == "-mfpu=neon" then
+            a == "-mfpu=neon" || a == "-c" || a == "-S" || a == "-E" || a == "-fsyntax-only" then
       i := i + 1
     else
       out := out.push a

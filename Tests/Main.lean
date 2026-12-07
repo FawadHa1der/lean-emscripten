@@ -654,6 +654,33 @@ def testCompanionTools (r : TestRunner) : IO Unit := do
   Tools.handleEmrunPostMessage st "^exit^42"
   r.checkEq "emrun ^exit^42 sets exitCode" (← st.exitCode.get) (some 42)
 
+  -- 5. Stage C: gen_struct_info JSONC stripper + StructInfoPlan builder + custom EMCC_LOCAL_PORTS lookup
+  let rawJsonc := "[\n  // comment\n  {\"file\": \"foo.h\", /* block */ \"defines\": [\"A\", [\"f\", \"B\"]], \"structs\": {\"Bar\": [\"x\", {\"sub\": [\"y\"]}]}}\n]"
+  let cleanJson := Tools.stripJsonComments rawJsonc
+  match Lean.Json.parse cleanJson with
+  | .error e => r.check "stripJsonComments + Json.parse" false e
+  | .ok j =>
+    match Tools.buildStructInfoPlan j with
+    | .error e => r.check "buildStructInfoPlan" false e
+    | .ok plan =>
+      r.checkEq "gen_struct_info plan headers" plan.headers #["foo.h"]
+      r.checkEq "gen_struct_info plan intDefs" plan.intDefs.size 1
+      r.checkEq "gen_struct_info plan floatDefs" plan.floatDefs.size 1
+      r.check "gen_struct_info plan has sizeof/offsetof intExprs" (plan.intExprs.size >= 5)
+  let lpMap : Std.HashMap String System.FilePath := ({} : Std.HashMap String System.FilePath).insert "custom_lib" "/tmp/custom"
+  r.checkEq "lookupPortSpec custom local port" ((lookupPortSpec "custom_lib" lpMap).map (·.libName)) (some "libcustom_lib.a")
+
+  -- 6. Stage D: Executable sanity check of formally-proved Base64 & LZ4 codecs from Proofs.lean
+  let b64Trip := Proofs.encodeBase64Triple 0x4d 0x61 0x6e -- "Man" -> "TWFu"
+  r.checkEq "Proofs.encodeBase64Triple Man" b64Trip ('T', 'W', 'F', 'u')
+  r.checkEq "Proofs.decodeBase64Quad TWFu" (Proofs.decodeBase64Quad b64Trip) (some (0x4d, 0x61, 0x6e))
+  let longLits : List UInt8 := (List.range 300).map fun i => UInt8.ofNat (i % 251)
+  r.checkEq "Proofs LZ4 literal roundtrip 300 bytes"
+    (Proofs.decodeLz4BlockList (Proofs.encodeLz4LiteralBlock longLits) []) (some longLits)
+  let seqBytes := Proofs.encodeLz4Seq [0x41, 0x42, 0x43, 0x44] 4 8
+  r.checkEq "Proofs LZ4 back-reference RLE sequence"
+    (Proofs.decodeLz4BlockList seqBytes []) (some [0x41, 0x42, 0x43, 0x44, 0x41, 0x42, 0x43, 0x44, 0x41, 0x42, 0x43, 0x44])
+
 def main : IO UInt32 := do
   let r : TestRunner := { passed := ← IO.mkRef 0, failed := ← IO.mkRef 0 }
   testEncodings r

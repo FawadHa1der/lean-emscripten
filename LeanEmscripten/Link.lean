@@ -84,19 +84,56 @@ def phaseLinkerSetup (s : SettingsManager) (fm : FeatureMatrix) (opts : EmccOpti
   if cur.getBool "EXPORT_ES6" && !cur.userSettings.contains "MODULARIZE" then
     cur := cur.setRaw "MODULARIZE" (.int 1)
 
-  -- Pthreads implies SHARED_MEMORY + IMPORTED_MEMORY
-  if cur.getBool "PTHREADS" || cur.getBool "WASM_WORKERS" then
+  -- Pthreads implies SHARED_MEMORY + IMPORTED_MEMORY + full `setup_pthreads()` runtime hooks
+  if cur.getBool "PTHREADS" then
+    cur := cur.setRaw "SHARED_MEMORY" (.int 1)
+    if !cur.userSettings.contains "DEFAULT_PTHREAD_STACK_SIZE" then
+      cur := cur.setRaw "DEFAULT_PTHREAD_STACK_SIZE" (.int (cur.getInt "STACK_SIZE"))
+    let mut ptReqExps := cur.getList "REQUIRED_EXPORTS" ++ #[
+      "_emscripten_thread_free_data", "_emscripten_thread_crashed", "_emscripten_tls_init",
+      "_emscripten_thread_init", "_emscripten_thread_exit", "_emscripten_thread_mailbox_await",
+      "emscripten_stack_set_limits"
+    ]
+    if cur.getBool "MAIN_MODULE" then
+      ptReqExps := ptReqExps ++ #[
+        "_emscripten_dlsync_self", "_emscripten_dlsync_self_async",
+        "_emscripten_proxy_dlsync", "_emscripten_proxy_dlsync_async", "__dl_seterr"
+      ]
+    cur := cur.setRaw "REQUIRED_EXPORTS" (.list (dedupPreserveOrder ptReqExps))
+    let ptLibDeps := cur.getList "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE" ++ #[
+      "$PThread", "$establishStackSpace", "$invokeEntryPoint", "$registerTLSInit",
+      "$CMD_LOAD", "$CMD_LOADED", "$CMD_CALL_HANDLER", "$CMD_RUN", "$CMD_CHECK_MAILBOX"
+    ]
+    cur := cur.setRaw "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE" (.list (dedupPreserveOrder ptLibDeps))
+  if cur.getBool "WASM_WORKERS" then
     cur := cur.setRaw "SHARED_MEMORY" (.int 1)
   if cur.getBool "SHARED_MEMORY" then
     cur := cur.setRaw "IMPORTED_MEMORY" (.int 1)
 
-  -- MAIN_MODULE / SIDE_MODULE implies RELOCATABLE + LINKABLE
+  -- EXIT_RUNTIME calls `___funcs_on_exit()` in `exitRuntime()` (`src/preamble.js`)
+  if cur.getBool "EXIT_RUNTIME" then
+    let exDefs := cur.getList "EXPORT_IF_DEFINED" |>.push "__funcs_on_exit"
+    cur := cur.setRaw "EXPORT_IF_DEFINED" (.list (dedupPreserveOrder exDefs))
+
+  -- MAIN_MODULE / SIDE_MODULE implies RELOCATABLE + LINKABLE + full dylink runtime hooks (tools/link.py:1273-1313)
   if cur.getBool "MAIN_MODULE" || cur.getBool "SIDE_MODULE" then
     cur := cur.setRaw "RELOCATABLE" (.int 1)
     cur := cur.setRaw "IMPORTED_MEMORY" (.int 1)
     cur := cur.setRaw "ALLOW_TABLE_GROWTH" (.int 1)
   if cur.getInt "MAIN_MODULE" == 1 || cur.getInt "SIDE_MODULE" == 1 then
     cur := cur.setRaw "LINKABLE" (.int 1)
+  if cur.getBool "MAIN_MODULE" then
+    if cur.getInt "MAIN_MODULE" == 1 then
+      cur := cur.setRaw "INCLUDE_FULL_LIBRARY" (.int 1)
+    let mut dlDeps := cur.getList "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE" ++ #[
+      "$loadDylibs", "$getDylinkMetadata", "$mergeLibSymbols",
+      "$reportUndefinedSymbols", "$relocateExports", "$GOTHandler"
+    ]
+    if cur.getBool "PTHREADS" then
+      dlDeps := dlDeps.push "$initFunctionsInTableMap"
+    cur := cur.setRaw "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE" (.list (dedupPreserveOrder dlDeps))
+    let dlExps := cur.getList "REQUIRED_EXPORTS" ++ #["__stack_pointer", "__heap_base"]
+    cur := cur.setRaw "REQUIRED_EXPORTS" (.list (dedupPreserveOrder dlExps))
 
   -- Auto-enable features from browser/Node minimum version matrix
   cur := fm.autoEnableFeatures cur
@@ -505,6 +542,16 @@ def runLink (cfg : Config) (cache : Cache) (tf : TempFiles) (s0 : SettingsManage
     s := s.setRaw "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE"
       (.list (dedupPreserveOrder (s.getList "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE" ++ symInfo.extraLibraryFuncs)))
 
+  -- Propagate native C/Wasm dependencies of DEFAULT_LIBRARY_FUNCS_TO_INCLUDE into EXPORT_IF_DEFINED
+  -- so JS runtime hooks (pthreads, dylink, embind, etc.) always receive the Wasm exports they call!
+  if !s.getBool "SIDE_MODULE" then
+    let mut expIfDef := s.getList "EXPORT_IF_DEFINED"
+    for libSym in s.getList "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE" do
+      if let some nativeDeps := symInfo.deps.get? libSym then
+        for nd in nativeDeps do
+          expIfDef := expIfDef.push nd
+    s := s.setRaw "EXPORT_IF_DEFINED" (.list (dedupPreserveOrder expIfDef))
+
   -- Phase 4: Port libraries + System libraries (`SystemLibs.lean`)
   let portLibs ← portsGetLibs cfg cache s opts opts.usePorts
   let sysLibFlags ← calculateSystemLibs cfg cache s opts
@@ -522,6 +569,8 @@ def runLink (cfg : Config) (cache : Cache) (tf : TempFiles) (s0 : SettingsManage
   let tempWasm ← tf.get ".wasm" "linked"
   let ldFlags := buildWasmLdFlags cfg cache s opts linkInputsWithPorts tempWasm sysLibFlags jsStubPath extraLinkerFlags
   runWasmLd cfg tf ldFlags
+  if cfg.skipSubprocs then
+    return ()
 
   -- Phase 6: Pure Lean Emscript (finalize Wasm + metadata + Pure Lean JS compiler!)
   let sourceMapUrl : Option String :=

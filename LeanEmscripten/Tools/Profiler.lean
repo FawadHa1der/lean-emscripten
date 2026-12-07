@@ -171,7 +171,7 @@ inductive StructProbeNode where
   | nested (name : String) (sizeSlot : Nat) (children : Array StructProbeNode)
   deriving Inhabited
 
-private structure StructInfoPlan where
+structure StructInfoPlan where
   headers    : Array String := #[]
   intExprs   : Array String := #[]
   floatExprs : Array String := #[]

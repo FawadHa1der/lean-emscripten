@@ -881,9 +881,7 @@ def parseArguments (cfg : Config) (diag : DiagnosticsState) (fm : FeatureMatrix)
       curCfg := { curCfg with skipSubprocs := true, verbose := true }
       i := i + 1; continue
 
-    -- Strip x86/NEON SIMD flags before passing to clang (compile.py translates them to -D macros)
-    if simdIntelFeatureTower.contains arg || simdNeonFlags.contains arg then
-      i := i + 1; continue
+    -- Keep x86/NEON SIMD flags in passthroughArgs so Compile.lean translates them into -msimd128 + -D__SSE*__ macros before stripping raw flags
 
     -- Legacy ignored flags
     if legacyCliFlags.contains arg then

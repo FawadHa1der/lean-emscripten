@@ -306,9 +306,14 @@ def runJsify (s : SettingsManager) (srcDir : System.FilePath) : IO (String × Fo
         else
           let expanded ← processMacros env s strVal s!"<lib:{sym}>"
           let trimmed := strTrim expanded
-          libraryItems := libraryItems.push (emitDecl trimmed)
-          if emitTsd then
-            libDefs := libDefs.insert mangled (entry.docs, some trimmed)
+          let isPropAlias := !trimmed.isEmpty && trimmed.contains '.' &&
+            (trimmed.splitOn ".").all isJsIdentifier
+          if isPropAlias then
+            libraryAliases := libraryAliases.push s!"  var {mangled} = {trimmed};"
+          else
+            libraryItems := libraryItems.push (emitDecl trimmed)
+            if emitTsd then
+              libDefs := libDefs.insert mangled (entry.docs, some trimmed)
       | .undef =>
         libraryItems := libraryItems.push s!"  var {mangled};"
       | val =>
@@ -383,6 +388,14 @@ def runJsify (s : SettingsManager) (srcDir : System.FilePath) : IO (String × Fo
         let rawSnip ← env.stringifyWithFunctions entry.val
         let impDeps := calcImplicitDeps rawSnip libMap sym
         deps := deps ++ impDeps
+      if let some psVal := entry.postset then
+        let psSnip ← match psVal with
+          | .closure .. | .native .. => do
+            let res ← callJsVal env psVal .undef #[]
+            match res with | .undef | .null => pure "" | other => env.toJsString other
+          | other => env.toJsString other
+        if !psSnip.isEmpty then
+          deps := deps ++ calcImplicitDeps psSnip libMap sym
       for d in deps.reverse do
         if !emitted.contains d && !visiting.contains d && libMap.contains d then
           stack := stack.push (d, false)

@@ -588,11 +588,28 @@ cat > "$T8/side.c" <<'EOF'
 #include <emscripten.h>
 EMSCRIPTEN_KEEPALIVE int side_add(int a, int b) { return a + b + 1000; }
 EOF
+cat > "$T8/main_dl.c" <<'EOF'
+#include <stdio.h>
+#include <dlfcn.h>
+int main(void) {
+  void *h = dlopen("side.wasm", RTLD_NOW);
+  if (!h) { printf("dlopen_err=%s\n", dlerror()); return 1; }
+  int (*fn)(int, int) = (int(*)(int,int))dlsym(h, "side_add");
+  if (!fn) { printf("dlsym_err=%s\n", dlerror()); return 1; }
+  printf("dl=%d\n", fn(15, 27));
+  return 0;
+}
+EOF
 if "$BIN/emcc" -O1 "$T8/side.c" -sSIDE_MODULE=1 -o "$T8/side.wasm" >"$T8/side.log" 2>&1; then
   if grep -a -q "dylink.0" "$T8/side.wasm"; then
     pass "SIDE_MODULE=1 emits valid dylink.0 custom section"
   else
     fail "SIDE_MODULE=1" "dylink.0 section missing"
+  fi
+  if "$BIN/emcc" -O1 -sMAIN_MODULE=1 "$T8/main_dl.c" --preload-file "$T8/side.wasm@/side.wasm" -o "$T8/main_dl.js" >"$T8/main_dl.log" 2>&1; then
+    check_eq "MAIN_MODULE+SIDE_MODULE live dlopen/dlsym in Node" "$("$NODE_BIN" "$T8/main_dl.js" 2>&1)" "dl=1042"
+  else
+    fail "MAIN_MODULE compile" "$(tail -n 6 "$T8/main_dl.log" | tr '\n' ' ')"
   fi
 else
   fail "SIDE_MODULE=1 compile" "$(tail -n 6 "$T8/side.log" | tr '\n' ' ')"
@@ -605,17 +622,32 @@ else
   fail "ASYNCIFY=1 compile" "$(tail -n 6 "$T8/async.log" | tr '\n' ' ')"
 fi
 
-cat > "$T8/simple_w2j.c" <<'EOF'
-#include <emscripten.h>
-EMSCRIPTEN_KEEPALIVE int compute_w2j(int a, int b) { return a * 10 + b; }
+cat > "$T8/rich_w2j.c" <<'EOF'
+#include <stdio.h>
+#include <stdlib.h>
+int fact(int n) { return n <= 1 ? 1 : n * fact(n - 1); }
+int dispatch(int k) {
+  switch (k) {
+    case 0: return 10;
+    case 1: return 20;
+    case 2: return 30;
+    case 3: return 40;
+    case 4: return 50;
+    default: return -1;
+  }
+}
+int main(void) {
+  int *arr = (int*)malloc(5 * sizeof(int));
+  int sum = 0;
+  for (int i = 0; i < 5; i++) { arr[i] = dispatch(i); sum += arr[i]; }
+  free(arr);
+  printf("w2j_rich=%d,%d\n", fact(5), sum);
+  return 0;
+}
 EOF
-if "$BIN/emcc" -O1 "$T8/simple_w2j.c" --no-entry -sWASM=0 -sEXPORTED_FUNCTIONS=_compute_w2j -sMODULARIZE=1 -o "$T8/w2j.js" >"$T8/w2j.log" 2>&1; then
+if "$BIN/emcc" -O1 "$T8/rich_w2j.c" -sWASM=0 -o "$T8/w2j.js" >"$T8/w2j.log" 2>&1; then
   if [[ ! -f "$T8/w2j.wasm" && -f "$T8/w2j.js" ]]; then
-    W2J_OUT="$("$NODE_BIN" -e "
-      const mod = require('$T8/w2j.js');
-      mod().then(m => console.log('w2j=' + m._compute_w2j(4, 2)));
-    " 2>&1)"
-    check_eq "WASM=0 (Wasm2Js) executes without .wasm" "$W2J_OUT" "w2j=42"
+    check_eq "WASM=0 (Wasm2Js) rich printf+malloc+switch+recursion without .wasm" "$("$NODE_BIN" "$T8/w2j.js" 2>&1)" "w2j_rich=120,150"
   else
     fail "WASM=0" ".wasm still present or .js missing"
   fi
@@ -636,8 +668,9 @@ int main() {
   return 0;
 }
 EOF
-if "$BIN/emcc" -O1 -pthread -sPTHREAD_POOL_SIZE=2 "$T8/pt.c" -o "$T8/pt.js" >"$T8/pt.log" 2>&1; then
+if "$BIN/emcc" -O1 -pthread -sPTHREAD_POOL_SIZE=2 -sEXIT_RUNTIME=1 "$T8/pt.c" -o "$T8/pt.js" >"$T8/pt.log" 2>&1; then
   run_check "pthreads wasm-validate --enable-threads" "$WASM_VALIDATE" --enable-threads "$T8/pt.wasm"
+  check_eq "pthreads live pthread_create+pthread_join in Node 24" "$(timeout 15 "$NODE_BIN" "$T8/pt.js" 2>&1)" "pt=42"
 else
   fail "pthreads compile" "$(tail -n 6 "$T8/pt.log" | tr '\n' ' ')"
 fi
@@ -646,19 +679,182 @@ cat > "$T8/embind_test.cpp" <<'EOF'
 #include <emscripten/bind.h>
 using namespace emscripten;
 int lerp_int(int a, int b) { return (a + b) / 2; }
+class Box {
+  int val_;
+public:
+  Box(int v) : val_(v) {}
+  int getVal() const { return val_; }
+  void setVal(int v) { val_ = v; }
+  int scale(int k) const { return val_ * k; }
+  static int magic() { return 7; }
+};
 EMSCRIPTEN_BINDINGS(my_module) {
   function("lerpInt", &lerp_int);
+  class_<Box>("Box")
+    .constructor<int>()
+    .property("val", &Box::getVal, &Box::setVal)
+    .function("scale", &Box::scale)
+    .class_function("magic", &Box::magic);
 }
 EOF
 if "$BIN/em++" -O1 --bind "$T8/embind_test.cpp" -sMODULARIZE=1 -o "$T8/embind.js" >"$T8/embind.log" 2>&1; then
   run_check "embind wasm-validate" "$WASM_VALIDATE" "$T8/embind.wasm"
   EMB_OUT="$("$NODE_BIN" -e "
     const mod = require('$T8/embind.js');
-    mod().then(m => console.log('lerp=' + m.lerpInt(10, 30)));
+    mod().then(m => {
+      const b = new m.Box(3);
+      b.val = b.val + 3;
+      const r = b.scale(m.Box.magic());
+      b.delete();
+      console.log('lerp=' + m.lerpInt(10, 30) + ',box=' + r);
+    });
   " 2>&1)"
-  check_eq "embind C++ function called from Node" "$EMB_OUT" "lerp=20"
+  check_eq "embind function + C++ class (ctor/prop/method/static/delete)" "$EMB_OUT" "lerp=20,box=42"
 else
   fail "embind compile" "$(tail -n 6 "$T8/embind.log" | tr '\n' ' ')"
+fi
+
+# 8b. MEMORY64=2 Pure Lean lowering -> wasm32 wasm-validate + Node run
+cat > "$T8/m64_2.c" <<'EOF'
+#include <stdio.h>
+int main(void) { printf("m64_2_ptr=%zu\n", sizeof(void*)); return 0; }
+EOF
+if "$BIN/emcc" -O1 -sMEMORY64=2 "$T8/m64_2.c" -o "$T8/m64_2.js" >"$T8/m64_2.log" 2>&1; then
+  run_check "MEMORY64=2 lowered module passes wasm32 wasm-validate" "$WASM_VALIDATE" "$T8/m64_2.wasm"
+  check_eq "MEMORY64=2 lowered module executes in Node" "$("$NODE_BIN" "$T8/m64_2.js" 2>&1)" "m64_2_ptr=8"
+else
+  fail "MEMORY64=2 compile" "$(tail -n 6 "$T8/m64_2.log" | tr '\n' ' ')"
+fi
+
+# 8c. EMULATE_FUNCTION_POINTER_CASTS=1 (fpcast-emu) live mismatched casts
+cat > "$T8/fpcast.c" <<'EOF'
+#include <stdio.h>
+int target(int a, int b, int c) { return a * 10 + b + c; }
+typedef int (*one_arg_fn)(int);
+typedef void (*void_fn)(int, int);
+int main(void) {
+  volatile one_arg_fn f1 = (one_arg_fn)(void*)target;
+  int r = f1(4);
+  volatile void_fn f2 = (void_fn)(void*)target;
+  f2(3, 5);
+  printf("fpcast=%d\n", r);
+  return 0;
+}
+EOF
+if "$BIN/emcc" -O1 -sEMULATE_FUNCTION_POINTER_CASTS=1 "$T8/fpcast.c" -o "$T8/fpcast.js" >"$T8/fpcast.log" 2>&1; then
+  run_check "fpcast-emu wasm-validate" "$WASM_VALIDATE" "$T8/fpcast.wasm"
+  check_eq "fpcast-emu mismatched fn ptr calls in Node" "$("$NODE_BIN" "$T8/fpcast.js" 2>&1)" "fpcast=40"
+else
+  fail "fpcast-emu compile" "$(tail -n 6 "$T8/fpcast.log" | tr '\n' ' ')"
+fi
+
+# 8d. --emit-minification-map + live execution
+if "$BIN/emcc" -O2 "$T5/hello.c" --emit-minification-map "$T8/hello.min.map" -o "$T8/hello_min.js" >"$T8/min.log" 2>&1; then
+  if [[ -s "$T8/hello.min.map" ]] && grep -q ":main" "$T8/hello.min.map"; then
+    pass "--emit-minification-map generated non-empty mapping"
+  else
+    fail "--emit-minification-map" "missing :main entry"
+  fi
+  check_eq "minified Wasm+JS runs in Node" "$("$NODE_BIN" "$T8/hello_min.js" 2>&1)" "hi=42"
+else
+  fail "--emit-minification-map compile" "$(tail -n 6 "$T8/min.log" | tr '\n' ' ')"
+fi
+
+# 8e. MODULARIZE=instance ESM mode
+cat > "$T8/inst.c" <<'EOF'
+#include <emscripten.h>
+EMSCRIPTEN_KEEPALIVE int triple(int x) { return x * 3; }
+EOF
+if "$BIN/emcc" -O1 "$T8/inst.c" --no-entry -sMODULARIZE=instance -sEXPORTED_FUNCTIONS=_triple -o "$T8/inst.mjs" >"$T8/inst.log" 2>&1; then
+  cat > "$T8/run_inst.mjs" <<EOF
+import init, { _triple } from '$T8/inst.mjs';
+await init();
+console.log('inst=' + _triple(14));
+EOF
+  check_eq "MODULARIZE=instance ESM import & call" "$("$NODE_BIN" "$T8/run_inst.mjs" 2>&1)" "inst=42"
+else
+  fail "MODULARIZE=instance compile" "$(tail -n 6 "$T8/inst.log" | tr '\n' ' ')"
+fi
+
+# 8f. -flto=thin and -flto=full
+cat > "$T8/lto_a.c" <<'EOF'
+int lto_helper(int x) { return x * 2 + 1; }
+EOF
+cat > "$T8/lto_b.c" <<'EOF'
+#include <stdio.h>
+extern int lto_helper(int x);
+int main(void) { printf("lto=%d\n", lto_helper(20)); return 0; }
+EOF
+if "$BIN/emcc" -O2 -flto=thin "$T8/lto_a.c" "$T8/lto_b.c" -o "$T8/lto_thin.js" >"$T8/lto_thin.log" 2>&1; then
+  check_eq "-flto=thin live execution" "$("$NODE_BIN" "$T8/lto_thin.js" 2>&1)" "lto=41"
+else
+  fail "-flto=thin compile" "$(tail -n 6 "$T8/lto_thin.log" | tr '\n' ' ')"
+fi
+if "$BIN/emcc" -O2 -flto=full "$T8/lto_a.c" "$T8/lto_b.c" -o "$T8/lto_full.js" >"$T8/lto_full.log" 2>&1; then
+  check_eq "-flto=full live execution" "$("$NODE_BIN" "$T8/lto_full.js" 2>&1)" "lto=41"
+else
+  fail "-flto=full compile" "$(tail -n 6 "$T8/lto_full.log" | tr '\n' ' ')"
+fi
+
+# 8g. SIMD (-msimd128 + -msse2 <emmintrin.h>)
+cat > "$T8/simd.c" <<'EOF'
+#include <stdio.h>
+#include <emmintrin.h>
+int main(void) {
+  __m128i a = _mm_set_epi32(10, 20, 30, 40);
+  __m128i b = _mm_set_epi32(1, 2, 3, 4);
+  __m128i c = _mm_add_epi32(a, b);
+  int out[4];
+  _mm_storeu_si128((__m128i*)out, c);
+  printf("simd=%d,%d,%d,%d\n", out[0], out[1], out[2], out[3]);
+  return 0;
+}
+EOF
+if "$BIN/emcc" -O2 -msimd128 -msse2 "$T8/simd.c" -o "$T8/simd.js" >"$T8/simd.log" 2>&1; then
+  run_check "SIMD wasm-validate" "$WASM_VALIDATE" "$T8/simd.wasm"
+  check_eq "SIMD -msimd128 -msse2 vector addition in Node" "$("$NODE_BIN" "$T8/simd.js" 2>&1)" "simd=44,33,22,11"
+else
+  fail "SIMD compile" "$(tail -n 6 "$T8/simd.log" | tr '\n' ' ')"
+fi
+
+# 8h. SAFE_HEAP live null-dereference trap (both Wasm + JS checks!)
+cat > "$T8/null_deref.c" <<'EOF'
+#include <stdio.h>
+int main(void) {
+  volatile int *p = (volatile int*)0;
+  printf("%d\n", *p);
+  return 0;
+}
+EOF
+if "$BIN/emcc" -O0 -sSAFE_HEAP=1 "$T8/null_deref.c" -o "$T8/null_deref.js" >"$T8/null_deref.log" 2>&1; then
+  ND_OUT="$("$NODE_BIN" "$T8/null_deref.js" 2>&1 || true)"
+  if grep -qi "segmentation fault" <<<"$ND_OUT"; then
+    pass "SAFE_HEAP=1 catches real null-pointer dereference live in Node"
+  else
+    fail "SAFE_HEAP null trap" "$ND_OUT"
+  fi
+else
+  fail "SAFE_HEAP null_deref compile" "$(tail -n 6 "$T8/null_deref.log" | tr '\n' ' ')"
+fi
+
+# 8i. EMCC_LOCAL_PORTS build + link + run
+mkdir -p "$T8/myport/include" "$T8/myport/src"
+cat > "$T8/myport/include/myport.h" <<'EOF'
+int myport_compute(int x);
+EOF
+cat > "$T8/myport/src/myport.c" <<'EOF'
+#include "myport.h"
+int myport_compute(int x) { return x * 6; }
+EOF
+cat > "$T8/use_port.c" <<'EOF'
+#include <stdio.h>
+#include <myport.h>
+int main(void) { printf("port=%d\n", myport_compute(7)); return 0; }
+EOF
+if EMCC_LOCAL_PORTS="myport=$T8/myport" "$BIN/emcc" "$T8/use_port.c" --use-port=myport -o "$T8/use_port.js" >"$T8/port.log" 2>&1; then
+  check_eq "EMCC_LOCAL_PORTS build+link+run in Node" "$("$NODE_BIN" "$T8/use_port.js" 2>&1)" "port=42"
+else
+  fail "EMCC_LOCAL_PORTS compile" "$(tail -n 6 "$T8/port.log" | tr '\n' ' ')"
 fi
 
 # ---------------------------------------------------------------------------
@@ -669,25 +865,27 @@ echo "[9/10] Debug, Symbols & All Companion CLI Tools"
 T9="$WORKDIR/t9"
 mkdir -p "$T9"
 
-# 9a. -gsource-map, --emit-symbol-map, --emit-tsd, emsymbolizer
-if "$BIN/emcc" -g -gsource-map --emit-symbol-map --emit-tsd "$T9/dbg.d.ts" "$T5/hello.c" -o "$T9/dbg.js" >"$T9/dbg.log" 2>&1; then
+# 9a. -gsource-map, --emit-symbol-map, --emit-tsd, emsymbolizer across ALL 4 modes verifying C symbol name!
+cat > "$T9/sym.c" <<'EOF'
+#include <stdio.h>
+__attribute__((noinline)) int my_unique_target_fn(int x) { return x * 3 + 7; }
+int main(void) { printf("%d\n", my_unique_target_fn(10)); return 0; }
+EOF
+if "$BIN/emcc" -g -gsource-map --emit-symbol-map --emit-tsd "$T9/dbg.d.ts" "$T9/sym.c" -o "$T9/dbg.js" >"$T9/dbg.log" 2>&1; then
   if [[ -f "$T9/dbg.wasm.map" && -f "$T9/dbg.js.symbols" && -f "$T9/dbg.d.ts" ]]; then
     pass "-gsource-map + --emit-symbol-map + --emit-tsd generated artifacts"
   else
     fail "debug artifacts" "missing .wasm.map, .symbols, or .d.ts"
   fi
-  SYM_OUT="$("$BIN/emsymbolizer" -s sourcemap -f "$T9/dbg.wasm.map" "$T9/dbg.wasm" 0x100 2>&1 || true)"
-  if [[ -n "$SYM_OUT" ]]; then
-    pass "emsymbolizer -s sourcemap executed"
-  else
-    fail "emsymbolizer -s sourcemap" "empty output"
-  fi
-  SYM_NAMES="$("$BIN/emsymbolizer" -s names "$T9/dbg.wasm" 0x100 2>&1 || true)"
-  if [[ -n "$SYM_NAMES" ]]; then
-    pass "emsymbolizer -s names executed"
-  else
-    fail "emsymbolizer -s names" "empty output"
-  fi
+  SYM_OFF="$("$LLVM_BIN/llvm-objdump" -d "$T9/dbg.wasm" | awk '/<my_unique_target_fn>:/{f=1; next} f && /^[[:space:]]*[0-9a-f]+:/{gsub(/:/, "", $1); print "0x"$1; exit}')"
+  SYM_DWARF="$("$BIN/emsymbolizer" -s dwarf "$T9/dbg.wasm" "$SYM_OFF" 2>&1 || true)"
+  SYM_SMAP="$("$BIN/emsymbolizer" -s sourcemap -f "$T9/dbg.wasm.map" "$T9/dbg.wasm" "$SYM_OFF" 2>&1 || true)"
+  SYM_NAMES="$("$BIN/emsymbolizer" -s names "$T9/dbg.wasm" "$SYM_OFF" 2>&1 || true)"
+  SYM_SYMM="$("$BIN/emsymbolizer" -s symbolmap -f "$T9/dbg.js.symbols" "$T9/dbg.wasm" "$SYM_OFF" 2>&1 || true)"
+  grep -q "my_unique_target_fn" <<<"$SYM_DWARF" && pass "emsymbolizer -s dwarf resolved my_unique_target_fn" || fail "emsymbolizer -s dwarf" "$SYM_DWARF"
+  grep -q "my_unique_target_fn" <<<"$SYM_SMAP" && grep -q "sym.c:2" <<<"$SYM_SMAP" && pass "emsymbolizer -s sourcemap resolved my_unique_target_fn & sym.c:2" || fail "emsymbolizer -s sourcemap" "$SYM_SMAP"
+  grep -q "my_unique_target_fn" <<<"$SYM_NAMES" && pass "emsymbolizer -s names resolved my_unique_target_fn" || fail "emsymbolizer -s names" "$SYM_NAMES"
+  grep -q "my_unique_target_fn" <<<"$SYM_SYMM" && pass "emsymbolizer -s symbolmap resolved my_unique_target_fn" || fail "emsymbolizer -s symbolmap" "$SYM_SYMM"
 else
   fail "-gsource-map compile" "$(tail -n 6 "$T9/dbg.log" | tr '\n' ' ')"
 fi
@@ -837,14 +1035,83 @@ else
   fail "emrun POST/exit" "rc=$EMRUN_RC lines=[$EMRUN_LINES]"
 fi
 
-# 9i. emprofile, empath-split, gen_struct_info
-mkdir -p "$T9/prof"
+# 9i. emprofile, real empath-split (BOTH modules wasm-validate!), real gen_struct_info LLVM probe!
+mkdir -p "$T9/prof" "$T9/split" "$T9/si"
 cat > "$T9/prof/toolchain_profiler.pid_1.json" <<'EOF'
 [{"pid":1,"tid":1,"ts":1000,"ph":"B","name":"compile"},{"pid":1,"tid":1,"ts":5000,"ph":"E","name":"compile"}]
 EOF
 run_check "emprofile --outfile" "$BIN/emprofile" --outfile="$T9/prof/out.html" "$T9/prof"
-run_check "empath-split --help" "$BIN/empath-split" --help
-run_check "gen_struct_info --help" "$BIN/gen_struct_info" --help
+
+cat > "$T9/split/hot.c" <<'EOF'
+extern int cold_fn(int x);
+int entry_fn(int x) { return cold_fn(x) + 1; }
+EOF
+cat > "$T9/split/cold.c" <<'EOF'
+int cold_fn(int x) { return x * 2; }
+EOF
+cat > "$T9/split/manifest.json" <<'EOF'
+{"cold_chunk": ["cold.c"]}
+EOF
+if "$BIN/emcc" -g -O1 "$T9/split/hot.c" "$T9/split/cold.c" --no-entry -sSTANDALONE_WASM=1 -sEXPORTED_FUNCTIONS=_entry_fn,_cold_fn -o "$T9/split/both.wasm" >"$T9/split/cc.log" 2>&1 \
+   && "$BIN/empath-split" "$T9/split/both.wasm" "$T9/split/manifest.json" -o "$T9/split/primary.wasm" >"$T9/split/sp.log" 2>&1; then
+  run_check "empath-split primary passes wasm-validate" "$WASM_VALIDATE" "$T9/split/primary.wasm"
+  run_check "empath-split secondary passes wasm-validate" "$WASM_VALIDATE" "$T9/split/cold_chunk.wasm"
+else
+  fail "empath-split real split" "$(cat "$T9/split/sp.log" 2>/dev/null)"
+fi
+
+cat > "$T9/si/myhdr.h" <<'EOF'
+#include <stdint.h>
+#define MY_MAGIC 1337
+#define MY_NEG -42
+#define MY_RATIO 3.25
+struct Inner { uint8_t a; uint32_t b; };
+struct Outer { uint16_t tag; struct Inner sub; int64_t val; };
+EOF
+cat > "$T9/si/si.json" <<'EOF'
+[
+  // Custom struct probe
+  {"file": "myhdr.h", "defines": ["MY_MAGIC", "MY_NEG", ["f", "MY_RATIO"]], "structs": {"Outer": ["tag", {"sub": ["a", "b"]}, "val"]}}
+]
+EOF
+if "$BIN/gen_struct_info" -I "$T9/si" -o "$T9/si/out.json" "$T9/si/si.json" >"$T9/si/si.log" 2>&1; then
+  SI_CHK="$("$NODE_BIN" -e "
+    const j = require('$T9/si/out.json');
+    const ok = j.defines.MY_MAGIC === 1337 && j.defines.MY_NEG === -42 && j.defines.MY_RATIO === 3.25 &&
+               j.structs.Outer.__size__ === 24 && j.structs.Outer.val === 16 &&
+               j.structs.Outer.sub.__size__ === 8 && j.structs.Outer.sub.a === 4 && j.structs.Outer.sub.b === 8;
+    console.log(ok ? 'SI_OK' : JSON.stringify(j));
+  " 2>&1)"
+  check_eq "gen_struct_info real LLVM probe exact sizeof/offsetof/defines" "$SI_CHK" "SI_OK"
+else
+  fail "gen_struct_info real probe" "$(cat "$T9/si/si.log")"
+fi
+
+# 9j. Driver CLI modes (@args.rsp, -E, -S, -###, --check, --show-ports, --cflags, --js-transform)
+mkdir -p "$T9/cli"
+cat > "$T9/cli/hello.c" <<'EOF'
+#include <stdio.h>
+#define CLI_VAL 42
+int main(void) { printf("cli=%d\n", CLI_VAL); return 0; }
+EOF
+echo "-O1 $T9/cli/hello.c -o $T9/cli/rsp.js" > "$T9/cli/args.rsp"
+run_check "emcc @args.rsp response file" "$BIN/emcc" "@$T9/cli/args.rsp"
+check_eq "emcc @args.rsp output" "$("$NODE_BIN" "$T9/cli/rsp.js" 2>&1)" "cli=42"
+"$BIN/emcc" -E "$T9/cli/hello.c" | grep -q "printf.*42" && pass "emcc -E preprocessor mode" || fail "emcc -E" "macro not expanded"
+run_check "emcc -S assembly output" "$BIN/emcc" -S "$T9/cli/hello.c" -o "$T9/cli/hello.s"
+HASH_OUT="$("$BIN/emcc" -### "$T9/cli/hello.c" 2>&1)"
+grep -qi "clang" <<<"$HASH_OUT" && grep -qi "wasm-ld" <<<"$HASH_OUT" && pass "emcc -### dry-run mode (clang + wasm-ld)" || fail "emcc -###" "$HASH_OUT"
+run_check "emcc --check" "$BIN/emcc" --check
+"$BIN/emcc" --show-ports | grep -q "zlib" && pass "emcc --show-ports" || fail "emcc --show-ports" "missing zlib"
+"$BIN/emcc" --cflags | grep -q "wasm32" && pass "emcc --cflags" || fail "emcc --cflags" "missing wasm32"
+cat > "$T9/cli/tx.sh" <<'EOF'
+#!/usr/bin/env sh
+printf '\nconsole.log("TX_OK");\n' >> "$1"
+EOF
+chmod +x "$T9/cli/tx.sh"
+run_check "emcc --js-transform" "$BIN/emcc" -O1 "$T9/cli/hello.c" --js-transform "$T9/cli/tx.sh" -o "$T9/cli/tx.js"
+TX_OUT="$("$NODE_BIN" "$T9/cli/tx.js" 2>&1 | tr '\n' ',')"
+check_eq "emcc --js-transform ran in place" "$TX_OUT" "TX_OK,cli=42,"
 
 # ---------------------------------------------------------------------------
 # 10. STRICT LLVM-ONLY ISOLATION PROOF (ZERO Python, ZERO Binaryen, ZERO Node during build!)
@@ -891,16 +1158,26 @@ run_check "isolated emcc -O0" run_isolated "$BIN/emcc" -O0 "$T1/bench.c" -o "$T1
 run_check "isolated emcc -O2" run_isolated "$BIN/emcc" -O2 "$T1/bench.c" -o "$T10/out/iso_o2.js"
 run_check "isolated emcc -O3 -gsource-map" run_isolated "$BIN/emcc" -O3 -g -gsource-map "$T1/bench.c" -o "$T10/out/iso_o3.js"
 run_check "isolated emcc -sSINGLE_FILE=1" run_isolated "$BIN/emcc" -O1 -sSINGLE_FILE=1 "$T5/hello.c" -o "$T10/out/iso_single.js"
-run_check "isolated emcc -sWASM=0 (Wasm2Js)" run_isolated "$BIN/emcc" -O1 --no-entry -sWASM=0 -sEXPORTED_FUNCTIONS=_compute_w2j -sMODULARIZE=1 "$T8/simple_w2j.c" -o "$T10/out/iso_w2j.js"
+run_check "isolated emcc -sWASM=0 (rich Wasm2Js)" run_isolated "$BIN/emcc" -O1 -sWASM=0 "$T8/rich_w2j.c" -o "$T10/out/iso_w2j.js"
 run_check "isolated emcc --preload-file" run_isolated "$BIN/emcc" -O1 --preload-file "$T7/assets@/data" "$T7/readfs.c" -o "$T10/out/iso_pre.js"
 run_check "isolated em++ -O2 -fwasm-exceptions" run_isolated "$BIN/em++" -O2 -fwasm-exceptions "$T3/eh.cpp" -o "$T10/out/iso_eh.js"
+run_check "isolated emcc -sMEMORY64=2 lowering" run_isolated "$BIN/emcc" -O1 -sMEMORY64=2 "$T8/m64_2.c" -o "$T10/out/iso_m64_2.js"
+run_check "isolated emcc -sEMULATE_FUNCTION_POINTER_CASTS=1" run_isolated "$BIN/emcc" -O1 -sEMULATE_FUNCTION_POINTER_CASTS=1 "$T8/fpcast.c" -o "$T10/out/iso_fpcast.js"
+run_check "isolated emcc --emit-minification-map" run_isolated "$BIN/emcc" -O2 --emit-minification-map "$T10/out/iso.min.map" "$T5/hello.c" -o "$T10/out/iso_min.js"
+run_check "isolated emcc -sSAFE_HEAP=1" run_isolated "$BIN/emcc" -O0 -sSAFE_HEAP=1 "$T8/null_deref.c" -o "$T10/out/iso_sh.js"
 run_check "isolated file_packager --lz4" run_isolated "$BIN/file_packager" "$T10/out/iso_lz4.data" --preload "$T7/assets/big.txt@/big.txt" --js-output="$T10/out/iso_lz4.js" --lz4
 run_check "isolated webidl_binder" run_isolated "$BIN/webidl_binder" "$T9/idl/counter.idl" "$T10/out/iso_glue"
-run_check "isolated emsymbolizer -s sourcemap" run_isolated "$BIN/emsymbolizer" -s sourcemap -f "$T10/out/iso_o3.wasm.map" "$T10/out/iso_o3.wasm" 0x100
+run_check "isolated emsymbolizer -s dwarf" run_isolated "$BIN/emsymbolizer" -s dwarf "$T9/dbg.wasm" "$SYM_OFF"
+run_check "isolated gen_struct_info real LLVM probe" run_isolated "$BIN/gen_struct_info" -I "$T9/si" -o "$T10/out/iso_si.json" "$T9/si/si.json"
+run_check "isolated empath-split" run_isolated "$BIN/empath-split" "$T9/split/both.wasm" "$T9/split/manifest.json" -o "$T10/out/iso_primary.wasm"
 
 # Verify isolated outputs execute accurately (outside isolated env)
 check_eq "isolated emcc -O2 output matches upstream" "$("$NODE_BIN" "$T10/out/iso_o2.js" hello 2>&1)" "$REF_C_OUT"
 check_eq "isolated emcc SINGLE_FILE=1 output" "$("$NODE_BIN" "$T10/out/iso_single.js" 2>&1)" "hi=42"
+check_eq "isolated emcc WASM=0 rich output" "$("$NODE_BIN" "$T10/out/iso_w2j.js" 2>&1)" "w2j_rich=120,150"
+check_eq "isolated emcc MEMORY64=2 output" "$("$NODE_BIN" "$T10/out/iso_m64_2.js" 2>&1)" "m64_2_ptr=8"
+check_eq "isolated emcc fpcast-emu output" "$("$NODE_BIN" "$T10/out/iso_fpcast.js" 2>&1)" "fpcast=40"
+check_eq "isolated emcc minified output" "$("$NODE_BIN" "$T10/out/iso_min.js" 2>&1)" "hi=42"
 check_eq "isolated em++ -fwasm-exceptions output" "$("$NODE_BIN" "$T10/out/iso_eh.js" 2>&1)" "caught:boom_err"
 check_eq "isolated --preload-file output" "$("$NODE_BIN" "$T10/out/iso_pre.js" 2>&1)" "read(27):Hello from Lean Virtual FS!"
 

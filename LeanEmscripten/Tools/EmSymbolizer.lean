@@ -89,12 +89,14 @@ def symbolizeAddress (cfg : Config) (wasmPath : System.FilePath) (addr : Nat)
 
   let tryDwarf : IO (Option String) := do
     if !hasDwarf && source != .dwarf then return none
-    let hexAddr := s!"0x{Nat.toDigits 16 codeRelAddr |> String.ofList}"
-    let res ← runProcess cfg (cfg.llvmTool "llvm-symbolizer")
-      #["-e", wasmPath.toString, "--inlines", hexAddr]
-    if res.exitCode == 0 then
-      let out := strTrim res.stdout
-      if !out.isEmpty && !out.startsWith "??" then return some out
+    -- Upstream tools/emsymbolizer.py passes file-relative offset to llvm-symbolizer (falling back to code-relative if needed)
+    for candAddr in #[fileRelAddr, codeRelAddr] do
+      let hexAddr := s!"0x{Nat.toDigits 16 candAddr |> String.ofList}"
+      let res ← runProcess cfg (cfg.llvmTool "llvm-symbolizer")
+        #["-e", wasmPath.toString, "--inlines", hexAddr]
+      if res.exitCode == 0 then
+        let out := strTrim res.stdout
+        if !out.isEmpty && !out.startsWith "??" then return some out
     return none
 
   let trySourceMap : IO (Option String) := do
