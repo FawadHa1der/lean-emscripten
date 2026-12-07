@@ -1,0 +1,16 @@
+name = "lean-emscripten"
+version = "7.0.3"
+defaultTargets = ["lean-emscripten"]
+
+[[lean_lib]]
+name = "LeanEmscripten"
+
+[[lean_exe]]
+name = "lean-emscripten"
+root = "LeanEmscripten.Main"
+supportInterpreter = false
+
+[[lean_exe]]
+name = "lean-emscripten-test"
+root = "Tests.Main"
+supportInterpreter = false
