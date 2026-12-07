@@ -27,7 +27,9 @@ def alignMemory (n : Nat) (alignment : Nat := 16) : Nat :=
 
 /-- Mangle a C/JS symbol name to assembly/JS level (`$foo` -> `foo`, `foo` -> `_foo`). -/
 def asmjsMangle (name : String) : String :=
-  if name.startsWith "$" then
+  if name == "__main_argc_argv" then
+    "_main"
+  else if name.startsWith "$" then
     strDrop name 1
   else
     "_" ++ name

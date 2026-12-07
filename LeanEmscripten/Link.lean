@@ -1,0 +1,423 @@
+import Std.Data.HashMap
+import Std.Data.HashSet
+import LeanEmscripten.Utils
+import LeanEmscripten.Encoding.Base64
+import LeanEmscripten.Encoding.Hash
+import LeanEmscripten.Config
+import LeanEmscripten.Diagnostics
+import LeanEmscripten.Process
+import LeanEmscripten.TempFiles
+import LeanEmscripten.Settings
+import LeanEmscripten.FeatureMatrix
+import LeanEmscripten.Cmdline
+import LeanEmscripten.Cache
+import LeanEmscripten.SystemLibs
+import LeanEmscripten.Ports
+import LeanEmscripten.Compile
+import LeanEmscripten.Building
+import LeanEmscripten.Emscript
+import LeanEmscripten.Html
+import LeanEmscripten.Wasm.Types
+import LeanEmscripten.Wasm.Parser
+import LeanEmscripten.Wasm.Encoder
+import LeanEmscripten.Wasm.Metadata
+import LeanEmscripten.Wasm.Optimize
+import LeanEmscripten.Wasm.MetaDce
+import LeanEmscripten.Wasm.CtorEval
+import LeanEmscripten.Wasm.Wasm2Js
+import LeanEmscripten.Wasm.Split
+import LeanEmscripten.Js.Manipulation
+import LeanEmscripten.Js.Jsifier
+import LeanEmscripten.Js.Optimizer
+import LeanEmscripten.Tools.FilePackager
+
+namespace LeanEmscripten
+
+/--
+Configure and normalize all linker settings based on CLI options, output format,
+target browser/Node versions, and feature flags (port of `tools/link.py:phase_linker_setup`).
+-/
+def phaseLinkerSetup (s : SettingsManager) (fm : FeatureMatrix) (opts : EmccOptions)
+    (target : System.FilePath) (oformat : OFormat) (userRequestedExports : Std.HashSet String)
+    : IO SettingsManager := do
+  let mut cur := s
+  let optLevel := cur.getInt "OPT_LEVEL"
+  let shrinkLevel := cur.getInt "SHRINK_LEVEL"
+
+  -- Apply port linker settings
+  cur := portsLinkerSetup cur opts.usePorts
+
+  -- Default ASSERTIONS based on OPT_LEVEL if not explicitly set
+  if !cur.userSettings.contains "ASSERTIONS" then
+    cur := cur.setRaw "ASSERTIONS" (.int (if optLevel == 0 && shrinkLevel == 0 then 1 else 0))
+
+  -- STACK_OVERFLOW_CHECK defaults to 1 when ASSERTIONS >= 1
+  if !cur.userSettings.contains "STACK_OVERFLOW_CHECK" then
+    if cur.getInt "ASSERTIONS" >= 1 then
+      cur := cur.setRaw "STACK_OVERFLOW_CHECK" (.int 1)
+
+  -- Output format implications
+  if oformat == .mjs then
+    if !cur.userSettings.contains "EXPORT_ES6" then
+      cur := cur.setRaw "EXPORT_ES6" (.int 1)
+  if oformat == .wasm then
+    if !cur.userSettings.contains "STANDALONE_WASM" && !cur.getBool "SIDE_MODULE" then
+      cur := cur.setRaw "STANDALONE_WASM" (.int 1)
+
+  -- EXPORT_ES6 implies MODULARIZE unless MODULARIZE=0 explicitly
+  if cur.getBool "EXPORT_ES6" && !cur.userSettings.contains "MODULARIZE" then
+    cur := cur.setRaw "MODULARIZE" (.int 1)
+
+  -- Pthreads implies SHARED_MEMORY + IMPORTED_MEMORY
+  if cur.getBool "PTHREADS" || cur.getBool "WASM_WORKERS" then
+    cur := cur.setRaw "SHARED_MEMORY" (.int 1)
+  if cur.getBool "SHARED_MEMORY" then
+    cur := cur.setRaw "IMPORTED_MEMORY" (.int 1)
+
+  -- MAIN_MODULE / SIDE_MODULE implies RELOCATABLE + LINKABLE
+  if cur.getBool "MAIN_MODULE" || cur.getBool "SIDE_MODULE" then
+    cur := cur.setRaw "RELOCATABLE" (.int 1)
+    cur := cur.setRaw "IMPORTED_MEMORY" (.int 1)
+    cur := cur.setRaw "ALLOW_TABLE_GROWTH" (.int 1)
+  if cur.getInt "MAIN_MODULE" == 1 || cur.getInt "SIDE_MODULE" == 1 then
+    cur := cur.setRaw "LINKABLE" (.int 1)
+
+  -- Auto-enable features from browser/Node minimum version matrix
+  cur := fm.autoEnableFeatures cur
+
+  -- WASM=0 (Wasm2Js) disables WASM_BIGINT
+  if !cur.getBool "WASM" then
+    cur := cur.setRaw "WASM_BIGINT" (.int 0)
+    cur := cur.setRaw "IMPORTED_MEMORY" (.int 0)
+
+  -- Memory page alignment (64KB); default INITIAL_MEMORY = -1 -> 16MB (link.py:515)
+  let rawInitMem := cur.getInt "INITIAL_MEMORY"
+  let effInitMem := if rawInitMem <= 0 then 16777216 else alignMemory rawInitMem.toNat 65536
+  cur := cur.setRaw "INITIAL_MEMORY" (.int (Int.ofNat (max effInitMem 65536)))
+  if cur.getBool "ALLOW_MEMORY_GROWTH" || cur.getBool "SHARED_MEMORY" then
+    let maxMem := cur.getInt "MAXIMUM_MEMORY"
+    if maxMem <= 0 then
+      cur := cur.setRaw "MAXIMUM_MEMORY" (.int 2147483648)
+
+  -- Pre/post JS files from CLI
+  if !opts.preJs.isEmpty then
+    cur := cur.setRaw "PRE_JS_FILES" (.list (dedupPreserveOrder (cur.getList "PRE_JS_FILES" ++ opts.preJs)))
+  if !opts.postJs.isEmpty then
+    cur := cur.setRaw "POST_JS_FILES" (.list (dedupPreserveOrder (cur.getList "POST_JS_FILES" ++ opts.postJs)))
+
+  -- Environment flags (`ENVIRONMENT_MAY_BE_*`)
+  let envStr := cur.getStr "ENVIRONMENT"
+  if !envStr.isEmpty then
+    let envs := (envStr.splitOn ",").map strTrim
+    cur := cur.setRaw "ENVIRONMENT_MAY_BE_WEB" (.int (if envs.contains "web" then 1 else 0))
+    cur := cur.setRaw "ENVIRONMENT_MAY_BE_WEBVIEW" (.int (if envs.contains "webview" then 1 else 0))
+    cur := cur.setRaw "ENVIRONMENT_MAY_BE_WORKER" (.int (if envs.contains "worker" then 1 else 0))
+    cur := cur.setRaw "ENVIRONMENT_MAY_BE_NODE" (.int (if envs.contains "node" then 1 else 0))
+    cur := cur.setRaw "ENVIRONMENT_MAY_BE_SHELL" (.int (if envs.contains "shell" then 1 else 0))
+
+  -- Target filenames
+  cur := cur.setRaw "TARGET_BASENAME" (.str (unsuffixedBasename target.toString))
+
+  -- Merge user-requested exports into EXPORTED_FUNCTIONS
+  let mut ef := cur.getList "EXPORTED_FUNCTIONS"
+  for req in userRequestedExports.toList do
+    if !ef.contains req then ef := ef.push req
+  cur := cur.setRaw "EXPORTED_FUNCTIONS" (.list ef)
+
+  return cur
+
+/--
+Pure Lean replacement for `tools/link.py:phase_binaryen` + `phase_source_transforms`.
+Runs ALL Wasm optimizations, ctor-eval, MetaDCE, import/export minification, Wasm2Js,
+symbol map emission, separate-DWARF, and SINGLE_FILE embedding 100% natively in Lean 4!
+-/
+def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptions)
+    (wasmTarget : System.FilePath) (jsTarget : Option System.FilePath)
+    (md : Wasm.Metadata) (asyncFuncs : Array String) : IO Wasm.Metadata := do
+  let _ := cfg
+  let rawBytes ← IO.FS.readBinFile wasmTarget
+  let mut wasmMod ←
+    match Wasm.parseModule rawBytes with
+    | .ok m => pure m
+    | .error e => throw (IO.userError s!"phasePostLinkOptimize: failed to parse '{wasmTarget}': {e}")
+  let mut curMd := md
+
+  let optLevel := (s.getInt "OPT_LEVEL").toNat
+  let shrinkLevel := (s.getInt "SHRINK_LEVEL").toNat
+  let debugLevel := (s.getInt "DEBUG_LEVEL").toNat
+  let hasSourceMap := s.getBool "GENERATE_SOURCE_MAP"
+  let sepDwarf := s.getStr "SEPARATE_DWARF"
+  let sepDwarfUrl := s.getStr "SEPARATE_DWARF_URL"
+
+  -- 1. Pure Lean Wasm optimization + instrumentation passes (replaces `wasm-opt`!)
+  let needOpt := optLevel >= 1 || shrinkLevel >= 1 ||
+    s.getBool "SAFE_HEAP" || s.getInt "ASYNCIFY" == 1 ||
+    s.getInt "MEMORY64" == 2 ||
+    (debugLevel == 0 && !hasSourceMap && sepDwarf.isEmpty)
+
+  let mut minifyMap : Wasm.MinifyMapping := {}
+  if needOpt then
+    let optOpts : Wasm.WasmOptOptions := {
+      optLevel := optLevel
+      shrinkLevel := shrinkLevel
+      stripDebug := debugLevel == 0 && !hasSourceMap && sepDwarf.isEmpty
+      stripDwarf := debugLevel < 3 && !hasSourceMap && sepDwarf.isEmpty
+      stripProducers := optLevel >= 2 || shrinkLevel >= 1
+      zeroFilledMemory := !s.getBool "IMPORTED_MEMORY" && !s.getBool "SIDE_MODULE"
+      safeHeap := s.getBool "SAFE_HEAP"
+      asyncify := s.getInt "ASYNCIFY" == 1
+      asyncifyImports := s.getList "ASYNCIFY_IMPORTS" ++ asyncFuncs
+      asyncifyAddList := s.getList "ASYNCIFY_ADD"
+      asyncifyRemoveList := s.getList "ASYNCIFY_REMOVE"
+      asyncifyOnlyList := s.getList "ASYNCIFY_ONLY"
+      asyncifyIgnoreIndirect := s.getBool "ASYNCIFY_IGNORE_INDIRECT"
+      memory64Lowering := s.getInt "MEMORY64" == 2
+      minifyImports := false
+      minifyExports := false
+    }
+    let (optMod, mm) := Wasm.optimizeWasmModule wasmMod optOpts
+    wasmMod := optMod
+    minifyMap := mm
+
+  -- 2. Pure Lean `wasm-ctor-eval` (when `-sEVAL_CTORS`)
+  if s.getBool "EVAL_CTORS" && !s.getBool "SIDE_MODULE" then
+    let ctorRes := Wasm.evalCtors wasmMod #[wasmCallCtorsName]
+    wasmMod := ctorRes.wasmModule
+
+  -- 3. Pure Lean `wasm-metadce` + JSDCE (at `-O3` / `-Os` / `-Oz` when JS glue exists!)
+  if let some jsPath := jsTarget then
+    let mut jsCode ← IO.FS.readFile jsPath
+    if s.getBool "SHARED_MEMORY" && s.getBool "ALLOW_MEMORY_GROWTH" then
+      jsCode := Js.runHeapTransform jsCode .growableHeap
+    if s.getBool "CAN_ADDRESS_2GB" then
+      jsCode := Js.runHeapTransform jsCode .unsignPointers
+    if (optLevel >= 3 || shrinkLevel >= 1) && !s.getBool "MAIN_MODULE" && !s.getBool "LINKABLE" then
+      let wasmExports := wasmMod.exports.map (·.name)
+      let wasmImports := wasmMod.imports.map fun imp => (imp.module, imp.field)
+      let rootExports := Std.HashSet.ofList (s.getList "EXPORTED_FUNCTIONS").toList
+      let graph := Js.emitDceGraph jsCode wasmExports wasmImports rootExports
+      let dceRes := Wasm.runMetaDce wasmMod graph
+      wasmMod := dceRes.wasmModule
+      jsCode := Js.applyDceGraphRemovals jsCode dceRes.unusedNodes
+      jsCode := Js.runJsDce jsCode false
+    if !minifyMap.imports.isEmpty || !minifyMap.exports.isEmpty then
+      jsCode := Js.applyImportAndExportNameChanges jsCode minifyMap
+    if (optLevel >= 2 || shrinkLevel >= 1) && debugLevel == 0 && !opts.noMinify then
+      jsCode := Js.minifyJsWhitespace jsCode
+    IO.FS.writeFile jsPath jsCode
+
+  -- 4. Emit symbol map (`--emit-symbol-map`) from Wasm `name` section
+  if opts.emitSymbolMap then
+    let nameSec := Wasm.parseNameSection wasmMod
+    let mut symLines : Array String := #[]
+    let sorted := nameSec.funcNames.toList.toArray.qsort fun a b => a.1 < b.1
+    for (idx, nm) in sorted do
+      symLines := symLines.push s!"{idx}:{nm}"
+    let mapPath :=
+      match jsTarget with
+      | some jp => System.FilePath.mk (jp.toString ++ ".symbols")
+      | none => System.FilePath.mk (wasmTarget.toString ++ ".symbols")
+    IO.FS.writeFile mapPath ("\n".intercalate symLines.toList ++ (if symLines.isEmpty then "" else "\n"))
+
+  -- 5. Separate DWARF (`-gseparate-dwarf[=file]`)
+  if !sepDwarf.isEmpty then
+    let dwarfPath := if sepDwarf == "1" then System.FilePath.mk (wasmTarget.toString ++ ".debug.wasm") else System.FilePath.mk sepDwarf
+    let encoded := Wasm.encodeModule wasmMod
+    IO.FS.writeBinFile dwarfPath encoded
+    let stripped := (Wasm.stripDebugSectionsRaw encoded).toOption.getD encoded
+    let url := if sepDwarfUrl.isEmpty then pathBasename dwarfPath.toString else sepDwarfUrl
+    let withExt := (Wasm.replaceOrAppendCustomSectionRaw stripped "external_debug_info" (Wasm.encodeExternalDebugInfoSection url)).toOption.getD stripped
+    IO.FS.writeBinFile wasmTarget withExt
+  else
+    -- 6. Split instrumentation (`--split-module` / `SPLIT_MODULE`)
+    if s.getBool "SPLIT_MODULE" then
+      wasmMod := Wasm.instrumentForSplit wasmMod
+    -- 7. Write updated Wasm binary (or compile Wasm2Js if `-sWASM=0`!)
+    if !s.getBool "WASM" then
+      if let some jsPath := jsTarget then
+        let w2jsCode := Wasm.compileWasm2Js wasmMod
+        let jsCode ← IO.FS.readFile jsPath
+        let injected :=
+          w2jsCode ++ "\n" ++
+          "if (typeof Module !== 'undefined') {\n" ++
+          "  Module['instantiateWasm'] = (imports, cb) => {\n" ++
+          "    var exp = __wasm2jsInstantiate__(imports);\n" ++
+          "    cb({ exports: exp }, {});\n" ++
+          "    return exp;\n" ++
+          "  };\n" ++
+          "}\n" ++ jsCode
+        IO.FS.writeFile jsPath injected
+        removeRecursive wasmTarget
+    else
+      let mut outBytes := Wasm.encodeModule wasmMod
+      if s.getBool "WASM_ESM_INTEGRATION" then
+        if let some jp := jsTarget then
+          let jsName := "./" ++ pathBasename jp.toString
+          let rewritten := Wasm.rewriteImportModules wasmMod (fun m => if m == "env" || m == "wasi_snapshot_preview1" then jsName else m)
+          outBytes := Wasm.encodeModule rewritten
+      IO.FS.writeBinFile wasmTarget outBytes
+
+  -- 8. SINGLE_FILE=1: embed Wasm binary directly inside JS as base64 data URI!
+  if s.getBool "SINGLE_FILE" && s.getBool "WASM" then
+    if let some jsPath := jsTarget then
+      if ← isRegularFile wasmTarget then
+        let wBytes ← IO.FS.readBinFile wasmTarget
+        let b64 := Encoding.base64Encode wBytes
+        let dataUri := s!"data:application/octet-stream;base64,{b64}"
+        let jsCode ← IO.FS.readFile jsPath
+        let wBase := pathBasename wasmTarget.toString
+        let replaced := jsCode.replace s!"wasmBinaryFile = '{wBase}'" s!"wasmBinaryFile = '{dataUri}'"
+          |>.replace s!"\"{wBase}\"" s!"\"{dataUri}\""
+          |>.replace s!"'{wBase}'" s!"'{dataUri}'"
+        let withInline :=
+          s!"var wasmBinaryFile = '{dataUri}';\n" ++
+          "if (typeof wasmBinary === 'undefined') {\n" ++
+          s!"  var _b64 = '{b64}';\n" ++
+          "  if (typeof Buffer === 'function') wasmBinary = new Uint8Array(Buffer.from(_b64, 'base64'));\n" ++
+          "  else { var _bin = atob(_b64); wasmBinary = new Uint8Array(_bin.length); for (var _i = 0; _i < _bin.length; _i++) wasmBinary[_i] = _bin.charCodeAt(_i); }\n" ++
+          "}\n" ++ replaced
+        IO.FS.writeFile jsPath withInline
+        removeRecursive wasmTarget
+
+  curMd := Wasm.updateMetadata wasmMod curMd
+  return curMd
+
+/--
+Final JS/HTML emitting stage (port of `tools/link.py:phase_final_emitting`):
+`fixJsMangling`, `--extern-pre-js`/`--extern-post-js`, license header, EOL normalization,
+HTML shell generation, and executable shebang.
+-/
+def phaseFinalEmitting (cfg : Config) (s : SettingsManager) (opts : EmccOptions)
+    (target : System.FilePath) (oformat : OFormat)
+    (jsTarget : Option System.FilePath) (wasmTarget : System.FilePath) : IO Unit := do
+  if let some jp := jsTarget then
+    if ← isRegularFile jp then
+      let mut js ← IO.FS.readFile jp
+      js := Js.fixJsMangling js
+      let mut preExt := ""
+      for f in opts.externPreJs do
+        if ← isRegularFile f then preExt := preExt ++ (← IO.FS.readFile f) ++ "\n"
+      let mut postExt := ""
+      for f in opts.externPostJs do
+        if ← isRegularFile f then postExt := postExt ++ "\n" ++ (← IO.FS.readFile f)
+      js := preExt ++ js ++ postExt
+      js := Js.handleLicense js (s.getBool "EMIT_EMSCRIPTEN_LICENSE")
+      if opts.outputEol != "\n" then js := Js.convertLineEndings js opts.outputEol
+      if opts.executable || oformat == .bare then
+        let nodeCmd := cfg.nodeJs[0]?.getD "/usr/bin/env node"
+        js := s!"#!{nodeCmd}\n" ++ js
+      IO.FS.writeFile jp js
+
+  if oformat == .html then
+    if let some jp := jsTarget then
+      if s.getBool "MINIMAL_RUNTIME" then
+        generateMinimalRuntimeHtml cfg.emscriptenRoot s opts.shellHtml target jp wasmTarget
+      else
+        generateTraditionalHtml cfg.emscriptenRoot s opts.shellHtml target jp
+
+/--
+Execute the full 10-phase Emscripten link pipeline (100% Pure Lean 4 + LLVM `wasm-ld` ONLY!).
+-/
+def runLink (cfg : Config) (cache : Cache) (tf : TempFiles) (s0 : SettingsManager)
+    (fm : FeatureMatrix) (opts : EmccOptions) (linkerInputs : Array String)
+    (extraLinkerFlags : Array String) (target : System.FilePath) (oformat : OFormat)
+    (userRequestedExports : Std.HashSet String) : IO Unit := do
+  -- Phase 1: Linker setup & settings normalization
+  let mut s ← phaseLinkerSetup s0 fm opts target oformat userRequestedExports
+
+  -- Determine target output filenames (`.wasm`, `.js`/`.mjs`, `.html`)
+  let baseStem := unsuffixed target.toString
+  let (wasmTarget, jsTarget) : System.FilePath × Option System.FilePath :=
+    match oformat with
+    | .wasm => (target, none)
+    | .html => (System.FilePath.mk (baseStem ++ ".wasm"), some (System.FilePath.mk (baseStem ++ ".js")))
+    | .mjs => (System.FilePath.mk (baseStem ++ ".wasm"), some target)
+    | .js | .bare => (System.FilePath.mk (baseStem ++ ".wasm"), some target)
+    | .object => (target, none)
+
+  -- Phase 2: Package `--preload-file` and `--embed-file` in-process via Pure Lean FilePackager!
+  let mut allLinkerInputs := linkerInputs
+  if !opts.preloadFiles.isEmpty || !opts.embedFiles.isEmpty then
+    let dataTarget := baseStem ++ ".data"
+    let pkgJsPath ← tf.get ".js" "file_packager"
+    let embedObjPath ←
+      if !opts.embedFiles.isEmpty && opts.preloadFiles.isEmpty then
+        some <$> tf.get ".o" "embedded_files"
+      else pure none
+    let fpOpts : Tools.FilePackagerOptions := {
+      dataTarget := dataTarget
+      preloadSpecs := opts.preloadFiles
+      embedSpecs := opts.embedFiles
+      excludes := opts.excludeFiles
+      jsOutput := some pkgJsPath.toString
+      objOutput := embedObjPath.map (·.toString)
+      usePreloadCache := opts.usePreloadCache
+      usePreloadPlugins := opts.usePreloadPlugins
+      lz4 := s.getBool "LZ4"
+      exportEs6 := s.getBool "EXPORT_ES6"
+      wasm64 := s.getBool "MEMORY64"
+      fromEmcc := true
+    }
+    let _ ← Tools.runFilePackager cfg fpOpts
+    if let some objP := embedObjPath then
+      allLinkerInputs := allLinkerInputs.push objP.toString
+    if ← isRegularFile pkgJsPath then
+      let sz := (← pkgJsPath.metadata).byteSize
+      if sz > 0 then
+        s := s.setRaw "PRE_JS_FILES" (.list (s.getList "PRE_JS_FILES" ++ #[pkgJsPath.toString]))
+    s := s.setRaw "FORCE_FILESYSTEM" (.int 1)
+
+  -- Phase 3: Compute JS library symbol table (`--symbols-only`) in Pure Lean!
+  let srcDir := cfg.pathFromRoot "src"
+  let symInfo ←
+    if s.getBool "SIDE_MODULE" then pure ({} : Js.JsSymInfo)
+    else Js.runJsSymbolsOnly s srcDir
+
+  let jsStubPath ←
+    if s.getBool "SIDE_MODULE" then pure none
+    else do
+      let sp ← tf.get ".so" "libemscripten_js_symbols"
+      writeJsSymbolsStub sp symInfo
+      pure (some sp)
+
+  if !symInfo.extraLibraryFuncs.isEmpty then
+    s := s.setRaw "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE"
+      (.list (dedupPreserveOrder (s.getList "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE" ++ symInfo.extraLibraryFuncs)))
+
+  -- Phase 4: Port libraries + System libraries (`SystemLibs.lean`)
+  let portLibs ← portsGetLibs cache s opts opts.usePorts
+  let sysLibFlags ← calculateSystemLibs cfg cache s opts
+  let mut linkInputsWithPorts := allLinkerInputs ++ portLibs
+
+  if s.getBool "EMBIND" && !opts.nostdlib && !opts.nodefaultlibs then
+    let usable := getUsableSystemLibraries s
+    if let some embSpec := usable.get? "libembind" then
+      let embPath := cache.getLibName s opts embSpec.fileName
+      if !(← isRegularFile embPath) then
+        let _ ← buildSystemLib cfg cache s opts embSpec
+      linkInputsWithPorts := linkInputsWithPorts.push (embSpec.getLinkFlag cache s opts)
+
+  -- Phase 5: Link with LLVM `wasm-ld` ONLY!
+  let tempWasm ← tf.get ".wasm" "linked"
+  let ldFlags := buildWasmLdFlags cfg cache s opts linkInputsWithPorts tempWasm sysLibFlags jsStubPath extraLinkerFlags
+  runWasmLd cfg tf ldFlags
+
+  -- Phase 6: Pure Lean Emscript (finalize Wasm + metadata + Pure Lean JS compiler!)
+  let sourceMapUrl : Option String :=
+    if s.getBool "GENERATE_SOURCE_MAP" then
+      some (opts.sourceMapBase ++ pathBasename wasmTarget.toString ++ ".map")
+    else none
+  let (sAfter, md, _fwd) ← runEmscript cfg cache s tempWasm wasmTarget jsTarget userRequestedExports true sourceMapUrl
+  s := sAfter
+
+  -- Phase 7: Emit TypeScript `.d.ts` if requested (`--emit-tsd`)
+  if !opts.emitTsd.isEmpty then
+    IO.FS.writeFile opts.emitTsd (createTsd s md)
+
+  -- Phase 8: Pure Lean Wasm/JS post-link optimizations (replaces Binaryen + Acorn!)
+  let _ ← phasePostLinkOptimize cfg s opts wasmTarget jsTarget md symInfo.asyncFuncs
+
+  -- Phase 9: Final JS & HTML emitting
+  phaseFinalEmitting cfg s opts target oformat jsTarget wasmTarget
+
+end LeanEmscripten

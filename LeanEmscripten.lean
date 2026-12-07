@@ -35,3 +35,12 @@ import LeanEmscripten.Js.ParseTools
 import LeanEmscripten.Js.Jsifier
 import LeanEmscripten.Js.Optimizer
 import LeanEmscripten.Html
+import LeanEmscripten.Cache
+import LeanEmscripten.SystemLibs
+import LeanEmscripten.Ports
+import LeanEmscripten.Compile
+import LeanEmscripten.Building
+import LeanEmscripten.Tools.FilePackager
+import LeanEmscripten.Emscript
+import LeanEmscripten.Link
+import LeanEmscripten.Driver.Emcc

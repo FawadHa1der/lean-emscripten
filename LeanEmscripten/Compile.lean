@@ -1,0 +1,213 @@
+import Std.Data.HashSet
+import LeanEmscripten.Utils
+import LeanEmscripten.Config
+import LeanEmscripten.Diagnostics
+import LeanEmscripten.Process
+import LeanEmscripten.TempFiles
+import LeanEmscripten.Settings
+import LeanEmscripten.Cmdline
+import LeanEmscripten.Cache
+import LeanEmscripten.SystemLibs
+import LeanEmscripten.Ports
+
+namespace LeanEmscripten
+
+/-- Check if a file path is a C/C++/Assembly source file to compile. -/
+def isSourceFile (path : String) : Bool :=
+  let ext := (getFileSuffix path).toLower
+  #[".c", ".i", ".cpp", ".cxx", ".cc", ".c++", ".ii", ".m", ".mm", ".s", ".S", ".ll", ".bc"].contains ext
+
+/-- Check if a file path is a C++ source file. -/
+def isCxxSourceFile (path : String) : Bool :=
+  let ext := (getFileSuffix path).toLower
+  #[".cpp", ".cxx", ".cc", ".c++", ".ii", ".mm"].contains ext
+
+/-- Check if a file path is an already-compiled object, archive, or Wasm binary. -/
+def isLinkerInputFile (path : String) : Bool :=
+  let ext := (getFileSuffix path).toLower
+  #[".o", ".obj", ".lo", ".a", ".so", ".dylib", ".wasm", ".bc"].contains ext ||
+    strContainsSubstr (pathBasename path) ".so."
+
+/-- Compute target architecture triple (`wasm32-unknown-emscripten` or `wasm64-unknown-emscripten`). -/
+def getTargetTriple (s : SettingsManager) : String :=
+  if s.getBool "MEMORY64" then "wasm64-unknown-emscripten" else "wasm32-unknown-emscripten"
+
+/-- Compute LLVM backend `-mllvm` flags needed at both compile and link time. -/
+def getLlvmBackendFlags (s : SettingsManager) : Array String := Id.run do
+  let mut flags : Array String := #["-mllvm", "-combiner-global-alias-analysis=false"]
+  if s.getBool "WASM_EXCEPTIONS" then
+    if s.getBool "WASM_LEGACY_EXCEPTIONS" then
+      flags := flags ++ #["-mllvm", "-wasm-use-legacy-eh"]
+    else
+      flags := flags ++ #["-mllvm", "-wasm-use-legacy-eh=0"]
+  else if s.getInt "DISABLE_EXCEPTION_CATCHING" != 1 then
+    flags := flags ++ #["-mllvm", "-enable-emscripten-cxx-exceptions"]
+    let allow := s.getList "EXCEPTION_CATCHING_ALLOWED"
+    if !allow.isEmpty then
+      flags := flags ++ #["-mllvm", "-emscripten-cxx-exceptions-allowed=" ++ ",".intercalate allow.toList]
+  let sjlj := s.getStr "SUPPORT_LONGJMP"
+  if sjlj == "wasm" then
+    flags := flags ++ #["-mllvm", "-wasm-enable-sjlj"]
+  else if sjlj == "emscripten" then
+    flags := flags ++ #["-mllvm", "-enable-emscripten-sjlj"]
+  if s.getBool "ASYNCIFY" && s.getInt "ASYNCIFY" == 1 then
+    flags := flags ++ #["-mllvm", "-disable-lsr"]
+  return flags
+
+/--
+Compute the complete Clang compilation flags (`tools/compile.py:get_cflags`).
+Invokes ONLY LLVM `clang` / `clang++`.
+-/
+def getCflags (cfg : Config) (cache : Cache) (s : SettingsManager) (opts : EmccOptions)
+    (isCxx : Bool) (userFlags : Array String) : Array String := Id.run do
+  let mut flags : Array String := #[
+    "-target", getTargetTriple s,
+    "--sysroot=" ++ cache.getSysroot.toString,
+    "-DEMSCRIPTEN",
+    "-D__EMSCRIPTEN__"
+  ]
+
+  -- Sysroot compat & fake-SDL include dirs (matches upstream `tools/compile.py`)
+  if s.getInt "USE_SDL" != 2 && !opts.usePorts.any (fun p => p.startsWith "sdl2" || p.startsWith "sdl3") then
+    flags := flags ++ #["-Xclang", "-iwithsysroot/include/fakesdl"]
+  flags := flags ++ #["-Xclang", "-iwithsysroot/include/compat"]
+
+  -- Optimization level
+  let optLevel := s.getInt "OPT_LEVEL"
+  let shrinkLevel := s.getInt "SHRINK_LEVEL"
+  if optLevel > 0 || shrinkLevel > 0 then
+    if shrinkLevel >= 2 then flags := flags.push "-Oz"
+    else if shrinkLevel == 1 then flags := flags.push "-Os"
+    else flags := flags.push s!"-O{optLevel}"
+
+  -- Debug info
+  let debugLevel := s.getInt "DEBUG_LEVEL"
+  if debugLevel >= 3 then flags := flags.push "-g"
+  else if debugLevel == 2 then flags := flags.push "-g1"
+
+  -- LTO
+  match opts.lto with
+  | some "thin" => flags := flags.push "-flto=thin"
+  | some "full" => flags := flags.push "-flto=full"
+  | some other => flags := flags.push s!"-flto={other}"
+  | none => pure ()
+
+  -- Dynamic linking / PIC
+  if s.getBool "MAIN_MODULE" || s.getBool "SIDE_MODULE" || s.getBool "RELOCATABLE" then
+    flags := flags ++ #["-fPIC", "-fvisibility=default", "-DEMSCRIPTEN_DYNAMIC_LINKING"]
+  else
+    flags := flags.push "-fvisibility=default"
+
+  -- Threading & Shared Memory
+  if s.getBool "PTHREADS" then
+    flags := flags ++ #["-pthread", "-matomics", "-mbulk-memory"]
+  else if s.getBool "SHARED_MEMORY" then
+    flags := flags ++ #["-matomics", "-mbulk-memory", "-D__EMSCRIPTEN_WASM_WORKERS__=1"]
+  else
+    flags := flags ++ #["-mthread-model", "single"]
+
+  -- Exceptions
+  if s.getBool "WASM_EXCEPTIONS" then
+    flags := flags.push "-fwasm-exceptions"
+  else if isCxx && s.getInt "DISABLE_EXCEPTION_CATCHING" == 1 && s.getBool "DISABLE_EXCEPTION_THROWING" then
+    if !userFlags.contains "-fexceptions" then
+      flags := flags.push "-fno-exceptions"
+  else if isCxx && s.getInt "DISABLE_EXCEPTION_CATCHING" != 1 then
+    flags := flags.push "-fexceptions"
+
+  if s.getStr "SUPPORT_LONGJMP" == "wasm" then
+    flags := flags.push "-D__WASM_SJLJ__"
+
+  -- SIMD (Wasm SIMD + x86 SSE/AVX & ARM NEON emulation flags)
+  if userFlags.any (fun a => a == "-msimd128" || a.startsWith "-msse" || a.startsWith "-mavx" || a == "-mfpu=neon") then
+    flags := flags.push "-msimd128"
+  if userFlags.any (fun a => a.startsWith "-msse" || a.startsWith "-mavx") then
+    flags := flags.push "-D__SSE__"
+    if userFlags.any (fun a => a == "-msse2" || a == "-msse3" || a == "-mssse3" || a == "-msse4.1" || a == "-msse4.2" || a.startsWith "-mavx") then
+      flags := flags.push "-D__SSE2__"
+    if userFlags.any (fun a => a == "-msse3" || a == "-mssse3" || a == "-msse4.1" || a == "-msse4.2" || a.startsWith "-mavx") then
+      flags := flags.push "-D__SSE3__"
+    if userFlags.any (fun a => a == "-mssse3" || a == "-msse4.1" || a == "-msse4.2" || a.startsWith "-mavx") then
+      flags := flags.push "-D__SSSE3__"
+    if userFlags.any (fun a => a == "-msse4.1" || a == "-msse4.2" || a.startsWith "-mavx") then
+      flags := flags.push "-D__SSE4_1__"
+    if userFlags.any (fun a => a == "-msse4.2" || a.startsWith "-mavx") then
+      flags := flags.push "-D__SSE4_2__"
+    if userFlags.any (fun a => a.startsWith "-mavx") then
+      flags := flags.push "-D__AVX__"
+    if userFlags.contains "-mavx2" then
+      flags := flags.push "-D__AVX2__"
+
+  -- Sanitizers
+  if !opts.sanitize.isEmpty then
+    flags := flags.push ("-fsanitize=" ++ ",".intercalate opts.sanitize.toList)
+  if s.getBool "USE_ASAN" then
+    flags := flags ++ #["-fno-omit-frame-pointer"]
+
+  -- Ports include dirs
+  flags := flags ++ portsAddCflags cache s opts.usePorts
+
+  -- LLVM backend flags
+  flags := flags ++ getLlvmBackendFlags s
+
+  let _ := cfg
+  return flags
+
+/--
+Filter user compiler args to strip flags that only belong to `wasm-ld` or Emscripten's driver
+before passing to LLVM `clang`.
+-/
+def filterCompileArgs (args : Array String) : Array String := Id.run do
+  let mut out : Array String := #[]
+  let mut i : Nat := 0
+  while i < args.size do
+    let a := args[i]!
+    if a == "-Wl" || a.startsWith "-Wl," || a == "-L" || a.startsWith "-L" ||
+       a == "-l" || a.startsWith "-l" || a == "-Xlinker" ||
+       a == "-rpath" || a == "--rpath" || a == "-shared" || a == "-r" ||
+       a == "-nostdlib" || a == "-nodefaultlibs" || a == "-nostartfiles" ||
+       a == "-nostdlib++" || a == "-nolibc" then
+      if a == "-L" || a == "-l" || a == "-Xlinker" || a == "-rpath" then
+        i := i + 2
+      else
+        i := i + 1
+    else if a == "-msse" || a == "-msse2" || a == "-msse3" || a == "-mssse3" ||
+            a == "-msse4.1" || a == "-msse4.2" || a == "-mavx" || a == "-mavx2" ||
+            a == "-mfpu=neon" then
+      i := i + 1
+    else
+      out := out.push a
+      i := i + 1
+  return out
+
+/--
+Compile a single source file (`.c`, `.cpp`, `.S`, `.ll`, etc.) to an object file (or `-S`/`-E` output)
+using ONLY LLVM `clang`/`clang++`.
+-/
+def compileSourceFile (cfg : Config) (cache : Cache) (s : SettingsManager) (opts : EmccOptions)
+    (srcFile : System.FilePath) (outFile : System.FilePath)
+    (extraClangArgs : Array String) (forceCxx : Bool := false) : IO Unit := do
+  ensureSysroot cfg cache
+  let isCxx := forceCxx || isCxxSourceFile srcFile.toString
+  let compiler := cfg.clangTool isCxx
+  let baseFlags := getCflags cfg cache s opts isCxx extraClangArgs
+  let filteredUser := filterCompileArgs extraClangArgs
+
+  let modeFlag : Array String :=
+    if opts.dashE then #["-E"]
+    else if opts.syntaxOnly then #["-fsyntax-only"]
+    else if opts.dashS then #["-S"]
+    else #["-c"]
+
+  let mut cmdArgs := baseFlags ++ filteredUser ++ modeFlag ++ #[srcFile.toString]
+  if !opts.syntaxOnly && !(opts.dashE && outFile.toString == "-") then
+    cmdArgs := cmdArgs ++ #["-o", outFile.toString]
+
+  -- Respect `EMCC_CFLAGS` env var if set
+  if let some envCflags ← IO.getEnv "EMCC_CFLAGS" then
+    let extra := (envCflags.splitOn " ").filter (!·.isEmpty) |>.toArray
+    cmdArgs := cmdArgs ++ extra
+
+  checkCall cfg compiler cmdArgs
+
+end LeanEmscripten

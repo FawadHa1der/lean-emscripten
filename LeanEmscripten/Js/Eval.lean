@@ -1128,7 +1128,8 @@ partial def evalExpr (sc : JsScope) (e : JsExpr) : IO JsVal := do
   | .arrowExpr params body _ raw =>
     sc.mkClosure { name := none, params := params, body := body, scopeId := sc.scopeId, rawSource := raw }
   | .awaitExpr arg => evalExpr sc arg
-  | .rawJs _ => return .undef
+  | .rawJs raw =>
+    sc.mkClosure { name := none, params := #[], body := .inr #[], scopeId := sc.scopeId, rawSource := raw }
 
 partial def bindLValue (sc : JsScope) (lv : JsLValue) (val : JsVal) (isDecl : Bool) : IO Unit := do
   let setter (k : String) (v : JsVal) : IO Unit :=
@@ -1281,7 +1282,11 @@ partial def evalStmt (sc : JsScope) (s : JsStmt) : IO JsFlow := do
     return .normal .undef
   | .labeled _ st => evalStmt sc st
   | .exportDecl st => evalStmt sc st
-  | .classDecl _ _ | .importDecl _ => return .normal .undef
+  | .classDecl nm raw =>
+    let v ← sc.mkClosure { name := some nm, params := #[], body := .inr #[], scopeId := sc.scopeId, rawSource := raw }
+    if !nm.isEmpty then sc.define nm v
+    return .normal .undef
+  | .importDecl _ => return .normal .undef
 
 end
 

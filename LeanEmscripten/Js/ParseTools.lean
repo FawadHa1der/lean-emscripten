@@ -278,6 +278,26 @@ def installParseTools (env : JsScope) (cts : CompileTimeState) : IO Unit := do
     match ← sc.lookup? "C_DEFINES" with
     | some defs => sc.objGet defs nm
     | none => return .undef
+  let _ ← env.defineNative "defineConsts" fun sc _ args => do
+    let out ← sc.mkObj #[]
+    if let .obj oid := args.getD 0 .undef then
+      for (k, v) in (← sc.getObjPairs oid) do
+        sc.objSet out k v
+        sc.objSet out (k ++ "__const") (.bool true)
+    return out
+  let _ ← env.defineNative "defineInternalConsts" fun sc _ args => do
+    let out ← sc.mkObj #[]
+    if let .obj oid := args.getD 0 .undef then
+      for (k, v) in (← sc.getObjPairs oid) do
+        sc.objSet out k v
+        sc.objSet out (k ++ "__const") (.bool true)
+        sc.objSet out (k ++ "__internal") (.bool true)
+    return out
+  let _ ← env.defineNative "range" fun sc _ args => do
+    let n := (max 0 (args.getD 0 (.num 0)).toIntVal).toNat
+    let mut xs : Array JsVal := Array.mkEmpty n
+    for i in [:n] do xs := xs.push (.num (Float.ofNat i))
+    sc.mkArr xs
 
   -- Type & heap helpers
   let _ ← env.defineNative "isPointerType" fun sc _ args => do

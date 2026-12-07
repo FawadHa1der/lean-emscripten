@@ -288,6 +288,12 @@ def minifyJsWhitespace (jsCode : String) : String := Id.run do
   let mut out : Array Char := Array.mkEmpty n
   let mut i := 0
   let mut lineStart := true
+  let mut lastNonWs : Char := '\x00'
+  let canStartRegex (prev : Char) : Bool :=
+    prev == '\x00' || prev == '(' || prev == ',' || prev == '=' || prev == ':' ||
+    prev == '[' || prev == '!' || prev == '&' || prev == '|' || prev == '?' ||
+    prev == '{' || prev == '}' || prev == ';' || prev == '+' || prev == '-' ||
+    prev == '*' || prev == '%' || prev == '^' || prev == '~' || prev == '<' || prev == '>'
   while i < n do
     let c := cs[i]!
     -- Preserve string & template literals verbatim
@@ -303,7 +309,8 @@ def minifyJsWhitespace (jsCode : String) : String := Id.run do
         else
           i := i + 1
       if i < n then out := out.push cs[i]!; i := i + 1
-    -- Strip `//` line comments (preserving `//FORWARDED_DATA:` or `//# sourceMappingURL=`)
+      lastNonWs := q
+    -- Strip `//` line comments (preserving `//# sourceMappingURL=`)
     else if c == '/' && i + 1 < n && cs[i + 1]! == '/' then
       let isDirective := i + 2 < n && cs[i + 2]! == '#'
       if isDirective then
@@ -323,6 +330,29 @@ def minifyJsWhitespace (jsCode : String) : String := Id.run do
         i := i + 2
         while i + 1 < n && !(cs[i]! == '*' && cs[i + 1]! == '/') do i := i + 1
         i := min n (i + 2)
+    -- Preserve JS regex literals `/.../flags` verbatim (handles escapes & `[...]`)
+    else if c == '/' && canStartRegex lastNonWs then
+      lineStart := false
+      out := out.push '/'; i := i + 1
+      let mut inClass := false
+      while i < n do
+        let ch := cs[i]!
+        out := out.push ch
+        if ch == '\\' && i + 1 < n then
+          out := out.push cs[i + 1]!; i := i + 2
+        else if ch == '[' then
+          inClass := true; i := i + 1
+        else if ch == ']' && inClass then
+          inClass := false; i := i + 1
+        else if ch == '/' && !inClass then
+          i := i + 1; break
+        else if ch == '\n' then
+          i := i + 1; break
+        else
+          i := i + 1
+      while i < n && cs[i]!.isAlpha do
+        out := out.push cs[i]!; i := i + 1
+      lastNonWs := '/'
     else if c == '\n' || c == '\r' then
       if !lineStart then
         out := out.push '\n'
@@ -332,12 +362,12 @@ def minifyJsWhitespace (jsCode : String) : String := Id.run do
       if lineStart then
         i := i + 1
       else
-        -- Collapse multiple spaces into one
         out := out.push ' '
         while i < n && (cs[i]! == ' ' || cs[i]! == '\t') do i := i + 1
     else
       lineStart := false
       out := out.push c
+      lastNonWs := c
       i := i + 1
   return String.ofList out.toList
 

@@ -42,7 +42,7 @@ private structure LibSymbol where
   deps       : Array String := #[]
   dynDeps    : Array JsVal := #[]
   sig        : Option String := none
-  postset    : Option String := none
+  postset    : Option JsVal := none
   proxy      : Option String := none
   isAsync    : Bool := false
   isInternal : Bool := false
@@ -146,15 +146,31 @@ private def splitDecorator (key : String) : String × Option String :=
   | some d => (strDropEnd key (d.length + 2), some d)
   | none => (key, none)
 
-/-- Extract implicit JS library symbol dependencies by scanning identifier tokens in snippet `code`. -/
+/-- Extract implicit JS library symbol dependencies by scanning identifier tokens in snippet `code`
+(matching `src/jsifier.mjs:273-315`). -/
 private def calcImplicitDeps (code : String) (libMap : Std.HashMap String LibSymbol)
     (selfName : String) : Array String := Id.run do
   let toks := lexJs code
   let mut deps : Std.HashSet String := {}
-  for tk in toks do
+  let mut typeofSyms : Std.HashSet String := {}
+  for i in [:toks.size] do
+    let tk := toks[i]!
     match tk.kind with
     | .ident nm =>
-      if nm != selfName && nm != mangleCSymbolName selfName then
+      let prevKind := if i > 0 then some toks[i - 1]!.kind else none
+      let nextKind := if i + 1 < toks.size then some toks[i + 1]!.kind else none
+      -- Ignore property accesses (`obj.foo`, `obj?.foo`)
+      if prevKind == some (.punct ".") || prevKind == some (.punct "?.") then continue
+      -- Ignore function/class declaration own names (`function foo`, `class Foo`)
+      if prevKind == some (.kw "function") || prevKind == some (.kw "class") then continue
+      -- Ignore object literal property keys (`{ foo: ... }`, `, foo: ...`)
+      if nextKind == some (.punct ":") && (prevKind == some (.punct "{") || prevKind == some (.punct ",")) then continue
+      -- Ignore `typeof foo` existence checks
+      if prevKind == some (.kw "typeof") then
+        if nextKind != some (.punct ".") then typeofSyms := typeofSyms.insert nm
+        continue
+      if typeofSyms.contains nm then continue
+      if nm != selfName && nm != mangleCSymbolName selfName && nm != "noExitRuntime" then
         if libMap.contains ("$" ++ nm) then
           deps := deps.insert ("$" ++ nm)
         else if nm.startsWith "_" && libMap.contains (strDrop nm 1) then
@@ -202,12 +218,9 @@ private def loadAllLibraries (env : JsScope) (cts : CompileTimeState)
             let cur := m.getD baseName {}
             m.insert baseName { cur with sig := some sig }
         | some "postset" =>
-          let ps ← match v with
-            | .closure .. | .native .. => sc.toJsString (← callJsVal sc v .undef #[])
-            | _ => sc.toJsString v
           libRef.modify fun m =>
             let cur := m.getD baseName {}
-            m.insert baseName { cur with postset := some ps }
+            m.insert baseName { cur with postset := some v }
         | some "proxy" =>
           let px ← sc.toJsString v
           libRef.modify fun m =>
@@ -268,7 +281,13 @@ private def loadAllLibraries (env : JsScope) (cts : CompileTimeState)
           | .arr aid => sc.setArr aid ((← sc.getArr aid).push (.str depName))
           | _ => sc.objSet objVal depsKey (← sc.mkArr #[.str depName])
     return .undef
-  let lmObj ← env.mkObj #[("library", libObj)]
+  let libBases := Std.HashSet.ofList (libFiles.map fun p => pathBasename p.toString).toList
+  let hasFn ← env.mkNative "has" fun sc _ args => do
+    let raw ← sc.toJsString (args.getD 0 (.str ""))
+    let base := pathBasename raw
+    let norm := if base.startsWith "library_" then "lib" ++ strDrop base 8 else base
+    return .bool (libBases.contains norm || libBases.contains base)
+  let lmObj ← env.mkObj #[("library", libObj), ("has", hasFn)]
   env.define "LibraryManager" lmObj
   env.define "extraLibraryFuncs" (← env.mkArr #[])
 
@@ -371,7 +390,30 @@ def runJsify (s : SettingsManager) (srcDir : System.FilePath) : IO (String × Fo
   let libMap ← loadAllLibraries env cts libFiles
 
   -- Determine root JS symbols to include
-  let mut toInclude : Array String := #[]
+  let mut toInclude : Array String := #["$wasmMemory", "$wasmTable"]
+  if !s.getBool "MINIMAL_RUNTIME" then
+    toInclude := toInclude ++ #[
+      "$noExitRuntime",
+      "$HEAP8", "$HEAPU8", "$HEAP16", "$HEAPU16", "$HEAP32", "$HEAPU32", "$HEAPF32", "$HEAPF64"
+    ]
+    if s.getBool "WASM_BIGINT" then
+      toInclude := toInclude ++ #["$HEAP64", "$HEAPU64"]
+  -- Scan PRE_JS_FILES, POST_JS_FILES, and EM_JS_SNIPPETS for implicit runtime helpers (matching jsifier.mjs:683-691)
+  let implicitSnippetSet : Std.HashSet String := Std.HashSet.ofList [
+    "getDynCaller", "getWasmTableEntry", "makeBigInt", "runtimeKeepalivePush",
+    "runtimeKeepalivePop", "UTF8ToString", "getValue", "setValue",
+    "HEAP8", "HEAP16", "HEAPU8", "HEAPU16", "HEAP32", "HEAPU32",
+    "HEAPF32", "HEAPF64", "HEAP64", "HEAPU64", "FS", "addRunDependency", "removeRunDependency"
+  ]
+  let mut userSnippets : Array String := s.getList "EM_JS_SNIPPETS"
+  for f in (s.getList "PRE_JS_FILES") ++ (s.getList "POST_JS_FILES") do
+    if ← isRegularFile f then
+      userSnippets := userSnippets.push (← IO.FS.readFile f)
+  for snip in userSnippets do
+    for tk in lexJs snip do
+      if let .ident nm := tk.kind then
+        if implicitSnippetSet.contains nm && libMap.contains ("$" ++ nm) then
+          toInclude := toInclude.push ("$" ++ nm)
   for sym in s.getList "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE" do
     toInclude := toInclude.push sym
   for sym in (← cts.extraLibFuncs.get) do
@@ -396,6 +438,7 @@ def runJsify (s : SettingsManager) (srcDir : System.FilePath) : IO (String × Fo
   -- Recursive dependency-ordered emission of JS library items
   let mut emitted : Std.HashSet String := {}
   let mut libraryItems : Array String := #[]
+  let mut libraryAliases : Array String := #[]
   let mut postSets : Array String := #[]
   let mut librarySymbols : Array String := #[]
   let mut extraExports : Array String := #[]
@@ -421,6 +464,22 @@ def runJsify (s : SettingsManager) (srcDir : System.FilePath) : IO (String × Fo
       librarySymbols := librarySymbols.push mangled
       if entry.isExport then extraExports := extraExports.push mangled
 
+      let emitDecl (trimmed : String) : String :=
+        if trimmed.startsWith "function(" || trimmed.startsWith "function (" then
+          s!"  function {mangled}{strDrop trimmed 8}"
+        else if trimmed.startsWith "async function(" || trimmed.startsWith "async function (" then
+          s!"  async function {mangled}{strDrop trimmed 14}"
+        else if trimmed.startsWith (sym ++ "(") || trimmed.startsWith (sym ++ " (") then
+          s!"  function {mangled}{strDrop trimmed sym.length}"
+        else if trimmed.startsWith ("async " ++ sym ++ "(") || trimmed.startsWith ("async " ++ sym ++ " (") then
+          s!"  async function {mangled}{strDrop trimmed (6 + sym.length)}"
+        else if trimmed.startsWith (mangled ++ "(") || trimmed.startsWith (mangled ++ " (") then
+          s!"  function {mangled}{strDrop trimmed mangled.length}"
+        else if trimmed.startsWith ("async " ++ mangled ++ "(") || trimmed.startsWith ("async " ++ mangled ++ " (") then
+          s!"  async function {mangled}{strDrop trimmed (6 + mangled.length)}"
+        else
+          s!"  var {mangled} = {trimmed};"
+
       -- Handle string values: alias vs `=expr` vs const string literal vs raw JS snippet
       match entry.val with
       | .str strVal =>
@@ -431,50 +490,39 @@ def runJsify (s : SettingsManager) (srcDir : System.FilePath) : IO (String × Fo
             cts.nativeAliases.modify fun m => m.insert mangled strVal
           else
             let targetMangled := mangleCSymbolName strVal
-            libraryItems := libraryItems.push s!"  var {mangled} = {targetMangled};"
+            libraryAliases := libraryAliases.push s!"  var {mangled} = {targetMangled};"
         else if entry.isConst then
           libraryItems := libraryItems.push s!"  var {mangled} = {(Lean.Json.str strVal).compress};"
         else if strVal.startsWith "=" then
           let expr := strTrim (strDrop strVal 1)
-          libraryItems := libraryItems.push s!"  var {mangled} = {expr};"
+          libraryAliases := libraryAliases.push s!"  var {mangled} = {expr};"
         else
           let expanded ← processMacros env s strVal s!"<lib:{sym}>"
           let trimmed := strTrim expanded
-          let decl :=
-            if trimmed.startsWith "function(" || trimmed.startsWith "function (" then
-              let rest := strDrop trimmed 8
-              s!"  function {mangled}{rest}"
-            else if trimmed.startsWith "async function(" || trimmed.startsWith "async function (" then
-              let rest := strDrop trimmed 14
-              s!"  async function {mangled}{rest}"
-            else
-              s!"  var {mangled} = {trimmed};"
-          libraryItems := libraryItems.push decl
+          libraryItems := libraryItems.push (emitDecl trimmed)
           if emitTsd then
             libDefs := libDefs.insert mangled (entry.docs, some trimmed)
       | .undef =>
-        pure ()
+        libraryItems := libraryItems.push s!"  var {mangled};"
       | val =>
         let rawSnippet ← env.stringifyWithFunctions val
         let expanded ← processMacros env s rawSnippet s!"<lib:{sym}>"
         let trimmed := strTrim expanded
-        let decl :=
-          if trimmed.startsWith "function(" || trimmed.startsWith "function (" then
-            let rest := strDrop trimmed 8
-            s!"  function {mangled}{rest}"
-          else if trimmed.startsWith "async function(" || trimmed.startsWith "async function (" then
-            let rest := strDrop trimmed 14
-            s!"  async function {mangled}{rest}"
-          else if trimmed.startsWith "function " then
-            s!"  var {mangled} = {trimmed};"
-          else
-            s!"  var {mangled} = {trimmed};"
-        libraryItems := libraryItems.push decl
+        libraryItems := libraryItems.push (emitDecl trimmed)
         if emitTsd then
           libDefs := libDefs.insert mangled (entry.docs, some trimmed)
-      if let some ps := entry.postset then
-        let psExp ← processMacros env s ps s!"<postset:{sym}>"
-        postSets := postSets.push ("  " ++ psExp)
+      if let some psVal := entry.postset then
+        let psStr ← match psVal with
+          | .closure .. | .native .. => do
+            let res ← callJsVal env psVal .undef #[]
+            match res with
+            | .undef | .null => pure ""
+            | other => env.toJsString other
+          | other => env.toJsString other
+        if !psStr.isEmpty then
+          let psExp ← processMacros env s psStr s!"<postset:{sym}>"
+          if !psExp.isEmpty then
+            postSets := postSets.push ("  " ++ psExp)
       if entry.proxy.isSome && s.getBool "PTHREADS" then
         proxiedFuncs := proxiedFuncs.push mangled
     else
@@ -501,6 +549,12 @@ def runJsify (s : SettingsManager) (srcDir : System.FilePath) : IO (String × Fo
       for d in deps.reverse do
         if !emitted.contains d && !visiting.contains d && libMap.contains d then
           stack := stack.push (d, false)
+
+  -- Expose `addedLibraryItems` object in `env` for `#if '$FS' in addedLibraryItems` etc. in preamble/postamble!
+  let addedLibObj ← env.mkObj #[]
+  for sym in emitted.toList do
+    env.objSet addedLibObj sym (.bool true)
+  env.define "addedLibraryItems" addedLibObj
 
   -- Register `exportJSSymbols()` helper used by `postamble.js` / `postamble_minimal.js`
   let emittedSet := Std.HashSet.ofList librarySymbols.toList
@@ -532,6 +586,8 @@ def runJsify (s : SettingsManager) (srcDir : System.FilePath) : IO (String × Fo
   outParts := outParts.push (← renderTemplate preambleFile)
   outParts := outParts.push "// Begin JS library code\n"
   outParts := outParts.push ("\n".intercalate libraryItems.toList)
+  if !libraryAliases.isEmpty then
+    outParts := outParts.push ("\n" ++ "\n".intercalate libraryAliases.toList)
   if !postSets.isEmpty then
     outParts := outParts.push ("\n" ++ "\n".intercalate postSets.toList)
   outParts := outParts.push "\n// End JS library code\n"

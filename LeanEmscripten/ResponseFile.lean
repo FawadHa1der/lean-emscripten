@@ -60,4 +60,21 @@ def writeResponseFile (path : System.FilePath) (args : Array String) : IO Unit :
   let content := "\n".intercalate (args.toList.map escapeResponseArg) ++ "\n"
   IO.FS.writeFile path content
 
+/-- Expand any `@response_file` arguments in `args` (with recursion depth guard). -/
+partial def expandResponseFiles (args : Array String) (depth : Nat := 8) : IO (Array String) := do
+  if depth == 0 then return args
+  let mut out : Array String := Array.mkEmpty args.size
+  for a in args do
+    if a.startsWith "@" && a.length > 1 then
+      let rspPath := strDrop a 1
+      if ← isRegularFile rspPath then
+        let sub ← readResponseFile rspPath
+        let expanded ← expandResponseFiles sub (depth - 1)
+        out := out ++ expanded
+      else
+        out := out.push a
+    else
+      out := out.push a
+  return out
+
 end LeanEmscripten

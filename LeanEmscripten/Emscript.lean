@@ -1,0 +1,514 @@
+import Std.Data.HashMap
+import Std.Data.HashSet
+import Lean.Data.Json
+import LeanEmscripten.Utils
+import LeanEmscripten.Encoding.Hash
+import LeanEmscripten.Config
+import LeanEmscripten.Diagnostics
+import LeanEmscripten.Settings
+import LeanEmscripten.Cmdline
+import LeanEmscripten.Cache
+import LeanEmscripten.Wasm.Types
+import LeanEmscripten.Wasm.Parser
+import LeanEmscripten.Wasm.Encoder
+import LeanEmscripten.Wasm.Metadata
+import LeanEmscripten.Wasm.Finalize
+import LeanEmscripten.Js.Manipulation
+import LeanEmscripten.Js.Jsifier
+
+namespace LeanEmscripten
+
+/-- Check if a symbol is an internal Wasm global excluded from JS exports. -/
+def isInternalGlobal (name : String) : Bool :=
+  name == "__stack_pointer" || name == "__tls_base" || name == "__tls_size" || name == "__tls_align" ||
+  name == "__memory_base" || name == "__table_base"
+
+/-- Standard Wasm constructor function name. -/
+private def wasmCallCtorsStr : String := "__wasm_call_ctors"
+
+/-- Check if a symbol is a mangled C symbol (`_foo`). -/
+private def isCSym (sym : String) : Bool := sym.startsWith "_"
+
+/-- Trim redundant outer braces/parens from an `EM_ASM` body (`tools/emscripten.py:trim_asm_const_body`). -/
+def trimAsmConstBody (body : String) : String := Id.run do
+  let mut b := strTrim body
+  if b.startsWith "{" && b.endsWith "}" then
+    b := strTrim (strDropEnd (strDrop b 1) 1)
+  if b.startsWith "(" && b.endsWith ")" then
+    -- Only strip outer parens if they balance as a single outer pair
+    let cs := b.toList.toArray
+    let mut depth : Int := 0
+    let mut wrapsAll := true
+    for i in [:cs.size - 1] do
+      if cs[i]! == '(' then depth := depth + 1
+      else if cs[i]! == ')' then
+        depth := depth - 1
+        if depth == 0 then wrapsAll := false
+    if wrapsAll then
+      b := strTrim (strDropEnd (strDrop b 1) 1)
+  return b
+
+/-- Generate `ASM_CONSTS` entries from extracted `Wasm.Metadata`. -/
+def createAsmConsts (md : Wasm.Metadata) : Array (Nat × String) := Id.run do
+  let pairs := md.emAsmConsts.toList.toArray.qsort fun a b => a.1 < b.1
+  let mut out : Array (Nat × String) := #[]
+  for (addr, rawBody) in pairs do
+    let body := trimAsmConstBody rawBody
+    let mut arity : Nat := 0
+    for i in [:16] do
+      if strContainsSubstr rawBody s!"${i}" then arity := i + 1
+    let argNames := (List.range arity).map fun i => s!"${i}"
+    let argsStr := ", ".intercalate argNames
+    let fnStr :=
+      if strContainsSubstr body "arguments" then s!"function({argsStr}) \{ {body} }"
+      else s!"({argsStr}) => \{ {body} }"
+    out := out.push (addr, fnStr)
+  return out
+
+private def wasmValTypeToSig : Wasm.ValType → String
+  | .i32 => "i"
+  | .i64 => "j"
+  | .f32 => "f"
+  | .f64 => "d"
+  | .externref | .funcref => "e"
+  | _ => "i"
+
+private def wasmValTypeToTs : Wasm.ValType → String
+  | .i32 | .f32 | .f64 => "number"
+  | .i64 => "bigint"
+  | _ => "any"
+
+private def wasmFuncTypeToSig (ft : Wasm.FuncType) : String :=
+  let ret := match ft.results[0]? with | some t => wasmValTypeToSig t | none => "v"
+  let params := String.join (ft.params.map wasmValTypeToSig).toList
+  ret ++ params
+
+/-- Generate `EM_JS` JS function declarations from extracted `Wasm.Metadata`. -/
+def createEmJs (s : SettingsManager) (md : Wasm.Metadata) : Array String := Id.run do
+  let pairs := md.emJsFuncs.toList.toArray.qsort fun a b => a.1 < b.1
+  let mut out : Array String := #[]
+  for (name, raw) in pairs do
+    match raw.splitOn "<::>" with
+    | argsRaw :: bodyParts =>
+      let body := "<::>".intercalate bodyParts
+      let trimmedArgs := strTrim argsRaw
+      let innerArgs :=
+        if trimmedArgs.startsWith "(" && trimmedArgs.endsWith ")" then
+          strTrim (strDropEnd (strDrop trimmedArgs 1) 1)
+        else trimmedArgs
+      let argNames : List String :=
+        if innerArgs.isEmpty || innerArgs == "void" then []
+        else
+          (innerArgs.splitOn ",").filterMap fun part =>
+            let toks := (strTrim part).splitOn " " |>.filter (!·.isEmpty)
+            match toks.reverse with
+            | last :: _ =>
+              let clean := last.replace "*" "" |>.replace "&" ""
+              if clean.isEmpty then none else some clean
+            | [] => none
+      let fnDecl := s!"function {name}({",".intercalate argNames}) {body}"
+      let fullDecl := if s.getBool "WASM_ESM_INTEGRATION" then "export " ++ fnDecl else fnDecl
+      out := out.push fullDecl
+      if s.getBool "MAIN_MODULE" || s.getInt "ASYNCIFY" == 2 then
+        if let some ft := md.emJsFuncTypes.get? name then
+          out := out.push s!"{name}.sig = '{wasmFuncTypeToSig ft}';"
+    | [] => pure ()
+  return out
+
+/-- Generate asm.js-style `invoke_<sig>` JS exception/longjmp wrapper (`js_manipulation.py:make_invoke`). -/
+def makeInvokeWrapper (sig : String) : String := Id.run do
+  let chars := sig.toList
+  let retChar := chars.headD 'v'
+  let paramChars := chars.tailD []
+  let args := (List.range paramChars.length).map fun i => s!"a{i + 1}"
+  let allArgs := "index" :: args
+  let callArgs := ", ".intercalate args
+  let retPrefix := if retChar == 'v' then "" else "return "
+  let defaultRet :=
+    if retChar == 'v' then ""
+    else if retChar == 'j' then "\n    return 0n;"
+    else "\n    return 0;"
+  s!"function invoke_{sig}({", ".intercalate allArgs}) \{\n" ++
+  "  var sp = stackSave();\n" ++
+  "  try {\n" ++
+  s!"    {retPrefix}getWasmTableEntry(index)({callArgs});\n" ++
+  "  } catch(e) {\n" ++
+  "    stackRestore(sp);\n" ++
+  "    if (e !== e+0) throw e;\n" ++
+  s!"    _setThrew(1, 0);{defaultRet}\n" ++
+  "  }\n" ++
+  "}"
+
+/-- Disable `SYSCALLS_REQUIRE_FILESYSTEM` if no filesystem syscalls are imported & `!FORCE_FILESYSTEM`. -/
+def maybeDisableFilesystem (s : SettingsManager) (imports : Array String) : SettingsManager := Id.run do
+  if !s.getBool "FILESYSTEM" || s.getBool "FORCE_FILESYSTEM" || s.getBool "MAIN_MODULE" || s.getBool "WASMFS" then
+    return s
+  let fsSyscalls : Array String := #[
+    "__syscall_openat", "__syscall_stat64", "__syscall_lstat64", "__syscall_fstat64",
+    "__syscall_newfstatat", "__syscall_unlinkat", "__syscall_mkdirat", "__syscall_rmdir",
+    "__syscall_renameat", "__syscall_chmod", "__syscall_fchmod", "__syscall_faccessat",
+    "__syscall_chdir", "__syscall_getcwd", "__syscall_getdents64", "__syscall_readlinkat",
+    "__syscall_symlink", "__syscall_symlinkat", "__syscall_truncate64", "__syscall_ftruncate64",
+    "__syscall_ioctl", "__syscall_fcntl64", "__syscall_dup", "__syscall_dup3",
+    "fd_read", "fd_pread", "fd_pwrite", "fd_seek", "fd_close", "fd_sync"
+  ]
+  let needsFs := imports.any fun imp => fsSyscalls.contains imp
+  if !needsFs then
+    return s.setRaw "SYSCALLS_REQUIRE_FILESYSTEM" (.int 0)
+  return s
+
+/--
+Finalize Wasm binary using 100% Pure Lean `Wasm.Parser` + `Wasm.Finalize` + `Wasm.Metadata` + `Wasm.Encoder`
+(replaces `wasm-emscripten-finalize` + `tools/extract_metadata.py`!).
+-/
+def finalizeWasmPure (s : SettingsManager) (inWasm outWasm : System.FilePath)
+    (sourceMapUrl : Option String := none) : IO Wasm.Metadata := do
+  let raw ← IO.FS.readBinFile inWasm
+  match Wasm.parseModule raw with
+  | .error e => throw (IO.userError s!"failed to parse linked Wasm '{inWasm}': {e}")
+  | .ok m =>
+    let finOpts : Wasm.FinalizeOptions := {
+      bigint := s.getBool "WASM_BIGINT"
+      dyncallsAll := s.getBool "DYNCALLS"
+      dyncallsI64 := !s.getBool "WASM_BIGINT"
+      checkStackOverflow := s.getInt "STACK_OVERFLOW_CHECK" >= 2
+      sideModule := s.getBool "SIDE_MODULE"
+      standaloneWasm := s.getBool "STANDALONE_WASM"
+      sourceMapUrl := sourceMapUrl
+    }
+    let finalized := Wasm.finalizeWasmModule m finOpts
+    let md := Wasm.extractMetadata finalized (s.getBool "STANDALONE_WASM")
+    IO.FS.writeBinFile outWasm (Wasm.encodeModule finalized)
+    return md
+
+/-- Update settings from extracted Wasm metadata (exact port of `tools/emscripten.py:update_settings_glue`). -/
+def updateSettingsGlue (s : SettingsManager) (md : Wasm.Metadata)
+    (userRequestedExports : Std.HashSet String) : SettingsManager := Id.run do
+  let mut cur := maybeDisableFilesystem s md.imports
+  if cur.getBool "SIDE_MODULE" then
+    cur := cur.setRaw "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE" (.list #[])
+  else
+    let exportSet := Std.HashSet.ofList md.allExports.toList
+    let mut syms := cur.getList "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE" ++ md.imports
+    syms := dedupPreserveOrder (syms.filter fun sym => !exportSet.contains sym)
+    cur := cur.setRaw "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE" (.list syms)
+
+  let mut wasmExports := md.allExports
+  if md.emptyCtors && !cur.getBool "EVAL_CTORS" then
+    if !userRequestedExports.contains ("_" ++ wasmCallCtorsStr) then
+      wasmExports := wasmExports.filter (· != wasmCallCtorsStr)
+  cur := cur.setRaw "WASM_EXPORTS" (.list wasmExports)
+  cur := cur.setRaw "RODATA_START" (.int (Int.ofNat md.rodataStart))
+  cur := cur.setRaw "RODATA_END" (.int (Int.ofNat md.rodataEnd))
+  cur := cur.setRaw "HAVE_EM_ASM" (.bool (cur.getBool "MAIN_MODULE" || !md.emAsmConsts.isEmpty))
+
+  let hasMain := cur.getBool "MAIN_MODULE" || cur.getBool "PROXY_TO_PTHREAD" || cur.getBool "STANDALONE_WASM" ||
+    wasmExports.contains "main" || wasmExports.contains "__main_argc_argv"
+  cur := cur.setRaw "HAS_MAIN" (.bool hasMain)
+
+  let mut defInc := cur.getList "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE"
+  if hasMain && !cur.getBool "MINIMAL_RUNTIME" then
+    defInc := defInc ++ #["$exitJS", "$handleException"]
+  let mainReadsParams := md.mainReadsParams || cur.getBool "MAIN_MODULE"
+  cur := cur.setRaw "MAIN_READS_PARAMS" (.bool mainReadsParams)
+  if mainReadsParams && !cur.getBool "STANDALONE_WASM" then
+    defInc := defInc.push "$stringToUTF8OnStack"
+  if hasMain && mainReadsParams then
+    defInc := defInc.push (if cur.getBool "MEMORY64" then "$HEAPU64" else "$HEAPU32")
+  if !md.invokeFuncs.isEmpty then
+    defInc := defInc.push "$getWasmTableEntry"
+  for depStr in md.jsDeps do
+    for d in depStr.splitOn "," do
+      let td := strTrim d
+      if !td.isEmpty then defInc := defInc.push td
+  cur := cur.setRaw "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE" (.list (dedupPreserveOrder defInc))
+  return cur
+
+/-- Generate `wasmImports` object literal (or ESM `export { ... }`) for `create_sending`. -/
+def createSending (s : SettingsManager) (md : Wasm.Metadata) (librarySymbols : Array String) : String := Id.run do
+  let mut sendMap : Std.HashMap String String := {}
+  for inv in md.invokeFuncs do
+    sendMap := sendMap.insert inv inv
+  for imp in md.imports do
+    if md.emJsFuncs.contains imp then
+      if !s.getBool "WASM_ESM_INTEGRATION" then
+        sendMap := sendMap.insert imp imp
+    else
+      sendMap := sendMap.insert imp (asmjsMangle imp)
+  if s.getBool "SAFE_HEAP" then
+    sendMap := sendMap.insert "segfault" "segfault"
+    sendMap := sendMap.insert "alignfault" "alignfault"
+  if s.getBool "IMPORTED_MEMORY" then
+    sendMap := sendMap.insert "memory" "wasmMemory"
+  if s.getBool "MAIN_MODULE" then
+    for sym in librarySymbols do
+      if isCSym sym then
+        let dem := demangleCSymbol sym
+        if !md.functionExports.contains dem then
+          sendMap := sendMap.insert dem sym
+
+  let sorted := sendMap.toList.toArray.qsort fun a b => a.1 < b.1
+  if s.getBool "WASM_ESM_INTEGRATION" then
+    if sorted.isEmpty then return "// Export JS functions to the wasm module.\n"
+    let elems := sorted.map fun (k, v) => s!"  {v} as {k}"
+    return "// Export JS functions to the wasm module.\nexport {\n" ++ ",\n".intercalate elems.toList ++ "\n};"
+  else
+    let elems := sorted.map fun (k, v) =>
+      if k == v then s!"  {k}" else s!"  {k}: {v}"
+    return "{\n" ++ ",\n".intercalate elems.toList ++ "\n}"
+
+private def installDebugWrapper (s : SettingsManager) (sym : String) : Bool :=
+  if s.getBool "MINIMAL_RUNTIME" || !s.getBool "ASSERTIONS" then false
+  else if sym.startsWith "__asan_" || sym.startsWith "__lsan_" ||
+          sym.startsWith "emscripten_stack_" || sym.startsWith "_emscripten_stack_" then false
+  else sym != "__trap" && sym != "emscripten_get_sbrk_ptr" && sym != "pthread_self"
+
+/-- Generate `assignWasmExports(wasmExports)` receiving bindings (`tools/emscripten.py:create_receiving`). -/
+def createReceiving (s : SettingsManager) (md : Wasm.Metadata)
+    (librarySymbols extraJsExports : Array String)
+    (nativeAliases : Std.HashMap String String) : String := Id.run do
+  let extraSet := Std.HashSet.ofList extraJsExports.toList
+  let exportedFuncsSet := Std.HashSet.ofList (s.getList "EXPORTED_FUNCTIONS").toList
+  let exportedRtSet := Std.HashSet.ofList (s.getList "EXPORTED_RUNTIME_METHODS").toList
+  let shouldExport (sym : String) : Bool :=
+    s.getBool "EXPORT_ALL" || extraSet.contains sym ||
+      (s.getBool "EXPORT_KEEPALIVE" && exportedFuncsSet.contains sym)
+
+  let genDynCall := librarySymbols.contains "dynCalls"
+  let mut lines : Array String := #["\n// Imports from the Wasm binary."]
+
+  -- Build combined export list (excluding `__wasm_call_ctors` and internal globals)
+  let wasmExportsSet := Std.HashSet.ofList (s.getList "WASM_EXPORTS").toList
+  let mut funcList : Array (String × Wasm.FuncType) := #[]
+  for (nm, ft) in md.functionExports.toList do
+    if nm != wasmCallCtorsStr && (wasmExportsSet.isEmpty || wasmExportsSet.contains nm) then
+      funcList := funcList.push (nm, ft)
+  funcList := funcList.qsort fun a b => a.1 < b.1
+
+  let mut otherList : Array (Wasm.Export × Option Wasm.GlobalDef) := #[]
+  for (ex, gOpt) in md.otherExports do
+    if !isInternalGlobal ex.name then
+      otherList := otherList.push (ex, gOpt)
+
+  let allExportNames : Array String :=
+    (funcList.map (·.1)) ++ (otherList.map fun p => p.1.name)
+
+  if s.getBool "WASM_ESM_INTEGRATION" then
+    let mut esmImps : Array String := #[]
+    for sym in allExportNames do
+      let mangled := asmjsMangle sym
+      esmImps := esmImps.push (if mangled != sym then s!"  {sym} as {mangled}" else s!"  {sym}")
+    for (al, tgt) in nativeAliases.toList do
+      esmImps := esmImps.push s!"  {tgt} as {al}"
+    lines := lines.push "import {"
+    lines := lines.push (",\n".intercalate esmImps.toList)
+    lines := lines.push s!"} from './{s.getStr "WASM_BINARY_FILE"}';"
+    return "\n".intercalate lines.toList
+
+  if !s.getBool "DECLARE_ASM_MODULE_EXPORTS" then return ""
+
+  let aliasNames := nativeAliases.toList.toArray.map (·.1)
+  let mangledAll := dedupPreserveOrder ((allExportNames.map asmjsMangle) ++ aliasNames)
+  let decls := mangledAll.filter Js.isJsIdentifier
+  let doModExports := (s.getBool "MODULARIZE" || !s.getBool "MINIMAL_RUNTIME") && s.getStr "MODULARIZE" != "instance"
+
+  if s.getBool "ASSERTIONS" then
+    for sym in mangledAll do
+      let isId := Js.isJsIdentifier sym
+      let modExp := doModExports && shouldExport sym
+      if !isId && !modExp then continue
+      let lhs :=
+        if isId && modExp then s!"var {sym} = Module['{sym}']"
+        else if isId then s!"var {sym}"
+        else s!"Module['{sym}']"
+      lines := lines.push s!"{lhs} = makeInvalidEarlyAccess('{sym}');"
+  else if !decls.isEmpty then
+    lines := lines.push ("var " ++ ",\n  ".intercalate decls.toList ++ ";\n")
+
+  if s.getStr "MODULARIZE" == "instance" then
+    let esmExps := mangledAll.filter shouldExport
+    if !esmExps.isEmpty then
+      lines := lines.push ("export { " ++ ", ".intercalate esmExps.toList ++ " };")
+
+  let mut aliasInverse : Std.HashMap String (Array String) := {}
+  for (al, tgt) in nativeAliases.toList do
+    let cur := aliasInverse.getD tgt #[]
+    aliasInverse := aliasInverse.insert tgt (cur.push al)
+
+  lines := lines.push "\nfunction assignWasmExports(wasmExports) {"
+  if s.getBool "ASSERTIONS" then
+    for sym in allExportNames do
+      lines := lines.push s!"  assert(typeof wasmExports['{sym}'] !== 'undefined', 'missing Wasm export: {sym}');"
+
+  for (sym, ft) in funcList do
+    let mangled := asmjsMangle sym
+    let isId := Js.isJsIdentifier mangled
+    let mut lhs := if isId then mangled else s!"Module['{mangled}']"
+    if genDynCall && sym.startsWith "dynCall_" then
+      lhs := lhs ++ s!" = dynCalls['{strDrop sym 8}']"
+    if doModExports && shouldExport mangled && isId then
+      lhs := lhs ++ s!" = Module['{mangled}']"
+    else if !isId && !(doModExports && shouldExport mangled) then
+      continue
+    if let some aliases := aliasInverse.get? sym then
+      for al in aliases do
+        lhs := lhs ++ s!" = {al}"
+        if doModExports && exportedRtSet.contains al then
+          lhs := lhs ++ s!" = Module['{al}']"
+    if installDebugWrapper s sym then
+      lines := lines.push s!"  {lhs} = createExportWrapper('{sym}', wasmExports['{sym}'], {ft.params.size});"
+    else
+      lines := lines.push s!"  {lhs} = wasmExports['{sym}'];"
+
+  for (ex, gOpt) in otherList do
+    let sym := ex.name
+    let mangled := asmjsMangle sym
+    let isId := Js.isJsIdentifier mangled
+    let mut lhs := if isId then mangled else s!"Module['{mangled}']"
+    if doModExports && shouldExport mangled && isId then
+      lhs := lhs ++ s!" = Module['{mangled}']"
+    else if !isId && !(doModExports && shouldExport mangled) then
+      continue
+    if let some aliases := aliasInverse.get? sym then
+      for al in aliases do
+        lhs := lhs ++ s!" = {al}"
+        if doModExports && exportedRtSet.contains al then
+          lhs := lhs ++ s!" = Module['{al}']"
+    let rhs :=
+      match ex.kind, gOpt with
+      | .global, some gd =>
+        if !gd.mutable then
+          let base := s!"wasmExports['{sym}'].value"
+          if s.getBool "MEMORY64" then s!"Number({base})"
+          else if s.getBool "CAN_ADDRESS_2GB" then s!"({base}) >>> 0"
+          else base
+        else s!"wasmExports['{sym}']"
+      | _, _ => s!"wasmExports['{sym}']"
+    lines := lines.push s!"  {lhs} = {rhs};"
+
+  lines := lines.push "}"
+  return "\n".intercalate lines.toList
+
+/-- Apply all 7 static code hooks (`ATMODULES`, `ATPRERUNS`, `ATINITS`, `ATPOSTCTORS`, `ATMAINS`, `ATPOSTRUNS`, `ATEXITS`). -/
+def applyStaticCodeHooks (fwd : Js.ForwardedData) (code : String) : String := Id.run do
+  let hooks : Array (String × String) := #[
+    ("ATMODULES", fwd.atModules),
+    ("ATPRERUNS", fwd.atPreRuns),
+    ("ATINITS", fwd.atInits),
+    ("ATPOSTCTORS", fwd.atPostCtors),
+    ("ATMAINS", fwd.atMains),
+    ("ATPOSTRUNS", fwd.atPostRuns),
+    ("ATEXITS", fwd.atExits)
+  ]
+  let mut out := code
+  for (name, body) in hooks do
+    let repl :=
+      if body.isEmpty then s!"// No {name} hooks"
+      else s!"// Begin {name} hooks\n  {body}\n  // End {name} hooks"
+    out := out.replace s!"<<< {name} >>>" repl
+  return out
+
+/-- Generate TypeScript `.d.ts` declarations (`--emit-tsd`). -/
+def createTsd (s : SettingsManager) (md : Wasm.Metadata) : String := Id.run do
+  let mut lines : Array String := #[
+    "// TypeScript bindings for emscripten-generated code (emitted by lean-emscripten).",
+    "export interface MainModule {"
+  ]
+  for (nm, ft) in md.functionExports.toList do
+    let mangled := asmjsMangle nm
+    if Js.isJsIdentifier mangled then
+      let params := (List.range ft.params.size).map fun i =>
+        s!"_a{i}: {wasmValTypeToTs ft.params[i]!}"
+      let ret := match ft.results[0]? with | some t => wasmValTypeToTs t | none => "void"
+      lines := lines.push s!"  {mangled}({", ".intercalate params}): {ret};"
+  for rt in s.getList "EXPORTED_RUNTIME_METHODS" do
+    let nm := if rt.startsWith "$" then strDrop rt 1 else rt
+    lines := lines.push s!"  {nm}: any;"
+  lines := lines.push "}"
+  let modName := s.getStr "EXPORT_NAME"
+  if s.getBool "MODULARIZE" then
+    lines := lines.push s!"export default function {modName}(moduleArg?: Partial<MainModule>): Promise<MainModule>;"
+  else
+    lines := lines.push s!"declare const {modName}: MainModule;"
+  return "\n".intercalate lines.toList ++ "\n"
+
+/--
+Run the full Pure Lean Emscript stage (100% replaces `tools/emscripten.py:emscript` —
+ZERO Python, ZERO Binaryen binaries, ZERO Node.js compiler scripts!).
+-/
+def runEmscript (cfg : Config) (cache : Cache) (s : SettingsManager)
+    (inWasm outWasm : System.FilePath) (outfileJs : Option System.FilePath)
+    (userRequestedExports : Std.HashSet String)
+    (finalize : Bool := true) (sourceMapUrl : Option String := none)
+    : IO (SettingsManager × Wasm.Metadata × Js.ForwardedData) := do
+  let mut cur := s.setRaw "WASM_BINARY_FILE" (.str (Js.escapeForJsString (pathBasename outWasm.toString)))
+  let md ←
+    if finalize then
+      finalizeWasmPure cur inWasm outWasm sourceMapUrl
+    else do
+      if inWasm != outWasm then copyFile inWasm outWasm
+      let raw ← IO.FS.readBinFile outWasm
+      match Wasm.parseModule raw with
+      | .ok m => pure (Wasm.extractMetadata m (cur.getBool "STANDALONE_WASM"))
+      | .error e => throw (IO.userError s!"failed to parse Wasm '{outWasm}': {e}")
+
+  if finalize then
+    cur := updateSettingsGlue cur md userRequestedExports
+
+  let asmConsts := createAsmConsts md
+  let emJsFuncs := createEmJs cur md
+  cur := cur.setRaw "EM_JS_SNIPPETS" (.list (emJsFuncs ++ asmConsts.map (·.2)))
+
+  let some jsPath := outfileJs | return (cur, md, {})
+
+  -- Run our 100% Pure Lean JS compiler (`Js.runJsify`)!
+  let srcDir := cfg.pathFromRoot "src"
+  let _ := cache
+  let (glue, fwd) ← Js.runJsify cur srcDir
+
+  let (pre0, post) :=
+    match glue.splitOn "// EMSCRIPTEN_END_FUNCS" with
+    | p :: rest => (p, "// EMSCRIPTEN_END_FUNCS".intercalate rest)
+    | [] => (glue, "")
+
+  let mut pre := pre0
+  if cur.getBool "ASSERTIONS" then
+    let allIn := dedupPreserveOrder (cur.getList "INCOMING_MODULE_JS_API" ++ cur.getList "EXTRA_INCOMING_JS_API")
+    let inSet := Std.HashSet.ofList (cur.getList "INCOMING_MODULE_JS_API").toList
+    pre := pre ++ "\nfunction checkIncomingModuleAPI() {\n"
+    for sym in allIn do
+      if !inSet.contains sym then
+        pre := pre ++ s!"  ignoredModuleProp('{sym}');\n"
+    pre := pre ++ "}\n"
+
+  if !asmConsts.isEmpty || cur.getBool "MAIN_MODULE" then
+    let pairs := asmConsts.map fun (k, v) => s!"  {k}: {v}"
+    pre := pre ++ "var ASM_CONSTS = {\n" ++ ",\n".intercalate pairs.toList ++ "\n};\n"
+  if !emJsFuncs.isEmpty then
+    pre := pre ++ "\n".intercalate emJsFuncs.toList ++ "\n"
+
+  -- Assemble create_module (receiving + sending + invoke wrappers)
+  let mut modParts : Array String := #[]
+  let receiving := createReceiving cur md fwd.librarySymbols fwd.extraExports fwd.nativeAliases
+  if !receiving.isEmpty then modParts := modParts.push receiving
+
+  let sending := createSending cur md fwd.librarySymbols
+  if cur.getBool "WASM_ESM_INTEGRATION" then
+    modParts := modParts.push sending
+  else if cur.getBool "PTHREADS" || cur.getBool "WASM_WORKERS" ||
+          (cur.getBool "IMPORTED_MEMORY" && cur.getStr "MODULARIZE" == "instance") then
+    modParts := modParts.push s!"var wasmImports;\nfunction assignWasmImports() \{\n  wasmImports = {sending};\n}"
+  else
+    modParts := modParts.push s!"var wasmImports = {sending};"
+
+  if cur.getStr "SUPPORT_LONGJMP" == "emscripten" || cur.getInt "DISABLE_EXCEPTION_CATCHING" != 1 then
+    for inv in md.invokeFuncs do
+      let sig := if inv.startsWith "invoke_" then strDrop inv 7 else inv
+      modParts := modParts.push (makeInvokeWrapper sig)
+
+  let moduleSection := "\n\n".intercalate modParts.toList ++ "\n"
+  let fullJs := applyStaticCodeHooks fwd (pre ++ moduleSection ++ post)
+  IO.FS.writeFile jsPath fullJs
+  return (cur, md, fwd)
+
+end LeanEmscripten
