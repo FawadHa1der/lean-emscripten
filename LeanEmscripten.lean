@@ -24,3 +24,14 @@ import LeanEmscripten.Wasm.Optimize
 import LeanEmscripten.Wasm.CtorEval
 import LeanEmscripten.Wasm.Wasm2Js
 import LeanEmscripten.Wasm.Split
+import LeanEmscripten.Js.Ast
+import LeanEmscripten.Js.Lexer
+import LeanEmscripten.Js.Parser
+import LeanEmscripten.Js.Printer
+import LeanEmscripten.Js.Manipulation
+import LeanEmscripten.Js.Eval
+import LeanEmscripten.Js.Preprocessor
+import LeanEmscripten.Js.ParseTools
+import LeanEmscripten.Js.Jsifier
+import LeanEmscripten.Js.Optimizer
+import LeanEmscripten.Html

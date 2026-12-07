@@ -1,0 +1,548 @@
+import Lean.Data.Json
+import Std.Data.HashMap
+import Std.Data.HashSet
+import LeanEmscripten.Utils
+import LeanEmscripten.Settings
+import LeanEmscripten.Js.Eval
+import LeanEmscripten.Js.Preprocessor
+
+namespace LeanEmscripten.Js
+
+/-- Mutable state collected during JS library compilation (static hooks, warnings, aliases). -/
+structure CompileTimeState where
+  srcDir        : System.FilePath
+  settings      : SettingsManager
+  atModules     : IO.Ref (Array String)
+  atPreRuns     : IO.Ref (Array String)
+  atInits       : IO.Ref (Array String)
+  atPostCtors   : IO.Ref (Array String)
+  atMains       : IO.Ref (Array String)
+  atPostRuns    : IO.Ref (Array String)
+  atExits       : IO.Ref (Array String)
+  warningsRef   : IO.Ref Bool
+  nativeAliases : IO.Ref (Std.HashMap String String)
+  extraLibFuncs : IO.Ref (Array String)
+
+def CompileTimeState.init (srcDir : System.FilePath) (s : SettingsManager) : IO CompileTimeState := do
+  return {
+    srcDir := srcDir
+    settings := s
+    atModules := ← IO.mkRef #[]
+    atPreRuns := ← IO.mkRef #[]
+    atInits := ← IO.mkRef #[]
+    atPostCtors := ← IO.mkRef #[]
+    atMains := ← IO.mkRef #[]
+    atPostRuns := ← IO.mkRef #[]
+    atExits := ← IO.mkRef #[]
+    warningsRef := ← IO.mkRef false
+    nativeAliases := ← IO.mkRef {}
+    extraLibFuncs := ← IO.mkRef #[]
+  }
+
+/-- Settings that `compiler.mjs` exposes as JavaScript `Set` objects (instead of Arrays). -/
+def setTypedSettings : Std.HashSet String :=
+  Std.HashSet.ofList [
+    "EXPORTED_FUNCTIONS", "WASM_EXPORTS", "SIDE_MODULE_EXPORTS",
+    "INCOMING_MODULE_JS_API", "ALL_INCOMING_MODULE_JS_API",
+    "EXTRA_INCOMING_JS_API", "EXPORTED_RUNTIME_METHODS", "WEAK_IMPORTS"
+  ]
+
+/-- Hydrate all Emscripten settings into a `JsScope` (matching `src/utility.mjs:applySettings`). -/
+def hydrateSettingsIntoEnv (env : JsScope) (s : SettingsManager) : IO Unit := do
+  for (k, v) in s.attrs.toList do
+    if setTypedSettings.contains k then
+      let items := v.asList.map JsVal.str
+      env.define k (← env.mkSet items)
+    else
+      let jv : JsVal ← match v with
+        | .bool b => pure (.bool b)
+        | .int i => pure (.num (Float.ofInt i))
+        | .float f => pure (.num f)
+        | .str sv => pure (.str sv)
+        | .list arr => env.mkArr (arr.map JsVal.str)
+      env.define k jv
+  -- Ensure ALL_INCOMING_MODULE_JS_API is populated
+  let allIn := dedupPreserveOrder (s.getList "INCOMING_MODULE_JS_API" ++ s.getList "EXTRA_INCOMING_JS_API")
+  env.define "ALL_INCOMING_MODULE_JS_API" (← env.mkSet (allIn.map JsVal.str))
+  -- Also expose `ENVIRONMENT_MAY_BE_*` booleans & `POINTER_SIZE`
+  let ptrSize : Float := if s.getBool "MEMORY64" then 8.0 else 4.0
+  env.define "POINTER_SIZE" (.num ptrSize)
+  env.define "FOUR_GB" (.num (4.0 * 1024.0 * 1024.0 * 1024.0))
+  env.define "WASM_PAGE_SIZE" (.num 65536.0)
+  env.define "TARGET_NOT_SUPPORTED" (.num 2147483647.0)
+
+/-- Load `struct_info_generated[_wasm64].json` into `cDefs` (`C_STRUCTS`, `C_DEFINES`). -/
+def loadStructInfoIntoEnv (env : JsScope) (srcDir : System.FilePath) (memory64 : Bool) : IO Unit := do
+  let fname := if memory64 then "struct_info_generated_wasm64.json" else "struct_info_generated.json"
+  let path := srcDir / fname
+  let cDefsObj ← env.mkObj #[]
+  if ← isRegularFile path then
+    let text ← IO.FS.readFile path
+    match Lean.Json.parse text with
+    | .ok j =>
+      if let .ok structs := j.getObjVal? "structs" then
+        let sVal ← env.jsonToJsVal structs
+        env.define "C_STRUCTS" sVal
+        if let .obj sid := sVal then
+          for (k, v) in (← env.getObjPairs sid) do env.objSet cDefsObj k v
+      if let .ok defs := j.getObjVal? "defines" then
+        let dVal ← env.jsonToJsVal defs
+        env.define "C_DEFINES" dVal
+        if let .obj did := dVal then
+          for (k, v) in (← env.getObjPairs did) do env.objSet cDefsObj k v
+    | .error _ => pure ()
+  else
+    env.define "C_STRUCTS" (← env.mkObj #[])
+    env.define "C_DEFINES" (← env.mkObj #[])
+  env.define "cDefs" cDefsObj
+
+private def isPointerTypeStr (ty : String) : Bool :=
+  ty.endsWith "*" || ty == "void*"
+
+private def getNativeTypeSizePure (ty : String) (memory64 : Bool) : Nat :=
+  if isPointerTypeStr ty || ty == "i8*" || ty == "*" then
+    if memory64 then 8 else 4
+  else
+    match ty with
+    | "i1" | "i8" | "u8" => 1
+    | "i16" | "u16" => 2
+    | "i32" | "u32" | "float" => 4
+    | "i64" | "u64" | "double" | "i53" | "u53" => 8
+    | "i53*" | "u53*" => if memory64 then 8 else 4
+    | _ => 4
+
+private def getHeapForTypePure (ty : String) (memory64 wasmBigInt : Bool) : String :=
+  if isPointerTypeStr ty || ty == "*" then
+    if memory64 then "HEAP64" else "HEAP32"
+  else
+    match ty with
+    | "i1" | "i8" => "HEAP8"
+    | "u8" => "HEAPU8"
+    | "i16" => "HEAP16"
+    | "u16" => "HEAPU16"
+    | "i32" => "HEAP32"
+    | "u32" => "HEAPU32"
+    | "i64" | "i53" => if wasmBigInt then "HEAP64" else "HEAP32"
+    | "u64" | "u53" => if wasmBigInt then "HEAPU64" else "HEAPU32"
+    | "float" => "HEAPF32"
+    | "double" => "HEAPF64"
+    | _ => "HEAP32"
+
+private def getHeapShift (ty : String) (memory64 : Bool) : Nat :=
+  match getNativeTypeSizePure ty memory64 with
+  | 1 => 0
+  | 2 => 1
+  | 4 => 2
+  | 8 => 3
+  | _ => 2
+
+private def getHeapOffsetExpr (offset ty : String) (memory64 : Bool) : String :=
+  let sz := getNativeTypeSizePure ty memory64
+  if sz == 1 then offset
+  else
+    let sh := getHeapShift ty memory64
+    match parseIntAuto offset with
+    | some iv => toString (iv / sz)
+    | none =>
+      if offset.startsWith "(" && offset.endsWith ")" then
+        s!"({offset}>>{sh})"
+      else
+        s!"(({offset})>>{sh})"
+
+private def getFastValueExpr (a op b : String) : String :=
+  if b == "0" && (op == "+" || op == "-") then a
+  else if a == "0" && op == "+" then b
+  else
+    match parseIntAuto a, parseIntAuto b with
+    | some ia, some ib =>
+      match op with
+      | "+" => toString (ia + ib)
+      | "-" => toString (ia - ib)
+      | "*" => toString (ia * ib)
+      | _ => s!"(({a}){op}({b}))"
+    | _, _ => s!"(({a}){op}({b}))"
+
+private def makeGetValuePure (ptr pos ty : String) (unsigned : Bool) (memory64 wasmBigInt : Bool) : String :=
+  let effPtr := getFastValueExpr ptr "+" pos
+  if ty == "i53" || ty == "u53" then
+    let signed := if ty == "u53" then "U" else "I"
+    s!"HEAP{signed}53[{getHeapOffsetExpr effPtr "i64" memory64}]"
+  else if isPointerTypeStr ty || ty == "*" then
+    let heap := if memory64 then (if unsigned then "HEAPU64" else "HEAP64") else (if unsigned then "HEAPU32" else "HEAP32")
+    let raw := s!"{heap}[{getHeapOffsetExpr effPtr ty memory64}]"
+    if memory64 then s!"Number({raw})" else raw
+  else
+    let effTy :=
+      if unsigned then
+        match ty with
+        | "i8" => "u8" | "i16" => "u16" | "i32" => "u32" | "i64" => "u64" | other => other
+      else ty
+    let heap := getHeapForTypePure effTy memory64 wasmBigInt
+    let idx := getHeapOffsetExpr effPtr effTy memory64
+    s!"{heap}[{idx}]"
+
+private def makeSetValuePure (ptr pos value ty : String) (memory64 wasmBigInt : Bool) : String :=
+  let effPtr := getFastValueExpr ptr "+" pos
+  let heap := getHeapForTypePure ty memory64 wasmBigInt
+  let idx := getHeapOffsetExpr effPtr ty memory64
+  if (ty == "i64" || ty == "u64") && wasmBigInt then
+    s!"{heap}[{idx}] = BigInt({value})"
+  else if (isPointerTypeStr ty || ty == "*") && memory64 then
+    s!"{heap}[{idx}] = BigInt({value})"
+  else
+    s!"{heap}[{idx}] = {value}"
+
+/--
+Install ALL Emscripten `parseTools.mjs` compile-time helper functions into `env`!
+Every helper from `src/parseTools.mjs` lines 1213-1275 is registered natively in Pure Lean 4.
+-/
+def installParseTools (env : JsScope) (cts : CompileTimeState) : IO Unit := do
+  let s := cts.settings
+  let mem64 := s.getBool "MEMORY64"
+  let wasmBigInt := s.getBool "WASM_BIGINT"
+  let assertions := s.getBool "ASSERTIONS"
+  let pthreads := s.getBool "PTHREADS"
+  let wasmWorkers := s.getBool "WASM_WORKERS"
+  let exportEs6 := s.getBool "EXPORT_ES6"
+
+  -- Static hook arrays & addAt* helpers
+  let regHook (fnName : String) (ref : IO.Ref (Array String)) : IO Unit := do
+    let _ ← env.defineNative fnName fun sc _ args => do
+      let code ← sc.toJsString (args.getD 0 (.str ""))
+      if !code.isEmpty then ref.modify (·.push code)
+      return .str ""
+
+  regHook "addAtModule" cts.atModules
+  regHook "addAtPreRun" cts.atPreRuns
+  regHook "addAtInit" cts.atInits
+  regHook "addAtPostCtor" cts.atPostCtors
+  regHook "addAtPreMain" cts.atMains
+  regHook "addAtPostRun" cts.atPostRuns
+  regHook "addAtExit" cts.atExits
+
+  -- Diagnostics inside JS compiler
+  let _ ← env.defineNative "assert" fun sc _ args => do
+    if !(args.getD 0 .undef).isTruthy then
+      let msg ← match args[1]? with
+        | some v => sc.toJsString v
+        | none => pure "assertion failed"
+      throw (IO.userError s!"JS compiler assert failed: {msg}")
+    return .undef
+  let _ ← env.defineNative "warn" fun sc _ args => do
+    cts.warningsRef.set true
+    let msg ← sc.toJsString (args.getD 0 (.str ""))
+    IO.eprintln s!"warning: {msg}"
+    return .undef
+  let _ ← env.defineNative "warnOnce" fun sc _ args => do
+    cts.warningsRef.set true
+    let msg ← sc.toJsString (args.getD 0 (.str ""))
+    IO.eprintln s!"warning: {msg}"
+    return .undef
+  let _ ← env.defineNative "error" fun sc _ args => do
+    let msg ← sc.toJsString (args.getD 0 (.str ""))
+    throw (IO.userError s!"JS compiler error: {msg}")
+  let _ ← env.defineNative "debugLog" fun _ _ _ => return .undef
+
+  -- File reading helpers (`read`, `include`)
+  let _ ← env.defineNative "read" fun sc _ args => do
+    let fname ← sc.toJsString (args.getD 0 (.str ""))
+    match ← findIncludeFile fname cts.srcDir cts.srcDir with
+    | some p => return .str (← IO.FS.readFile p)
+    | none =>
+      if ← isRegularFile fname then return .str (← IO.FS.readFile fname)
+      else return .str ""
+  let _ ← env.defineNative "include" fun sc _ args => do
+    let fname ← sc.toJsString (args.getD 0 (.str ""))
+    match ← findIncludeFile fname cts.srcDir cts.srcDir with
+    | some p =>
+      let raw ← preprocessFile sc cts.srcDir p
+      let mac ← processMacros sc s raw p.toString
+      return .str mac
+    | none => return .str ""
+
+  -- Utility helpers from src/utility.mjs
+  let _ ← env.defineNative "isJsOnlySymbol" fun sc _ args => do
+    let nm ← sc.toJsString (args.getD 0 (.str ""))
+    return .bool (nm.startsWith "$")
+  let _ ← env.defineNative "isDecorator" fun sc _ args => do
+    let nm ← sc.toJsString (args.getD 0 (.str ""))
+    return .bool (strContainsSubstr nm "__" && !nm.startsWith "__")
+  let _ ← env.defineNative "splitDecorator" fun sc _ args => do
+    let nm ← sc.toJsString (args.getD 0 (.str ""))
+    let decs := #["deps", "sig", "postset", "proxy", "async", "internal", "export", "const", "force", "docs", "i53abi", "nothrow", "noleakcheck", "user", "asm"]
+    match decs.find? (fun d => nm.endsWith ("__" ++ d)) with
+    | some d => sc.mkArr #[.str (strDropEnd nm (d.length + 2)), .str ("__" ++ d)]
+    | none => return .null
+  let _ ← env.defineNative "cDefine" fun sc _ args => do
+    let nm ← sc.toJsString (args.getD 0 (.str ""))
+    match ← sc.lookup? "C_DEFINES" with
+    | some defs => sc.objGet defs nm
+    | none => return .undef
+
+  -- Type & heap helpers
+  let _ ← env.defineNative "isPointerType" fun sc _ args => do
+    let ty ← sc.toJsString (args.getD 0 (.str ""))
+    return .bool (isPointerTypeStr ty)
+  let _ ← env.defineNative "isNiceIdent" fun sc _ args => do
+    let nm ← sc.toJsString (args.getD 0 (.str ""))
+    return .bool (isJsIdentifier nm)
+  -- Real JS function so `{{{ getNativeTypeSize }}}` in liblegacy.js stringifies to valid JS!
+  let _ ← evalJsProgramStr env
+    "function getNativeTypeSize(type) { switch (type) { case 'i1': case 'i8': case 'u8': return 1; case 'i16': case 'u16': return 2; case 'i32': case 'u32': case 'float': return 4; case 'i64': case 'u64': case 'double': case 'i53': case 'u53': return 8; default: if (type[type.length - 1] === '*') return POINTER_SIZE; if (type[0] === 'i') { var bits = Number(type.slice(1)); return bits / 8; } return 0; } }"
+    "<parseTools:getNativeTypeSize>"
+  let _ ← env.defineNative "getBitWidth" fun sc _ args => do
+    let ty ← sc.toJsString (args.getD 0 (.str "i32"))
+    return .num (Float.ofNat (getNativeTypeSizePure ty mem64 * 8))
+  let _ ← env.defineNative "getHeapForType" fun sc _ args => do
+    let ty ← sc.toJsString (args.getD 0 (.str "i32"))
+    return .str (getHeapForTypePure ty mem64 wasmBigInt)
+  let _ ← env.defineNative "getHeapOffset" fun sc _ args => do
+    let off ← sc.toJsString (args.getD 0 (.str "0"))
+    let ty ← sc.toJsString (args.getD 1 (.str "i32"))
+    return .str (getHeapOffsetExpr off ty mem64)
+  let _ ← env.defineNative "getFastValue" fun sc _ args => do
+    let a ← sc.toJsString (args.getD 0 (.str "0"))
+    let op ← sc.toJsString (args.getD 1 (.str "+"))
+    let b ← sc.toJsString (args.getD 2 (.str "0"))
+    return .str (getFastValueExpr a op b)
+  let _ ← env.defineNative "calcFastOffset" fun sc _ args => do
+    let ptr ← sc.toJsString (args.getD 0 (.str "0"))
+    let pos ← sc.toJsString (args.getD 1 (.str "0"))
+    return .str (getFastValueExpr ptr "+" pos)
+  let _ ← env.defineNative "makeGetValue" fun sc _ args => do
+    let ptr ← sc.toJsString (args.getD 0 (.str "0"))
+    let pos ← sc.toJsString (args.getD 1 (.str "0"))
+    let ty ← sc.toJsString (args.getD 2 (.str "i32"))
+    let unsigned := (args.getD 4 (.bool false)).isTruthy
+    return .str (makeGetValuePure ptr pos ty unsigned mem64 wasmBigInt)
+  let _ ← env.defineNative "makeSetValue" fun sc _ args => do
+    let ptr ← sc.toJsString (args.getD 0 (.str "0"))
+    let pos ← sc.toJsString (args.getD 1 (.str "0"))
+    let val ← sc.toJsString (args.getD 2 (.str "0"))
+    let ty ← sc.toJsString (args.getD 3 (.str "i32"))
+    return .str (makeSetValuePure ptr pos val ty mem64 wasmBigInt)
+  let _ ← env.defineNative "makeHEAPView" fun sc _ args => do
+    let ty ← sc.toJsString (args.getD 0 (.str "U8"))
+    let start ← sc.toJsString (args.getD 1 (.str "0"))
+    let stop ← sc.toJsString (args.getD 2 (.str "0"))
+    let sh := match ty with | "U8" | "8" => 0 | "U16" | "16" => 1 | "U32" | "32" | "F32" => 2 | _ => 3
+    let sExpr := if sh == 0 then start else s!"(({start})>>>{sh})"
+    let eExpr := if sh == 0 then stop else s!"(({stop})>>>{sh})"
+    return .str s!"HEAP{ty}.subarray({sExpr}, {eExpr})"
+  let _ ← env.defineNative "getHeapViewOrCopy" fun sc _ args => do
+    let heap ← sc.toJsString (args.getD 0 (.str "HEAPU8"))
+    let start ← sc.toJsString (args.getD 1 (.str "0"))
+    let stop ← sc.toJsString (args.getD 2 (.str "0"))
+    let fn := if s.getBool "SHARED_MEMORY" then "slice" else "subarray"
+    return .str s!"{heap}.{fn}({start}, {stop})"
+
+  -- 64-bit pointer & i64 helpers
+  let _ ← env.defineNative "from64" fun sc _ args => do
+    let x ← sc.toJsString (args.getD 0 (.str ""))
+    return .str (if mem64 then s!"{x} = Number({x});" else "")
+  let _ ← env.defineNative "from64Expr" fun sc _ args => do
+    let x ← sc.toJsString (args.getD 0 (.str ""))
+    return .str (if mem64 then s!"Number({x})" else x)
+  let _ ← env.defineNative "to64" fun sc _ args => do
+    let x ← sc.toJsString (args.getD 0 (.str ""))
+    return .str (if mem64 then s!"BigInt({x})" else x)
+  let _ ← env.defineNative "toIndexType" fun sc _ args => do
+    let x ← sc.toJsString (args.getD 0 (.str ""))
+    return .str (if mem64 then s!"BigInt({x})" else x)
+  let _ ← env.defineNative "splitI64" fun sc _ args => do
+    let x ← sc.toJsString (args.getD 0 (.str ""))
+    return .str (if wasmBigInt then x else s!"{x} >>> 0, ({x} / 4294967296) >>> 0")
+  let _ ← env.defineNative "defineI64Param" fun sc _ args => do
+    let nm ← sc.toJsString (args.getD 0 (.str "x"))
+    return .str (if wasmBigInt then nm else s!"{nm}_low, {nm}_high")
+  let _ ← env.defineNative "receiveI64ParamAsI53" fun sc _ args => do
+    let nm ← sc.toJsString (args.getD 0 (.str "x"))
+    let onErr ← sc.toJsString (args.getD 1 (.str ""))
+    let unsigned := (args.getD 2 (.bool false)).isTruthy
+    let conv := if wasmBigInt then
+        s!"{nm} = bigintToI53Checked({nm});"
+      else if unsigned then
+        s!"{nm} = convertI32PairToI53Checked({nm}_low, {nm}_high);"
+      else
+        s!"{nm} = convertI32PairToI53Checked({nm}_low, {nm}_high);"
+    if onErr.isEmpty then return .str conv
+    else return .str s!"{conv}\n  if (isNaN({nm})) return {onErr};"
+  let _ ← env.defineNative "receiveI64ParamAsI53Unchecked" fun sc _ args => do
+    let nm ← sc.toJsString (args.getD 0 (.str "x"))
+    let unsigned := (args.getD 1 (.bool false)).isTruthy
+    if wasmBigInt then return .str s!"{nm} = Number({nm});"
+    else if unsigned then return .str s!"{nm} = ({nm}_low >>> 0) + {nm}_high * 4294967296;"
+    else return .str s!"{nm} = ({nm}_low >>> 0) + ({nm}_high | 0) * 4294967296;"
+  let _ ← env.defineNative "makeReturn64" fun sc _ args => do
+    let val ← sc.toJsString (args.getD 0 (.str "0"))
+    if wasmBigInt then return .str s!"BigInt({val})"
+    else return .str s!"(tempDouble = {val}, setTempRet0((tempDouble / 4294967296) | 0), tempDouble >>> 0)"
+
+  -- Control flow, dynCall, eval, throw, charCode, indentify
+  let _ ← env.defineNative "charCode" fun sc _ args => do
+    let str ← sc.toJsString (args.getD 0 (.str ""))
+    match str.toList.head? with
+    | some c => return .num (Float.ofNat c.toNat)
+    | none => return .num 0.0
+  let _ ← env.defineNative "indentify" fun sc _ args => do
+    let txt ← sc.toJsString (args.getD 0 (.str ""))
+    let n := (args.getD 1 (.num 2)).toIntVal.toNat
+    let pad := String.ofList (List.replicate n ' ')
+    return .str ("\n".intercalate ((txt.splitOn "\n").map (pad ++ ·)))
+  let _ ← env.defineNative "makeDynCall" fun sc _ args => do
+    let sig ← sc.toJsString (args.getD 0 (.str "v"))
+    let ptr ← sc.toJsString (args.getD 1 (.str ""))
+    if s.getBool "DYNCALLS" then
+      return .str (if ptr.isEmpty then s!"dynCall_{sig}" else s!"dynCall_{sig}.bind(null, {ptr})")
+    else
+      return .str (if ptr.isEmpty then "getWasmTableEntry" else s!"getWasmTableEntry({ptr})")
+  let _ ← env.defineNative "makeThrow" fun sc _ args => do
+    let what ← sc.toJsString (args.getD 0 (.str ""))
+    return .str s!"throw {what};"
+  let _ ← env.defineNative "makeEval" fun sc _ args => do
+    let code ← sc.toJsString (args.getD 0 (.str ""))
+    return .str code
+  let _ ← env.defineNative "modifyJSFunction" fun sc _ args => do
+    let fnStr ← sc.toJsString (args.getD 0 (.str ""))
+    let cb := args.getD 1 .undef
+    let trimmed := strTrim fnStr
+    let (asyncPrefix, withoutAsync) :=
+      if trimmed.startsWith "async " then ("async ", strTrim (strDrop trimmed 6))
+      else ("", trimmed)
+    let lpParts := withoutAsync.splitOn "("
+    let (argStr, afterParen) := match lpParts with
+      | _ :: rest =>
+        let afterL := "(".intercalate rest
+        let rpParts := afterL.splitOn ")"
+        match rpParts with
+        | a :: tail => (a, strTrim (")".intercalate tail))
+        | [] => ("", "")
+      | [] => ("", "")
+    let afterArrow :=
+      if afterParen.startsWith "=>" then strTrim (strDrop afterParen 2)
+      else afterParen
+    let oneliner := !afterArrow.startsWith "{"
+    let body :=
+      if oneliner then afterArrow
+      else
+        let inner := strDrop afterArrow 1
+        let trimmedEnd := strTrim inner
+        if trimmedEnd.endsWith "}" then strDropEnd trimmedEnd 1 else trimmedEnd
+    let res ← callJsVal sc cb .undef #[.str argStr, .str body, .str asyncPrefix, .bool oneliner]
+    return .str (← sc.toJsString res)
+
+  -- Module receiving & symbol checks
+  let incomingSet := Std.HashSet.ofList (s.getList "INCOMING_MODULE_JS_API").toList
+  let allExported := Std.HashSet.ofList ((s.getList "EXPORTED_FUNCTIONS") ++ (s.getList "EXPORTED_RUNTIME_METHODS")).toList
+  let wasmExportsSet := Std.HashSet.ofList (s.getList "WASM_EXPORTS").toList
+
+  let _ ← env.defineNative "expectToReceiveOnModule" fun sc _ args => do
+    let nm ← sc.toJsString (args.getD 0 (.str ""))
+    return .bool (incomingSet.contains nm)
+  let _ ← env.defineNative "makeModuleReceive" fun sc _ args => do
+    let loc ← sc.toJsString (args.getD 0 (.str ""))
+    let modNm ← match args[1]? with
+      | some v => if v.isTruthy then sc.toJsString v else pure loc
+      | none => pure loc
+    if incomingSet.contains modNm then
+      return .str s!"if (Module['{modNm}']) {loc} = Module['{modNm}'];"
+    else return .str ""
+  let _ ← env.defineNative "makeModuleReceiveExpr" fun sc _ args => do
+    let nm ← sc.toJsString (args.getD 0 (.str ""))
+    let defVal ← sc.toJsString (args.getD 1 (.str "undefined"))
+    if incomingSet.contains nm then return .str s!"Module['{nm}'] || {defVal}"
+    else return .str defVal
+  let _ ← env.defineNative "makeModuleReceiveWithVar" fun sc _ args => do
+    let loc ← sc.toJsString (args.getD 0 (.str ""))
+    let modNm ← match args[1]? with
+      | some v => if v.isTruthy then sc.toJsString v else pure loc
+      | none => pure loc
+    let defVal ← match args[2]? with
+      | some v => if v.isTruthy then sc.toJsString v else pure ""
+      | none => pure ""
+    let decl := if defVal.isEmpty then s!"var {loc};" else s!"var {loc} = {defVal};"
+    if incomingSet.contains modNm then
+      cts.atModules.modify (·.push s!"if (Module['{modNm}']) {loc} = Module['{modNm}'];")
+    return .str decl
+  let _ ← env.defineNative "makeRemovedFSAssert" fun sc _ args => do
+    let fsName ← sc.toJsString (args.getD 0 (.str ""))
+    let low := fsName.toLower
+    let jsLibs := s.getList "JS_LIBRARIES"
+    if jsLibs.any (fun p => p.endsWith s!"lib{low}.js") then return .str ""
+    return .str s!"var {fsName} = '{fsName} is no longer included by default; build with -l{low}.js';"
+  let _ ← env.defineNative "hasExportedSymbol" fun sc _ args => do
+    let nm ← sc.toJsString (args.getD 0 (.str ""))
+    return .bool (allExported.contains nm || allExported.contains ("_" ++ nm) || wasmExportsSet.contains nm)
+  let _ ← env.defineNative "isSymbolNeeded" fun sc _ args => do
+    let nm ← sc.toJsString (args.getD 0 (.str ""))
+    let defInc := s.getList "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE"
+    return .bool (allExported.contains nm || defInc.contains nm || s.getBool "INCLUDE_FULL_LIBRARY")
+  let _ ← env.defineNative "makeRetainedCompilerSettings" fun _ _ _ => do
+    let retained := s.getList "RETAIN_COMPILER_SETTINGS"
+    let mut pairs : Array String := #[]
+    for k in retained do
+      pairs := pairs.push s!"'{k}': {(s.get k).toJson.compress}"
+    return .str ("{" ++ ", ".intercalate pairs.toList ++ "}")
+
+  -- Async / keepalive / thread / environment helpers
+  let _ ← env.defineNative "asyncIf" fun _ _ args =>
+    return .str (if (args.getD 0 .undef).isTruthy then "async " else "")
+  let _ ← env.defineNative "awaitIf" fun _ _ args =>
+    return .str (if (args.getD 0 .undef).isTruthy then "await " else "")
+  let _ ← env.defineNative "useRuntimeKeepaliveStack" fun _ _ _ =>
+    return .bool (!s.getBool "MINIMAL_RUNTIME")
+  let _ ← env.defineNative "runtimeKeepalivePush" fun _ _ _ =>
+    return .str (if s.getBool "EXIT_RUNTIME" then "runtimeKeepaliveCounter += 1;" else "")
+  let _ ← env.defineNative "runtimeKeepalivePop" fun _ _ _ =>
+    return .str (if s.getBool "EXIT_RUNTIME" then "runtimeKeepaliveCounter -= 1;" else "")
+
+  let envWorkerExpr : String :=
+    let parts := (if pthreads then ["ENVIRONMENT_IS_PTHREAD"] else []) ++
+                 (if wasmWorkers then ["ENVIRONMENT_IS_WASM_WORKER"] else [])
+    if parts.isEmpty then "false" else "(" ++ "||".intercalate parts ++ ")"
+  let envMainExpr : String := s!"(!{envWorkerExpr})"
+
+  let _ ← env.defineNative "ENVIRONMENT_IS_WORKER_THREAD" fun _ _ _ => return .str envWorkerExpr
+  let _ ← env.defineNative "ENVIRONMENT_IS_MAIN_THREAD" fun _ _ _ => return .str envMainExpr
+  let _ ← env.defineNative "runIfMainThread" fun sc _ args => do
+    let code ← sc.toJsString (args.getD 0 (.str ""))
+    if pthreads || wasmWorkers then return .str s!"if ({envMainExpr}) \{\n{code}\n}"
+    else return .str code
+  let _ ← env.defineNative "runIfWorkerThread" fun sc _ args => do
+    let code ← sc.toJsString (args.getD 0 (.str ""))
+    if pthreads || wasmWorkers then return .str s!"if ({envWorkerExpr}) \{\n{code}\n}"
+    else return .str ""
+
+  let _ ← env.defineNative "getEntryFunction" fun _ _ _ => do
+    let entry :=
+      if s.getBool "STANDALONE_WASM" then
+        if s.getBool "EXPECT_MAIN" then "_start" else "_initialize"
+      else if s.getBool "PROXY_TO_PTHREAD" then "_emscripten_proxy_main"
+      else "main"
+    if s.getBool "MAIN_MODULE" then return .str s!"resolveGlobalSymbol('{entry}').sym;"
+    else return .str s!"_{entry}"
+
+  let _ ← env.defineNative "nodeDetectionCode" fun _ _ _ => do
+    if s.getStr "ENVIRONMENT" == "node" && !assertions then return .str "true"
+    else return .str "globalThis.process?.versions?.node && globalThis.process?.type != 'renderer'"
+  let _ ← env.defineNative "nodePthreadDetection" fun _ _ _ =>
+    return .str (if exportEs6 then "(await import('node:worker_threads')).workerData === 'em-pthread'"
+                 else "require('node:worker_threads').workerData === 'em-pthread'")
+  let _ ← env.defineNative "nodeWWDetection" fun _ _ _ =>
+    return .str (if exportEs6 then "(await import('node:worker_threads')).workerData === 'em-ww'"
+                 else "require('node:worker_threads').workerData === 'em-ww'")
+  let _ ← env.defineNative "wasmWorkerDetection" fun _ _ _ =>
+    return .str (if assertions then "globalThis.name?.startsWith('em-ww')" else "globalThis.name == 'em-ww'")
+  let _ ← env.defineNative "pthreadDetection" fun _ _ _ =>
+    return .str (if assertions then "globalThis.name?.startsWith('em-pthread')" else "globalThis.name == 'em-pthread'")
+
+  let _ ← env.defineNative "makeExportAliases" fun _ _ _ => do
+    let aliases ← cts.nativeAliases.get
+    let mut res := ""
+    for (aliasName, target) in aliases.toList do
+      if assertions then
+        res := res ++ s!"  assert(wasmExports['{target}'], 'alias target \"{target}\" not found in wasmExports');\n"
+      res := res ++ s!"  globalThis['{aliasName}'] = wasmExports['{target}'];\n"
+    return .str res
+
+end LeanEmscripten.Js

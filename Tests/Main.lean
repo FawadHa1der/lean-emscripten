@@ -288,12 +288,81 @@ def testWasmEngine (r : TestRunner) : IO Unit := do
   finally
     removeRecursive tmp
 
+def testJsCompilerAndOptimizer (r : TestRunner) : IO Unit := do
+  -- 1. JS Lexer + Parser + Evaluator
+  let env ← Js.JsScope.mkRoot
+  Js.installStdJsBuiltins env
+  let v1 ← Js.evalJsExprStr env "1 + 2 * 3 === 7 && ['a', 'b'].includes('b') && `hi ${40 + 2}` === 'hi 42'"
+  r.check "js eval arithmetic + array + template" v1.isTruthy
+  let _ ← Js.evalJsProgramStr env "var acc = 0; for (let x of [10, 20, 12]) { acc += x; } function mul(a, b) { return a * b; }"
+  let v2 ← Js.evalJsExprStr env "mul(acc, 2)"
+  r.checkEq "js eval loop + closure" (← env.toJsString v2) "84"
+  let v3 ← Js.evalJsExprStr env "var s = new Set(['foo', 'bar']); s.has('foo') && !s.has('baz') && s.size === 2"
+  r.check "js eval Set" v3.isTruthy
+
+  -- 2. Preprocessor & parseTools macros
+  let cfg ← Config.load
+  let sm ← SettingsManager.load cfg.emscriptenRoot
+  let sm64 := sm.setRaw "MEMORY64" (.int 1) |>.setRaw "ASSERTIONS" (.int 1)
+  let pEnv ← Js.JsScope.mkRoot
+  Js.installStdJsBuiltins pEnv
+  let cts ← Js.CompileTimeState.init (cfg.pathFromRoot "src") sm64
+  Js.hydrateSettingsIntoEnv pEnv sm64
+  Js.loadStructInfoIntoEnv pEnv (cfg.pathFromRoot "src") true
+  Js.installParseTools pEnv cts
+  let preSrc := "#if MEMORY64\nvar x = {{{ to64('p') }}};\n#else\nvar x = p;\n#endif\nvar y = {{{ makeGetValue('ptr', '8', 'i32') }}};\n"
+  let pre1 ← Js.preprocessText pEnv (cfg.pathFromRoot "src") preSrc "<test>" (cfg.pathFromRoot "src")
+  let pre2 ← Js.processMacros pEnv sm64 pre1 "<test>"
+  r.check "preprocessor + to64 MEMORY64" (strContainsSubstr pre2 "BigInt(p)")
+  r.check "preprocessor + makeGetValue" (strContainsSubstr pre2 "HEAP32[(((ptr)+(8))>>2)]")
+
+  -- 3. Pure Lean Js.runJsSymbolsOnly on REAL upstream src/lib/*.js (zero Node.js!)
+  let symInfo ← Js.runJsSymbolsOnly sm (cfg.pathFromRoot "src")
+  r.check "pure Lean runJsSymbolsOnly loaded >1000 library symbols" (symInfo.deps.size > 1000)
+  r.check "pure Lean runJsSymbolsOnly found fd_write" (symInfo.deps.contains "fd_write")
+  r.check "pure Lean runJsSymbolsOnly found $stackSave" (symInfo.deps.contains "$stackSave")
+
+  -- 4. Pure Lean Js.runJsify on REAL upstream src/shell.js + preamble.js + postamble.js (zero Node.js!)
+  let smRun := sm.setRaw "WASM_EXPORTS" (.list #["main", "memory"])
+    |>.setRaw "EXPORTED_FUNCTIONS" (.list #["_main"])
+    |>.setRaw "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE" (.list #["$stackSave", "fd_write"])
+  let (glue, fwd) ← Js.runJsify smRun (cfg.pathFromRoot "src")
+  r.check "pure Lean runJsify emitted EMSCRIPTEN_END_FUNCS" (strContainsSubstr glue "// EMSCRIPTEN_END_FUNCS")
+  r.check "pure Lean runJsify emitted JS library code" (strContainsSubstr glue "// Begin JS library code")
+  r.check "pure Lean runJsify recorded >50 transitive librarySymbols" (fwd.librarySymbols.size > 50)
+  let tmpJs ← IO.FS.createTempDir
+  try
+    let mut cleanGlue := glue
+    for hook in #["ATMODULES", "ATPRERUNS", "ATINITS", "ATPOSTCTORS", "ATMAINS", "ATPOSTRUNS", "ATEXITS"] do
+      cleanGlue := cleanGlue.replace s!"<<< {hook} >>>" ""
+    let jsPath := tmpJs / "glue.js"
+    IO.FS.writeFile jsPath cleanGlue
+    let nodeExe := cfg.nodeJs[0]?.getD "node"
+    let chk ← IO.Process.output { cmd := nodeExe, args := #["--check", jsPath.toString] }
+    r.checkEq "pure Lean runJsify glue passes node --check" chk.exitCode 0
+  finally
+    removeRecursive tmpJs
+
+  -- 5. Pure Lean JS Optimizer (JSDCE, heap transforms, whitespace minify, import/export rename)
+  let dceIn := "function deadHelper(x) { return x + 1; }\nfunction liveHelper(x) { return x * 2; }\nfunction run() { return liveHelper(21); }\n"
+  let dceOut := Js.runJsDce dceIn true
+  r.check "JSDCE removed deadHelper" (!strContainsSubstr dceOut "deadHelper")
+  r.check "JSDCE kept liveHelper" (strContainsSubstr dceOut "liveHelper")
+  let heapIn := "function f(p) { return HEAP32[p]; }"
+  let unsOut := Js.runHeapTransform heapIn .unsignPointers
+  r.check "unsignPointers rewrote HEAP32[p]" (strContainsSubstr unsOut ">>>")
+  let growOut := Js.runHeapTransform heapIn .growableHeap
+  r.check "growableHeap rewrote HEAP32[p]" (strContainsSubstr growOut "GROWABLE_HEAP32()")
+  let minOut := Js.minifyJsWhitespace "// comment\nfunction foo() {\n  /* block */\n  return 1;\n}\n"
+  r.check "minifyJsWhitespace stripped comments" (!strContainsSubstr minOut "comment" && !strContainsSubstr minOut "block")
+
 def main : IO UInt32 := do
   let r : TestRunner := { passed := ← IO.mkRef 0, failed := ← IO.mkRef 0 }
   testEncodings r
   testUtilsAndConfig r
   testSettingsAndCmdline r
   testWasmEngine r
+  testJsCompilerAndOptimizer r
   let p ← r.passed.get
   let f ← r.failed.get
   IO.println s!"LeanEmscripten tests: {p} passed, {f} failed"
