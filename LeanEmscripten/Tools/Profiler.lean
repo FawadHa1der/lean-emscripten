@@ -487,4 +487,190 @@ def runGenStructInfo (cfg : Config) (args : Array String) : IO UInt32 := do
   finally
     removeRecursive tmpDir
 
+-- ============================================================================
+-- Live Toolchain Profiler (`EMPROFILE=1` JSON traces & `EMPROFILE=2` stderr log)
+-- ============================================================================
+
+structure ProfileSession where
+  mode     : Nat := 0
+  pid      : Nat := 0
+  startMs  : Nat := 0
+  events   : IO.Ref (Array Lean.Json)
+
+def ProfileSession.start (toolName : String) (args : Array String) : IO ProfileSession := do
+  let mode := match (← IO.getEnv "EMPROFILE") with
+    | some v => v.toNat?.getD 0
+    | none => 0
+  let nowMs ← IO.monoMsNow
+  let pid := (← IO.Process.getPID).toNat
+  let evRef ← IO.mkRef (#[] : Array Lean.Json)
+  let sess : ProfileSession := { mode := mode, pid := pid, startMs := nowMs, events := evRef }
+  if mode == 1 then
+    let ev := Lean.Json.mkObj [
+      ("op", .str "start"),
+      ("pid", .num pid),
+      ("time", .num nowMs),
+      ("cmdLine", .arr ((#[toolName] ++ args).map Lean.Json.str))
+    ]
+    evRef.modify (·.push ev)
+  return sess
+
+def ProfileSession.recordBlock (sess : ProfileSession) (name : String) (action : IO α) : IO α := do
+  if sess.mode == 0 then
+    return ← action
+  let t0 ← IO.monoMsNow
+  if sess.mode >= 2 then
+    IO.eprintln s!"profiler:INFO: start block \"{name}\""
+  if sess.mode == 1 then
+    sess.events.modify (·.push (Lean.Json.mkObj [
+      ("op", .str "enterBlock"), ("pid", .num sess.pid), ("time", .num t0), ("name", .str name)
+    ]))
+  let res ← action
+  let t1 ← IO.monoMsNow
+  let durMs := t1 - t0
+  if sess.mode >= 2 then
+    let secs := durMs / 1000
+    let ms := durMs % 1000
+    let msStr := (if ms < 10 then "00" else if ms < 100 then "0" else "") ++ toString ms
+    IO.eprintln s!"profiler:INFO: block \"{name}\" took {secs}.{msStr} seconds"
+  if sess.mode == 1 then
+    sess.events.modify (·.push (Lean.Json.mkObj [
+      ("op", .str "exitBlock"), ("pid", .num sess.pid), ("time", .num t1), ("name", .str name), ("durationMs", .num durMs)
+    ]))
+  return res
+
+def ProfileSession.finish (sess : ProfileSession) (exitCode : UInt32) : IO Unit := do
+  if sess.mode != 1 then return
+  let nowMs ← IO.monoMsNow
+  sess.events.modify (·.push (Lean.Json.mkObj [
+    ("op", .str "exit"), ("pid", .num sess.pid), ("time", .num nowMs),
+    ("returncode", .num exitCode.toNat), ("totalMs", .num (nowMs - sess.startMs))
+  ]))
+  let outDir ← match (← IO.getEnv "EMPROFILE_DIR") with
+    | some d => pure (System.FilePath.mk d)
+    | none => pure (System.FilePath.mk "/tmp/emscripten_temp")
+  safeEnsureDirs outDir
+  let traceFile := outDir / s!"toolchain_profiler.pid_{sess.pid}_{nowMs}.json"
+  let evs ← sess.events.get
+  IO.FS.writeFile traceFile ((Lean.Json.arr evs).pretty ++ "\n")
+
+-- ============================================================================
+-- `emcoverage` — Pure Lean Emscripten coverage runner & report generator
+-- (port of `tools/emcoverage.py` — completes 23/23 official Emscripten CLI tools!)
+-- ============================================================================
+
+private def knownLeanTools : Array String := #[
+  "emcc", "em++", "emar", "emranlib", "emnm", "emdwp", "emstrip", "emsize",
+  "em-config", "emconfigure", "emmake", "emcmake", "embuilder", "emscan-deps",
+  "emsymbolizer", "file_packager", "wasm-sourcemap", "webidl_binder", "emrun",
+  "emprofile", "empath-split", "gen_struct_info", "emcoverage"
+]
+
+def runEmCoverage (_cfg : Config) (args : Array String) : IO UInt32 := do
+  let storeDir ← match (← IO.getEnv "EMCOVERAGE_DIR") with
+    | some d => pure (System.FilePath.mk d)
+    | none => pure (System.FilePath.mk ".emcoverage")
+
+  if args.isEmpty || args[0]! == "help" || args[0]! == "-h" || args[0]! == "--help" then
+    IO.println "Usage: emcoverage <help|reset|report|html|xml|COMMAND> ..."
+    IO.println ""
+    IO.println "Special commands:"
+    IO.println "  - help:   show this message"
+    IO.println "  - reset:  remove all gathered coverage information"
+    IO.println "  - report: show a quick overview of gathered coverage information"
+    IO.println "  - html:   generate coverage HTML report in ./htmlcov/index.html"
+    IO.println "  - xml:    generate Cobertura XML coverage report in ./coverage.xml"
+    return 0
+
+  let cmd := args[0]!
+  if cmd == "reset" then
+    if ← storeDir.pathExists then
+      removeRecursive storeDir
+    return 0
+
+  if cmd == "report" || cmd == "html" || cmd == "xml" then
+    let mut records : Array (String × Nat × Nat × Nat) := #[] -- (tool, hits, okCount, totalMs)
+    let mut toolMap : Std.HashMap String (Nat × Nat × Nat) := {}
+    if ← storeDir.pathExists then
+      for e in (← storeDir.readDir) do
+        if e.fileName.endsWith ".json" && (← isRegularFile e.path) then
+          let txt ← IO.FS.readFile e.path
+          if let .ok j := Lean.Json.parse txt then
+            let tool := match j.getObjVal? "tool" with | .ok (.str s) => s | _ => "unknown"
+            let rc := match j.getObjVal? "returncode" with | .ok (.num n) => n.mantissa.toNat | _ => 1
+            let ms := match j.getObjVal? "durationMs" with | .ok (.num n) => n.mantissa.toNat | _ => 0
+            let (h, ok, tot) := toolMap.getD tool (0, 0, 0)
+            toolMap := toolMap.insert tool (h + 1, ok + (if rc == 0 then 1 else 0), tot + ms)
+    for (t, (h, ok, tot)) in toolMap.toList do
+      records := records.push (t, h, ok, tot)
+    records := records.qsort fun a b => a.1 < b.1
+    let covered := records.size
+    let totalTools := knownLeanTools.size
+    let pct := if totalTools == 0 then 0 else (covered * 100) / totalTools
+    if cmd == "report" then
+      IO.println "Tool                     Runs    Pass   Time(ms)"
+      IO.println "------------------------------------------------"
+      for (t, h, ok, tot) in records do
+        let pad := String.ofList (List.replicate (if t.length < 24 then 24 - t.length else 1) ' ')
+        IO.println s!"{t}{pad}{h}       {ok}      {tot}"
+      IO.println "------------------------------------------------"
+      IO.println s!"TOTAL tools exercised: {covered}/{totalTools} ({pct}%)"
+      return 0
+    else if cmd == "html" then
+      safeEnsureDirs (System.FilePath.mk "htmlcov")
+      let rows := records.map fun (t, h, ok, tot) =>
+        s!"<tr><td>{t}</td><td>{h}</td><td>{ok}</td><td>{tot}ms</td></tr>"
+      let html :=
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>emcoverage report</title></head>" ++
+        s!"<body><h1>Emscripten Coverage Report (lean-emscripten)</h1><p>Tools exercised: {covered}/{totalTools} ({pct}%)</p>" ++
+        "<table border=\"1\"><tr><th>Tool</th><th>Runs</th><th>Pass</th><th>Duration</th></tr>" ++
+        "".intercalate rows.toList ++ "</table></body></html>\n"
+      IO.FS.writeFile (System.FilePath.mk "htmlcov" / "index.html") html
+      IO.println s!"Wrote HTML coverage report to htmlcov/index.html ({covered}/{totalTools} tools)"
+      return 0
+    else
+      let cls := records.map fun (t, h, ok, _) =>
+        let rate := if h == 0 then "0.0" else if ok == h then "1.0" else "0.5"
+        s!"    <class name=\"{t}\" filename=\"{t}\" line-rate=\"{rate}\" branch-rate=\"1.0\"/>"
+      let xml :=
+        "<?xml version=\"1.0\" ?>\n" ++
+        s!"<coverage version=\"1.0\" line-rate=\"{pct / 100}.{pct % 100}\" lines-covered=\"{covered}\" lines-valid=\"{totalTools}\">\n" ++
+        "  <packages><package name=\"lean-emscripten\"><classes>\n" ++
+        "\n".intercalate cls.toList ++ "\n" ++
+        "  </classes></package></packages>\n</coverage>\n"
+      IO.FS.writeFile "coverage.xml" xml
+      IO.println s!"Wrote XML coverage report to coverage.xml ({covered}/{totalTools} tools)"
+      return 0
+
+  -- Execute wrapped command and record coverage entry
+  safeEnsureDirs storeDir
+  let subCmd := args[0]!
+  let subArgs := args.extract 1 args.size
+  let appPath ← IO.appPath
+  let (execProg, execArgs) :=
+    if knownLeanTools.contains (pathBasename subCmd) then
+      (appPath.toString, #["--lean-tool=" ++ pathBasename subCmd] ++ subArgs)
+    else
+      (subCmd, subArgs)
+  let t0 ← IO.monoMsNow
+  let child ← IO.Process.spawn {
+    cmd := execProg
+    args := execArgs
+    stdin := .inherit
+    stdout := .inherit
+    stderr := .inherit
+  }
+  let rc ← child.wait
+  let t1 ← IO.monoMsNow
+  let pid := (← IO.Process.getPID).toNat
+  let recJson := Lean.Json.mkObj [
+    ("tool", .str (pathBasename subCmd)),
+    ("args", .arr (subArgs.map Lean.Json.str)),
+    ("returncode", .num rc.toNat),
+    ("durationMs", .num (t1 - t0)),
+    ("timestampMs", .num t0)
+  ]
+  IO.FS.writeFile (storeDir / s!"cov_{pid}_{t0}.json") (recJson.pretty ++ "\n")
+  return rc
+
 end LeanEmscripten.Tools

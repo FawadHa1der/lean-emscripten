@@ -29,23 +29,41 @@ private def wasmCallCtorsStr : String := "__wasm_call_ctors"
 /-- Check if a symbol is a mangled C symbol (`_foo`). -/
 private def isCSym (sym : String) : Bool := sym.startsWith "_"
 
-/-- Trim redundant outer braces/parens from an `EM_ASM` body (`tools/emscripten.py:trim_asm_const_body`). -/
+/-- Check whether opening bracket at index 0 matches closing bracket at index `len-1` (ignoring JS strings). -/
+private def outerBracketsMatch (s : String) (openCh closeCh : Char) : Bool := Id.run do
+  let cs := s.toList.toArray
+  if cs.size < 2 || cs[0]! != openCh || cs[cs.size - 1]! != closeCh then return false
+  let mut depth : Int := 0
+  let mut i : Nat := 0
+  while i < cs.size - 1 do
+    let c := cs[i]!
+    if c == '\'' || c == '"' || c == '`' then
+      let q := c
+      i := i + 1
+      while i < cs.size - 1 && cs[i]! != q do
+        if cs[i]! == '\\' && i + 1 < cs.size - 1 then i := i + 2
+        else i := i + 1
+      i := i + 1
+    else
+      if c == openCh then depth := depth + 1
+      else if c == closeCh then
+        depth := depth - 1
+        if depth == 0 then return false
+      i := i + 1
+  return depth == 1
+
+/-- Trim redundant outer quotes/braces/parens from an `EM_ASM` body (`tools/emscripten.py:trim_asm_const_body`). -/
 def trimAsmConstBody (body : String) : String := Id.run do
   let mut b := strTrim body
-  if b.startsWith "{" && b.endsWith "}" then
-    b := strTrim (strDropEnd (strDrop b 1) 1)
-  if b.startsWith "(" && b.endsWith ")" then
-    -- Only strip outer parens if they balance as a single outer pair
-    let cs := b.toList.toArray
-    let mut depth : Int := 0
-    let mut wrapsAll := true
-    for i in [:cs.size - 1] do
-      if cs[i]! == '(' then depth := depth + 1
-      else if cs[i]! == ')' then
-        depth := depth - 1
-        if depth == 0 then wrapsAll := false
-    if wrapsAll then
+  for _ in [:64] do
+    let orig := b
+    if b.length > 1 && b.startsWith "\"" && b.endsWith "\"" then
+      b := strTrim ((strDropEnd (strDrop b 1) 1).replace "\\\"" "\"")
+    if outerBracketsMatch b '{' '}' then
       b := strTrim (strDropEnd (strDrop b 1) 1)
+    if outerBracketsMatch b '(' ')' then
+      b := strTrim (strDropEnd (strDrop b 1) 1)
+    if b == orig then break
   return b
 
 /-- Generate `ASM_CONSTS` entries from extracted `Wasm.Metadata`. -/

@@ -37,9 +37,40 @@ structure ForwardedData where
   atExits            : String := ""
   deriving Inhabited
 
-/-- Extract implicit JS library symbol dependencies by scanning identifier tokens in snippet `code`
-(matching `src/jsifier.mjs:273-315`). -/
-private def calcImplicitDeps (code : String) (libMap : Std.HashMap String LibSymbol)
+/-- Extract `${...}` interpolation expressions from a raw JS template literal string. -/
+private def extractTemplateExprs (raw : String) : Array String := Id.run do
+  let cs := raw.toList.toArray
+  let n := cs.size
+  let mut exprs : Array String := #[]
+  let mut i : Nat := 0
+  while i < n do
+    let c := cs[i]!
+    if c == '\\' && i + 1 < n then
+      i := i + 2
+    else if c == '$' && i + 1 < n && cs[i + 1]! == '{' then
+      i := i + 2
+      let start := i
+      let mut depth : Nat := 1
+      while i < n && depth > 0 do
+        let ch := cs[i]!
+        if ch == '\\' && i + 1 < n then i := i + 2
+        else if ch == '\'' || ch == '"' || ch == '`' then
+          let q := ch; i := i + 1
+          while i < n && cs[i]! != q do
+            if cs[i]! == '\\' && i + 1 < n then i := i + 2 else i := i + 1
+          if i < n then i := i + 1
+        else if ch == '{' then depth := depth + 1; i := i + 1
+        else if ch == '}' then depth := depth - 1; i := i + 1
+        else i := i + 1
+      let endIdx := if depth == 0 && i > start then i - 1 else i
+      exprs := exprs.push (String.ofList (cs.extract start endIdx).toList)
+    else
+      i := i + 1
+  return exprs
+
+/-- Extract implicit JS library symbol dependencies by scanning identifier tokens (including `${...}` in templates)
+in snippet `code` (matching `src/jsifier.mjs:273-315`). -/
+private partial def calcImplicitDeps (code : String) (libMap : Std.HashMap String LibSymbol)
     (selfName : String) : Array String := Id.run do
   let toks := lexJs code
   let mut deps : Std.HashSet String := {}
@@ -47,6 +78,10 @@ private def calcImplicitDeps (code : String) (libMap : Std.HashMap String LibSym
   for i in [:toks.size] do
     let tk := toks[i]!
     match tk.kind with
+    | .template raw =>
+      for exprStr in extractTemplateExprs raw do
+        for d in calcImplicitDeps exprStr libMap selfName do
+          deps := deps.insert d
     | .ident nm =>
       let prevKind := if i > 0 then some toks[i - 1]!.kind else none
       let nextKind := if i + 1 < toks.size then some toks[i + 1]!.kind else none
@@ -86,6 +121,33 @@ def runJsSymbolsOnly (s : SettingsManager) (srcDir : System.FilePath) : IO JsSym
     if entry.isAsync then asyncFuncs := asyncFuncs.push sym
     if entry.isForce then extraFuncs := extraFuncs.push sym
 
+  -- Precompute direct dependencies (explicit + proxy + alias + implicit val/postset deps, matching jsifier.mjs:925-948)
+  let mut directDeps : Std.HashMap String (Array String) := {}
+  for (sym, ent) in libMap.toList do
+    if ent.isConst then continue
+    let mut allDeps := ent.deps
+    if s.getBool "SHARED_MEMORY" && s.getBool "PTHREADS" &&
+       (ent.proxy == some "sync" || ent.proxy == some "async") then
+      let retIsPtr := match ent.sig with | some sg => sg.startsWith "p" | none => false
+      allDeps := allDeps.push (if s.getBool "MEMORY64" && retIsPtr then "$proxyToMainThreadPtr" else "$proxyToMainThread")
+    if s.getInt "ASYNCIFY" == 1 && ent.asyncMode == some "auto" && !isJsOnlySymbol sym then
+      allDeps := allDeps.push "$Asyncify"
+    match ent.val with
+    | .str strVal =>
+      if !ent.isConst && !strVal.startsWith "=" && libMap.contains strVal then
+        allDeps := allDeps.push strVal
+      else if !ent.isConst || strVal.startsWith "=" then
+        let clean := if strVal.startsWith "=" || strVal.startsWith ";" then strDrop strVal 1 else strVal
+        allDeps := allDeps ++ calcImplicitDeps clean libMap sym
+    | val =>
+      if val.typeofStr != "undefined" then
+        let rawSnip ← env.stringifyWithFunctions val
+        allDeps := allDeps ++ calcImplicitDeps rawSnip libMap sym
+    if let some psVal := ent.postset then
+      if let .str psStr := psVal then
+        allDeps := allDeps ++ calcImplicitDeps psStr libMap sym
+    directDeps := directDeps.insert sym allDeps
+
   -- Compute transitive native deps per non-const symbol
   let mut depsOut : Std.HashMap String (Array String) := {}
   for (sym, entry) in libMap.toList do
@@ -98,12 +160,7 @@ def runJsSymbolsOnly (s : SettingsManager) (srcDir : System.FilePath) : IO JsSym
       worklist := worklist.pop
       if visited.contains cur then continue
       visited := visited.insert cur
-      if let some ent := libMap.get? cur then
-        let mut allDeps := ent.deps
-        if s.getBool "SHARED_MEMORY" && s.getBool "PTHREADS" &&
-           (ent.proxy == some "sync" || ent.proxy == some "async") then
-          let retIsPtr := match ent.sig with | some sg => sg.startsWith "p" | none => false
-          allDeps := allDeps.push (if s.getBool "MEMORY64" && retIsPtr then "$proxyToMainThreadPtr" else "$proxyToMainThread")
+      if let some allDeps := directDeps.get? cur then
         for d in allDeps do
           if libMap.contains d then
             if !visited.contains d then worklist := worklist.push d

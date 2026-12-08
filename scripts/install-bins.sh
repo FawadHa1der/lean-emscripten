@@ -35,6 +35,7 @@ TOOLS=(
   emprofile
   empath-split
   gen_struct_info
+  emcoverage
 )
 
 for tool in "${TOOLS[@]}"; do

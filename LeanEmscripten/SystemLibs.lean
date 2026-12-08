@@ -341,11 +341,18 @@ def getUsableSystemLibraries (s : SettingsManager) : Std.HashMap String SysLibSp
       includes := #["system/lib/libunwind/include"],
       extraCflags := #["-Oz", "-D_LIBUNWIND_HIDE_SYMBOLS", "-DNDEBUG"] ++ ehFlags ++ mtFlags ++
         (if !s.getBool "PTHREADS" && !s.getBool "SHARED_MEMORY" then #["-D_LIBUNWIND_HAS_NO_THREADS"] else #[]) },
-    -- 19. libmalloc
+    -- 19. libmalloc (dlmalloc vs emmalloc[-debug|-memvalidate|-verbose])
     { name := "libmalloc", fileName := s!"{mallocBase}{mtSuf}{mallocDbgSuf}{mallocTraceSuf}.a",
       forceObjectFiles := true, includes := #["system/lib/libc"],
-      srcFiles := #["system/lib/dlmalloc.c", "system/lib/libc/sbrk.c"],
-      extraCflags := #["-fno-builtin"] ++ mtFlags ++ dbgFlags },
+      srcFiles := #[
+        if mallocName == "emmalloc" || mallocName.startsWith "emmalloc-" then "system/lib/emmalloc.c" else "system/lib/dlmalloc.c",
+        "system/lib/libc/sbrk.c"
+      ],
+      extraCflags := #["-fno-builtin"] ++
+        (if strContainsSubstr mallocName "memvalidate" then #["-DEMMALLOC_MEMVALIDATE"] else #[]) ++
+        (if strContainsSubstr mallocName "verbose" then #["-DEMMALLOC_VERBOSE"] else #[]) ++
+        (if isDebug && (mallocName == "emmalloc" || mallocName.startsWith "emmalloc-") then #["-DEMMALLOC_DEBUG"] else #[]) ++
+        mtFlags ++ dbgFlags },
     -- 20. libmimalloc
     { name := "libmimalloc", fileName := s!"libmimalloc{mtSuf}.a",
       forceObjectFiles := true, srcDirs := #["system/lib/mimalloc/src"],

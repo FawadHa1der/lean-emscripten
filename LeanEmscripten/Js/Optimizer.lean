@@ -713,16 +713,39 @@ def simplifyJsAst (jsCode : String) (minify : Bool := false) : String :=
   | .ok prog => printProgram (simplifyJsProgram prog) minify
 
 /--
-Collect all identifier names referenced in a `JsStmt` (used by `JSDCE`/`AJSDCE` and `emitDCEGraph`).
+Collect all identifier names referenced in a `JsStmt` (including `${...}` template interpolations),
+used by `JSDCE`/`AJSDCE` and `emitDCEGraph`.
 -/
-private def collectStmtIdents (stmt : JsStmt) : Std.HashSet String := Id.run do
-  let src := printStmt stmt false
+private partial def collectIdentsInJs (src : String) : Std.HashSet String := Id.run do
   let toks := lexJs src
   let mut ids : Std.HashSet String := {}
   for tk in toks do
-    if let .ident nm := tk.kind then
-      ids := ids.insert nm
+    match tk.kind with
+    | .ident nm => ids := ids.insert nm
+    | .template raw =>
+      let cs := raw.toList.toArray
+      let n := cs.size
+      let mut i := 0
+      while i < n do
+        if cs[i]! == '\\' && i + 1 < n then i := i + 2
+        else if cs[i]! == '$' && i + 1 < n && cs[i + 1]! == '{' then
+          i := i + 2
+          let start := i
+          let mut depth : Nat := 1
+          while i < n && depth > 0 do
+            if cs[i]! == '\\' && i + 1 < n then i := i + 2
+            else if cs[i]! == '{' then depth := depth + 1; i := i + 1
+            else if cs[i]! == '}' then depth := depth - 1; i := i + 1
+            else i := i + 1
+          let endIdx := if depth == 0 && i > start then i - 1 else i
+          let sub := String.ofList (cs.extract start endIdx).toList
+          for nm in (collectIdentsInJs sub).toList do ids := ids.insert nm
+        else i := i + 1
+    | _ => pure ()
   return ids
+
+private def collectStmtIdents (stmt : JsStmt) : Std.HashSet String :=
+  collectIdentsInJs (printStmt stmt false)
 
 /-- Extract declared top-level symbol name if a statement is a simple `function foo(...)` or `var foo = ...`. -/
 private def topLevelDeclName? : JsStmt → Option String

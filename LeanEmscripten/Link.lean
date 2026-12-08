@@ -232,6 +232,10 @@ def phaseLinkerSetup (s : SettingsManager) (fm : FeatureMatrix) (opts : EmccOpti
     cur := cur.setRaw "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE"
       (.list (dedupPreserveOrder (cur.getList "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE" ++ leSyms)))
 
+  if cur.getBool "ASSERTIONS" &&
+     (cur.getBool "WASM_EXCEPTIONS" || cur.getInt "DISABLE_EXCEPTION_CATCHING" != 1) then
+    cur := cur.setRaw "EXCEPTION_STACK_TRACES" (.int 1)
+
   if !cur.getBool "PURE_WASI" && !opts.nostdlib && !opts.nodefaultlibs &&
      !cur.userSettings.contains "STACK_OVERFLOW_CHECK" then
     let effChk := max (cur.getInt "ASSERTIONS") (cur.getInt "STACK_OVERFLOW_CHECK")

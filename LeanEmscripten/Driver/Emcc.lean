@@ -15,6 +15,7 @@ import LeanEmscripten.Ports
 import LeanEmscripten.Compile
 import LeanEmscripten.Building
 import LeanEmscripten.Link
+import LeanEmscripten.Tools.Profiler
 
 namespace LeanEmscripten.Driver
 
@@ -115,12 +116,13 @@ private def resolveTargetAndFormat (opts : EmccOptions) (s : SettingsManager)
 /-- Main `emcc` / `em++` driver entrypoint (`emcc.py:main`). -/
 def runEmcc (cfg0 : Config) (rawArgs : Array String) (isCxx : Bool := false) : IO UInt32 := do
   let toolName := if isCxx then "em++" else "emcc"
+  let prof ← Tools.ProfileSession.start toolName rawArgs
   let expandedArgs ← expandResponseFiles rawArgs
   let cache ← Cache.create cfg0
   let baseSettings ← SettingsManager.load cfg0.emscriptenRoot
   let diag0 ← DiagnosticsState.init toolName
   let fm0 : FeatureMatrix := {}
-  let parsed ← parseArguments cfg0 diag0 fm0 baseSettings expandedArgs
+  let parsed ← prof.recordBlock "parse_args" (parseArguments cfg0 diag0 fm0 baseSettings expandedArgs)
   let cfg := parsed.cfg
   let opts := parsed.options
   let fm := parsed.fm
@@ -220,46 +222,54 @@ def runEmcc (cfg0 : Config) (rawArgs : Array String) (isCxx : Bool := false) : I
     throw (IO.userError s!"{toolName}: error: no input files")
 
   let tf ← TempFiles.create opts.saveTemps
+  let mut exitCode : UInt32 := 1
   try
     let (target, oformat) := resolveTargetAndFormat opts s sourceInputs
 
     -- Mode 1: Compile-only (`-c`, `-S`, `-E`, `-fsyntax-only`)
     if opts.dashC || opts.dashE || opts.dashS || opts.syntaxOnly then
-      if sourceInputs.size == 1 then
-        let outPath :=
-          if opts.dashE && opts.outputFile.isNone then System.FilePath.mk "-"
-          else target
-        compileSourceFile cfg cache s opts (System.FilePath.mk sourceInputs[0]!) outPath clangFlags isCxx
-      else
-        for src in sourceInputs do
-          let ext := if opts.dashS then ".s" else ".o"
-          let outPath := System.FilePath.mk (unsuffixedBasename src ++ ext)
-          compileSourceFile cfg cache s opts (System.FilePath.mk src) outPath clangFlags isCxx
+      prof.recordBlock "compile" do
+        if sourceInputs.size == 1 then
+          let outPath :=
+            if opts.dashE && opts.outputFile.isNone then System.FilePath.mk "-"
+            else target
+          compileSourceFile cfg cache s opts (System.FilePath.mk sourceInputs[0]!) outPath clangFlags isCxx
+        else
+          for src in sourceInputs do
+            let ext := if opts.dashS then ".s" else ".o"
+            let outPath := System.FilePath.mk (unsuffixedBasename src ++ ext)
+            compileSourceFile cfg cache s opts (System.FilePath.mk src) outPath clangFlags isCxx
+      exitCode := 0
       return 0
 
     -- Mode 2: Compile any source files to temp `.o` files, then link!
-    let mut compiledObjs : Array String := #[]
-    for idx in [:sourceInputs.size] do
-      let src := sourceInputs[idx]!
-      let stem := unsuffixedBasename src
-      let objPath ← tf.get ".o" s!"{stem}_{idx}_"
-      compileSourceFile cfg cache s opts (System.FilePath.mk src) objPath clangFlags isCxx
-      compiledObjs := compiledObjs.push objPath.toString
+    let compiledObjs ← prof.recordBlock "compile" do
+      let mut objs : Array String := #[]
+      for idx in [:sourceInputs.size] do
+        let src := sourceInputs[idx]!
+        let stem := unsuffixedBasename src
+        let objPath ← tf.get ".o" s!"{stem}_{idx}_"
+        compileSourceFile cfg cache s opts (System.FilePath.mk src) objPath clangFlags isCxx
+        objs := objs.push objPath.toString
+      return objs
 
     let allLinkInputs := compiledObjs ++ linkerInputs
 
     -- Mode 2a: Relocatable link (`-r`) -> `wasm-ld -r`
     if opts.relocatable then
-      runWasmLd cfg tf (#["-r", "-o", target.toString] ++ allLinkInputs ++ extraLinkerFlags)
+      prof.recordBlock "link" (runWasmLd cfg tf (#["-r", "-o", target.toString] ++ allLinkInputs ++ extraLinkerFlags))
+      exitCode := 0
       return 0
 
     -- Collect user-requested exports before link phase modifies EXPORTED_FUNCTIONS
     let userReqExports := Std.HashSet.ofList (s.getList "EXPORTED_FUNCTIONS").toList
 
     -- Mode 2b: Full 10-phase Link!
-    runLink cfg cache tf s fm opts allLinkInputs extraLinkerFlags target oformat userReqExports
+    prof.recordBlock "link" (runLink cfg cache tf s fm opts allLinkInputs extraLinkerFlags target oformat userReqExports)
+    exitCode := 0
     return 0
   finally
+    prof.finish exitCode
     tf.clean
 
 end LeanEmscripten.Driver

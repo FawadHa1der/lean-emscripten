@@ -40,6 +40,7 @@ def main (args : List String) : IO UInt32 := do
     | "emprofile"                => Tools.runEmProfile cfg argArr
     | "empath-split"             => Tools.runEmpathSplit cfg argArr
     | "gen_struct_info"          => Tools.runGenStructInfo cfg argArr
+    | "emcoverage"               => Tools.runEmCoverage cfg argArr
     | other =>
       IO.eprintln s!"lean-emscripten: error: unknown tool '{other}'"
       return 1
