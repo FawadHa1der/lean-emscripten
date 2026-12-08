@@ -134,6 +134,8 @@ def runEmcc (cfg0 : Config) (rawArgs : Array String) (isCxx : Bool := false) : I
     s := s.setRaw "SUPPORT_LONGJMP" (.str normSjlj)
   else if rawSjlj == "0" || rawSjlj == "false" then
     s := s.setRaw "SUPPORT_LONGJMP" (.int 0)
+  if opts.sanitize.contains "address" then
+    s := s.setRaw "USE_ASAN" (.int 1)
 
   -- Handle early exit flags (`--version`, `--help`, `--check`, `--show-ports`, `--clear-cache`, `--cflags`, etc.)
   if let some rc ← handleEarlyExit cfg cache s opts expandedArgs isCxx then

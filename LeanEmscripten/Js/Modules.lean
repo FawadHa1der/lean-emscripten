@@ -99,7 +99,11 @@ def calculateLibraries (s : SettingsManager) (srcDir : System.FilePath) : Array 
     if !s.getBool "STRICT" then libs := libs.push "liblegacy.js"
     if s.getBool "SUPPORT_BIG_ENDIAN" then libs := libs.push "liblittle_endian_heap.js"
     if s.getBool "PTHREADS" then libs := libs.push "libpthread.js"
-    if s.getBool "WASM_WORKERS" then libs := libs.push "libwasm_worker.js"
+    else libs := libs.push "libpthread_stub.js"
+    if s.getBool "WASM_WORKERS" || (s.getBool "SHARED_MEMORY" && !s.getBool "PTHREADS") then
+      libs := libs.push "libwasm_worker.js"
+    if s.getBool "AUDIO_WORKLET" then libs := libs.push "libwebaudio.js"
+    if s.getBool "FETCH" then libs := libs.push "libfetch.js"
     if s.getBool "EMBIND" then libs := libs ++ #["libembind_shared.js", "libemval.js", "libembind.js"]
 
   let mut resolved : Array System.FilePath := libs.map fun (f : String) => sysLibDir / f

@@ -429,12 +429,46 @@ def installParseTools (env : JsScope) (cts : CompileTimeState) : IO Unit := do
     let pad := String.ofList (List.replicate n ' ')
     return .str ("\n".intercalate ((txt.splitOn "\n").map (pad ++ ·)))
   let _ ← env.defineNative "makeDynCall" fun sc _ args => do
-    let sig ← sc.toJsString (args.getD 0 (.str "v"))
-    let ptr ← sc.toJsString (args.getD 1 (.str ""))
+    let origSig ← sc.toJsString (args.getD 0 (.str "v"))
+    let ptrArg := args.getD 1 .undef
+    let ptr ← match ptrArg with | .undef => pure "" | v => sc.toJsString v
+    let promising := (args.getD 2 (.bool false)).isTruthy
+    let mem64 := s.getBool "MEMORY64"
+    let sigChars := origSig.toList
+    let retCh := sigChars.headD 'v'
+    let paramChs := sigChars.tailD []
+    let argList := ", ".intercalate ((List.range paramChs.length).map fun i => s!"a{i + 1}")
+    let needRtnConv := mem64 && retCh == 'p'
+    let needArgConv := mem64 && sigChars.contains 'p'
+    let callArgList :=
+      if needArgConv then
+        ", ".intercalate ((List.range paramChs.length).map fun i =>
+          if paramChs[i]! == 'p' then s!"BigInt(a{i + 1})" else s!"a{i + 1}")
+      else argList
+    let normSig := String.ofList (sigChars.map fun c => if c == 'p' then (if mem64 then 'j' else 'i') else c)
+    if ptr.isEmpty then
+      if s.getBool "DYNCALLS" then
+        return .str s!"((cb{if argList.isEmpty then "" else ", " ++ argList}) => getDynCaller('{normSig}', cb)({callArgList}))"
+      else
+        return .str s!"((cb{if argList.isEmpty then "" else ", " ++ argList}) => getWasmTableEntry(cb)({callArgList}))"
     if s.getBool "DYNCALLS" then
-      return .str (if ptr.isEmpty then s!"dynCall_{sig}" else s!"dynCall_{sig}.bind(null, {ptr})")
-    else
-      return .str (if ptr.isEmpty then "getWasmTableEntry" else s!"getWasmTableEntry({ptr})")
+      let dc := s!"dynCall_{normSig}"
+      if paramChs.isEmpty then
+        return .str s!"(() => {dc}({ptr}))"
+      else
+        return .str s!"(({argList}) => {dc}({ptr}, {callArgList}))"
+    let entry :=
+      if promising then s!"Asyncify.makeAsyncFunction(getWasmTableEntry({ptr}))"
+      else s!"getWasmTableEntry({ptr})"
+    if needArgConv then
+      if needRtnConv then
+        if promising then
+          return .str s!"(({argList}) => {entry}({callArgList}).then(Number))"
+        else
+          return .str s!"(({argList}) => Number({entry}({callArgList})))"
+      else
+        return .str s!"(({argList}) => {entry}({callArgList}))"
+    return .str entry
   let _ ← env.defineNative "makeThrow" fun sc _ args => do
     let what ← sc.toJsString (args.getD 0 (.str ""))
     return .str s!"throw {what};"

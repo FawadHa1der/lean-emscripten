@@ -555,8 +555,21 @@ def runEmscript (cfg : Config) (cache : Cache) (s : SettingsManager)
       ("stackSave", "p"), ("stackRestore", "_p"), ("stackAlloc", "pp"),
       ("__main_argc_argv", "__p"), ("main", "__p"),
       ("_emscripten_stack_restore", "_p"), ("_emscripten_stack_alloc", "pp"),
-      ("asyncify_start_unwind", "_p"), ("asyncify_start_rewind", "_p")
+      ("asyncify_start_unwind", "_p"), ("asyncify_start_rewind", "_p"),
+      ("__set_stack_limits", "_pp"), ("__asan_loadN", "_pp"), ("__asan_storeN", "_pp")
     ]
+    -- Parse all 1,700+ upstream `native_sigs` directly from `tools/native_sigs.py` in Pure Lean (zero Python!)
+    let nativeSigsPath := cfg.pathFromRoot "tools/native_sigs.py"
+    if ← isRegularFile nativeSigsPath then
+      let txt ← IO.FS.readFile nativeSigsPath
+      for rawLine in txt.splitOn "\n" do
+        let line := strTrim rawLine
+        if line.startsWith "'" then
+          match line.splitOn "'" with
+          | _ :: sym :: sep :: sig :: _ =>
+            if strTrim sep == ":" then
+              nativeSigs := nativeSigs.insert sym sig
+          | _ => pure ()
     for sc in cur.getList "SIGNATURE_CONVERSIONS" do
       match sc.splitOn ":" with
       | [sym, sig] => nativeSigs := nativeSigs.insert sym sig
@@ -586,7 +599,7 @@ def runEmscript (cfg : Config) (cache : Cache) (s : SettingsManager)
               let p := s!"a{i}"
               let ch := paramChs[i]!
               if mem64 && ch == 'p' then s!"BigInt({p})"
-              else if mem64 && ch == 'P' then s!"({p} !== undefined ? BigInt({p}) : 0n)"
+              else if mem64 && ch == 'P' then s!"BigInt({p} ? {p} : 0)"
               else p
             let callExpr := s!"f({", ".intercalate callArgs})"
             let retExpr :=

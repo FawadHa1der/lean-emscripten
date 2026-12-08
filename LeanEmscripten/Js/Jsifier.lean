@@ -99,7 +99,12 @@ def runJsSymbolsOnly (s : SettingsManager) (srcDir : System.FilePath) : IO JsSym
       if visited.contains cur then continue
       visited := visited.insert cur
       if let some ent := libMap.get? cur then
-        for d in ent.deps do
+        let mut allDeps := ent.deps
+        if s.getBool "SHARED_MEMORY" && s.getBool "PTHREADS" &&
+           (ent.proxy == some "sync" || ent.proxy == some "async") then
+          let retIsPtr := match ent.sig with | some sg => sg.startsWith "p" | none => false
+          allDeps := allDeps.push (if s.getBool "MEMORY64" && retIsPtr then "$proxyToMainThreadPtr" else "$proxyToMainThread")
+        for d in allDeps do
           if libMap.contains d then
             if !visited.contains d then worklist := worklist.push d
           else if !isJsOnlySymbol d then
@@ -223,6 +228,11 @@ def runJsify (s : SettingsManager) (srcDir : System.FilePath) : IO (String × Fo
       let mem64 := s.getBool "MEMORY64"
       let canAddr2Gb := s.getBool "CAN_ADDRESS_2GB"
       let isMainMod := s.getBool "MAIN_MODULE"
+      let isPthreads := s.getBool "PTHREADS"
+      let isSharedMem := s.getBool "SHARED_MEMORY"
+      let needProxy := isSharedMem && isPthreads &&
+        (entry.proxy == some "sync" || entry.proxy == some "async")
+      let curProxyIdx := proxiedFuncs.size
 
       let emitDecl (trimmed : String) : String :=
         -- Compute base declaration (named `targetName`)
@@ -269,14 +279,65 @@ def runJsify (s : SettingsManager) (srcDir : System.FilePath) : IO (String × Fo
               if ret64 && wasmBigInt then s!"BigInt(Asyncify.handleAsync(() => {autoInner}(...args)))"
               else s!"Asyncify.handleAsync(() => {autoInner}(...args))"
             let proxiedGuard :=
-              if s.getBool "PTHREADS" && entry.proxy == some "sync" then
+              if isPthreads && entry.proxy == some "sync" then
                 s!"    if (PThread.currentProxiedOperationCallerThread) return {autoInner}(...args);\n"
               else ""
             innerDecl ++ "\n" ++
               s!"  function {targetName}(...args) \{\n{proxiedGuard}    return {callAsync};\n  }"
           else
             innerCode
-        let emitCore (targetName : String) : String :=
+        let extractJsParamNames (code : String) : Option (Array String) := Id.run do
+          let toks := lexJs code
+          let n := toks.size
+          if n == 0 then return none
+          let mut i : Nat := 0
+          if i < n && (toks[i]!.kind == .kw "async" || toks[i]!.kind == .ident "async") then
+            i := i + 1
+          if i < n && toks[i]!.kind == .kw "function" then
+            i := i + 1
+            if i < n then
+              if let .ident _ := toks[i]!.kind then i := i + 1
+          else if i + 1 < n then
+            match toks[i]!.kind, toks[i + 1]!.kind with
+            | .ident nm, .punct "=>" => return some #[nm]
+            | .ident _, .punct "(" => i := i + 1
+            | _, _ => pure ()
+          if i >= n || toks[i]!.kind != .punct "(" then return none
+          i := i + 1
+          if i < n && toks[i]!.kind == .punct ")" then return some #[]
+          let mut params : Array String := #[]
+          let mut depth : Nat := 0
+          let mut expectName := true
+          let mut idx : Nat := 0
+          while i < n do
+            let k := toks[i]!.kind
+            if depth == 0 && k == .punct ")" then
+              return some params
+            if k == .punct "(" || k == .punct "[" || k == .punct "{" then
+              if depth == 0 && expectName then
+                params := params.push s!"_p{idx}"
+                idx := idx + 1
+                expectName := false
+              depth := depth + 1
+            else if k == .punct ")" || k == .punct "]" || k == .punct "}" then
+              if depth > 0 then depth := depth - 1
+            else if depth == 0 && k == .punct "," then
+              expectName := true
+            else if depth == 0 && k == .punct "..." then
+              return none
+            else if depth == 0 && expectName then
+              match k with
+              | .ident nm =>
+                params := params.push nm
+                idx := idx + 1
+                expectName := false
+              | _ =>
+                params := params.push s!"_p{idx}"
+                idx := idx + 1
+                expectName := false
+            i := i + 1
+          return none
+        let emitCore (targetName : String) : String × Option (Array String) :=
           -- Apply upstream `jsifier.mjs:445-516` `i53abi` / `MEMORY64` BigInt <-> Number ABI wrapper when needed!
           match entry.sig with
           | some sigStr =>
@@ -321,19 +382,51 @@ def runJsify (s : SettingsManager) (srcDir : System.FilePath) : IO (String × Fo
                   if wasmBigInt then s!"    return BigInt({callExpr});"
                   else s!"    var _r = {callExpr}; setTempRet0(Math.floor(_r / 4294967296)); return _r | 0;"
                 else s!"    return {callExpr};"
-              baseDecl ++ "\n" ++
-                s!"  {asyncPfx}function {targetName}({", ".intercalate outerParams.toList}) \{\n{bodyLine}\n  }"
+              (baseDecl ++ "\n" ++
+                s!"  {asyncPfx}function {targetName}({", ".intercalate outerParams.toList}) \{\n{bodyLine}\n  }",
+               some outerParams)
             else
-              mkBase targetName
-          | none => mkBase targetName
-        let finalDecl :=
+              (mkBase targetName, extractJsParamNames trimmed)
+          | none => (mkBase targetName, extractJsParamNames trimmed)
+        let emitUnproxied (targetName : String) : String × Option (Array String) :=
           if asyncifyMode == 1 && entry.asyncMode == some "auto" && !isJsOnlySymbol sym then
-            wrapAutoAsync mangled (emitCore (mangled ++ "__auto"))
+            let (inner, psOpt) := emitCore (targetName ++ "__auto")
+            (wrapAutoAsync targetName inner, psOpt)
           else
-            emitCore mangled
+            emitCore targetName
+        -- Wrap `__proxy: 'sync'|'async'` for PTHREADS & WASM_WORKERS (`jsifier.mjs:769-821`)
+        let finalDecl :=
+          if needProxy then
+            let unproxName := mangled ++ "__unproxied"
+            let (inner, psOpt) := emitUnproxied unproxName
+            let proxyMode : Nat :=
+              if entry.proxy == some "sync" then
+                if entry.isAsync || entry.asyncMode == some "auto" then 2 else 1
+              else 0
+            let retIsPtr := match entry.sig with | some sg => sg.startsWith "p" | none => false
+            let proxyFunc := if mem64 && retIsPtr then "proxyToMainThreadPtr" else "proxyToMainThread"
+            let (paramDecl, proxyTail, fwdArgs) := match psOpt with
+              | some ps =>
+                let pList := ", ".intercalate ps.toList
+                (pList, if ps.isEmpty then "" else ", " ++ pList, pList)
+              | none => ("...args", ", ...args", "...args")
+            inner ++ "\n" ++
+              s!"  function {mangled}({paramDecl}) \{\n    if (ENVIRONMENT_IS_PTHREAD) return {proxyFunc}({curProxyIdx}, 0, {proxyMode}{proxyTail});\n    return {unproxName}({fwdArgs});\n  }"
+          else if isSharedMem && !isPthreads && s.getBool "WASM_WORKERS" && s.getBool "ASSERTIONS" &&
+                  (entry.proxy == some "sync" || entry.proxy == some "async") then
+            let unproxName := mangled ++ "__unproxied"
+            let (inner, psOpt) := emitUnproxied unproxName
+            let (paramDecl, fwdArgs) := match psOpt with
+              | some ps => let pList := ", ".intercalate ps.toList; (pList, pList)
+              | none => ("...args", "...args")
+            inner ++ "\n" ++
+              s!"  function {mangled}({paramDecl}) \{\n    assert(!ENVIRONMENT_IS_WASM_WORKER, \"attempt to call proxied function '{mangled}' from a Wasm Worker (where proxying is not possible)\");\n    return {unproxName}({fwdArgs});\n  }"
+          else
+            (emitUnproxied mangled).1
         addMeta finalDecl
 
       -- Handle string values: alias vs `=expr` vs const string literal vs raw JS snippet
+      let mut didEmitProxy := false
       match entry.val with
       | .str strVal =>
         let isAlias := !entry.isConst && !strVal.startsWith "=" &&
@@ -344,11 +437,16 @@ def runJsify (s : SettingsManager) (srcDir : System.FilePath) : IO (String × Fo
           else
             let targetMangled := mangleCSymbolName strVal
             libraryAliases := libraryAliases.push s!"  var {mangled} = {targetMangled};"
-        else if entry.isConst then
-          libraryItems := libraryItems.push s!"  var {mangled} = {(Lean.Json.str strVal).compress};"
         else if strVal.startsWith "=" then
           let expr := strTrim (strDrop strVal 1)
           libraryAliases := libraryAliases.push s!"  var {mangled} = {expr};"
+        else if entry.isConst then
+          libraryItems := libraryItems.push s!"  var {mangled} = {(Lean.Json.str strVal).compress};"
+        else if strVal.startsWith ";" then
+          let expanded ← processMacros env s strVal s!"<lib:{sym}>"
+          let trimmed := strTrim expanded
+          let suffix := if trimmed.endsWith ";" || trimmed.endsWith "}" then "" else ";"
+          libraryItems := libraryItems.push s!"  var {mangled}{trimmed}{suffix}"
         else
           let expanded ← processMacros env s strVal s!"<lib:{sym}>"
           let trimmed := strTrim expanded
@@ -358,6 +456,7 @@ def runJsify (s : SettingsManager) (srcDir : System.FilePath) : IO (String × Fo
             libraryAliases := libraryAliases.push s!"  var {mangled} = {trimmed};"
           else
             libraryItems := libraryItems.push (emitDecl trimmed)
+            didEmitProxy := needProxy
             if emitTsd then
               libDefs := libDefs.insert mangled (entry.docs, some trimmed)
       | .undef =>
@@ -367,21 +466,10 @@ def runJsify (s : SettingsManager) (srcDir : System.FilePath) : IO (String × Fo
         let expanded ← processMacros env s rawSnippet s!"<lib:{sym}>"
         let trimmed := strTrim expanded
         libraryItems := libraryItems.push (emitDecl trimmed)
+        didEmitProxy := needProxy
         if emitTsd then
           libDefs := libDefs.insert mangled (entry.docs, some trimmed)
-      if let some psVal := entry.postset then
-        let psStr ← match psVal with
-          | .closure .. | .native .. => do
-            let res ← callJsVal env psVal .undef #[]
-            match res with
-            | .undef | .null => pure ""
-            | other => env.toJsString other
-          | other => env.toJsString other
-        if !psStr.isEmpty then
-          let psExp ← processMacros env s psStr s!"<postset:{sym}>"
-          if !psExp.isEmpty then
-            postSets := postSets.push ("  " ++ psExp)
-      if entry.proxy.isSome && s.getBool "PTHREADS" then
+      if didEmitProxy then
         proxiedFuncs := proxiedFuncs.push mangled
     else
       if visiting.contains sym then continue
@@ -409,6 +497,13 @@ def runJsify (s : SettingsManager) (srcDir : System.FilePath) : IO (String × Fo
       visiting := visiting.insert sym
       stack := stack.push (sym, true)
       let mut deps : Array String := entry.deps
+      -- Pull in `$proxyToMainThread` / `$proxyToMainThreadPtr` for proxied pthread library functions
+      if s.getBool "SHARED_MEMORY" && s.getBool "PTHREADS" &&
+         (entry.proxy == some "sync" || entry.proxy == some "async") then
+        let retIsPtr := match entry.sig with | some sg => sg.startsWith "p" | none => false
+        deps := deps.push (if s.getBool "MEMORY64" && retIsPtr then "$proxyToMainThreadPtr" else "$proxyToMainThread")
+      if s.getInt "ASYNCIFY" == 1 && entry.asyncMode == some "auto" && !isJsOnlySymbol sym then
+        deps := deps.push "$Asyncify"
       -- Add i53abi / MEMORY64 conversion helpers as dependencies if this symbol's sig needs them
       if !isJsOnlySymbol sym then
         if let some sigStr := entry.sig then
@@ -434,6 +529,8 @@ def runJsify (s : SettingsManager) (srcDir : System.FilePath) : IO (String × Fo
         let rawSnip ← env.stringifyWithFunctions entry.val
         let impDeps := calcImplicitDeps rawSnip libMap sym
         deps := deps ++ impDeps
+      -- Evaluate and push `__postset` in PRE-ORDER (matching `jsifier.mjs:965-975`), so parent
+      -- postsets (e.g. `$FS__postset`: `FS.staticInit()`) run before child postsets (e.g. `$NODERAWFS__postset`)!
       if let some psVal := entry.postset then
         let psSnip ← match psVal with
           | .closure .. | .native .. => do
@@ -441,7 +538,10 @@ def runJsify (s : SettingsManager) (srcDir : System.FilePath) : IO (String × Fo
             match res with | .undef | .null => pure "" | other => env.toJsString other
           | other => env.toJsString other
         if !psSnip.isEmpty then
-          deps := deps ++ calcImplicitDeps psSnip libMap sym
+          let psExp ← processMacros env s psSnip s!"<postset:{sym}>"
+          if !psExp.isEmpty then
+            postSets := postSets.push ("  " ++ psExp ++ ";")
+            deps := deps ++ calcImplicitDeps psExp libMap sym
       for d in deps.reverse do
         if !emitted.contains d && !visiting.contains d && libMap.contains d then
           stack := stack.push (d, false)

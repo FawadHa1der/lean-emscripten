@@ -211,10 +211,12 @@ def getUsableSystemLibraries (s : SettingsManager) : Std.HashMap String SysLibSp
           "system/lib/pthread/proxying.c", "system/lib/pthread/proxying_legacy.c",
           "system/lib/pthread/thread_mailbox.c", "system/lib/pthread/pthread_create.c",
           "system/lib/pthread/pthread_kill.c", "system/lib/pthread/emscripten_thread_init.c",
-          "system/lib/pthread/emscripten_yield.c", "system/lib/pthread/thread_profiler.c",
-          "system/lib/pthread/emscripten_get_next_tid.c", "system/lib/pthread/emscripten_thread_state.S",
-          "system/lib/pthread/emscripten_thread_primitives.c", "system/lib/pthread/emscripten_futex_wait.c",
-          "system/lib/pthread/emscripten_futex_wake.c", "system/lib/pthread/emscripten_atomic_wait_suspending.c"
+          "system/lib/pthread/emscripten_yield.c", "system/lib/pthread/thread_profiler.c"
+        ] else if s.getBool "SHARED_MEMORY" then #[
+          "system/lib/libc/emscripten_yield_stub.c",
+          "system/lib/libc/musl/src/thread/__lock.c",
+          "system/lib/libc/musl/src/thread/__wait.c",
+          "system/lib/libc/musl/src/thread/lock_ptc.c"
         ] else #[
           "system/lib/libc/emscripten_yield_stub.c",
           "system/lib/pthread/library_pthread_stub.c", "system/lib/pthread/pthread_self_stub.c",
@@ -225,7 +227,14 @@ def getUsableSystemLibraries (s : SettingsManager) : Std.HashMap String SysLibSp
           "system/lib/libc/musl/src/thread/call_once.c",
           "system/lib/libc/musl/src/thread/sem_destroy.c",
           "system/lib/libc/musl/src/thread/sem_init.c"
-        ]) ++ (if s.getBool "MAIN_MODULE" || s.getBool "SIDE_MODULE" then #["system/lib/libc/dynlink.c"] else #[]),
+        ]) ++ (if s.getBool "PTHREADS" || s.getBool "SHARED_MEMORY" then #[
+          "system/lib/pthread/emscripten_get_next_tid.c",
+          "system/lib/pthread/emscripten_thread_state.S",
+          "system/lib/pthread/emscripten_thread_primitives.c",
+          "system/lib/pthread/emscripten_futex_wait.c",
+          "system/lib/pthread/emscripten_futex_wake.c",
+          "system/lib/pthread/emscripten_atomic_wait_suspending.c"
+        ] else #[]) ++ (if s.getBool "MAIN_MODULE" || s.getBool "SIDE_MODULE" then #["system/lib/libc/dynlink.c"] else #[]),
       excludes := #[
         "memcpy.c", "memset.c", "memmove.c", "getaddrinfo.c", "getnameinfo.c",
         "res_query.c", "res_querydomain.c", "proto.c", "syscall.c", "popen.c", "pclose.c",
@@ -250,8 +259,16 @@ def getUsableSystemLibraries (s : SettingsManager) : Std.HashMap String SysLibSp
       extraCflags := #["-DEMSCRIPTEN_PRINTF_LONG_DOUBLE"] ++ muslFlags ++ mtFlags ++ asanFlags ++ dbgFlags },
     -- 9. libwasm_workers: [-debug][-mt]
     { name := "libwasm_workers", fileName := s!"libwasm_workers{dbgSuf}{if s.getBool "PTHREADS" then "-mt" else ""}.a",
-      wholeArchive := true, includes := muslIncludes,
-      srcDirs := #["system/lib/wasm_worker"], extraCflags := muslFlags ++ dbgFlags },
+      wholeArchive := true, includes := muslIncludes ++ #["system/lib/libc"],
+      srcFiles := #[
+        "system/lib/wasm_worker/library_wasm_worker.c",
+        "system/lib/wasm_worker/wasm_worker_initialize.S",
+        "system/lib/wasm_worker/audio_worklet.c"
+      ],
+      extraCflags := muslFlags ++ #[
+        "-matomics", "-mbulk-memory", "-D__EMSCRIPTEN_WASM_WORKERS__=1",
+        "-Wno-c23-extensions", "-Wno-tautological-pointer-compare"
+      ] ++ (if s.getBool "PTHREADS" then #["-pthread"] else #[]) ++ dbgFlags },
     -- 10. libsockets: [-mt|-ww]
     { name := "libsockets", fileName := s!"libsockets{mtSuf}.a",
       includes := muslIncludes, srcDirs := #["system/lib/sockets"], extraCflags := muslFlags ++ mtFlags },
@@ -264,7 +281,9 @@ def getUsableSystemLibraries (s : SettingsManager) : Std.HashMap String SysLibSp
     { name := "crt1_reactor", fileName := "crt1_reactor.o", ext := ".o", forceObjectFiles := true,
       srcFiles := #["system/lib/libc/crt1_reactor.c"] },
     { name := "crt1_proxy_main", fileName := "crt1_proxy_main.o", ext := ".o", forceObjectFiles := true,
-      srcFiles := #["system/lib/libc/crt1_proxy_main.c"] },
+      includes := muslIncludes ++ #["system/lib/libc"],
+      srcFiles := #["system/lib/libc/crt1_proxy_main.c"],
+      extraCflags := muslFlags ++ #["-pthread"] },
     { name := "crtbegin-mt", fileName := "crtbegin-mt.o", ext := ".o", forceObjectFiles := true,
       includes := muslIncludes ++ #["system/lib/libc"],
       srcFiles := #["system/lib/pthread/emscripten_tls_init.c"],
@@ -336,47 +355,95 @@ def getUsableSystemLibraries (s : SettingsManager) : Std.HashMap String SysLibSp
     -- 22. libGL
     { name := "libGL", fileName := s!"libGL{glSuf}.a",
       srcFiles := #["system/lib/gl/gl.c", "system/lib/gl/webgl1.c", "system/lib/gl/libprocaddr.c", "system/lib/gl/webgl2.c"],
-      extraCflags := #["-Oz"] ++ mtFlags },
+      extraCflags := #["-Oz", s!"-DMAX_WEBGL_VERSION={if s.getInt "MAX_WEBGL_VERSION" >= 2 then 2 else 1}"] ++
+        (if s.getBool "LEGACY_GL_EMULATION" then #["-DLEGACY_GL_EMULATION=1"] else #[]) ++
+        (if s.getBool "OFFSCREEN_FRAMEBUFFER" then #["-D__EMSCRIPTEN_OFFSCREEN_FRAMEBUFFER__"] else #[]) ++
+        (if s.getBool "FULL_ES3" then #["-D__EMSCRIPTEN_FULL_ES3__"] else #[]) ++
+        (if s.getBool "GL_ENABLE_GET_PROC_ADDRESS" then #["-DGL_ENABLE_GET_PROC_ADDRESS=1"] else #[]) ++
+        mtFlags },
     -- 23. libembind
     { name := "libembind", fileName := s!"libembind{mtSuf}{if s.getBool "USE_RTTI" then "-rtti" else ""}.a",
       neverForce := true, isCxx := true, srcDirs := #["system/lib/embind"],
       extraCflags := #["-std=c++20"] ++ mtFlags },
     -- 24. libfetch
     { name := "libfetch", fileName := s!"libfetch{mtSuf}.a",
-      neverForce := true, srcDirs := #["system/lib/fetch"], extraCflags := mtFlags },
+      neverForce := true, includes := #["system/lib/libc"],
+      srcFiles := #["system/lib/fetch/emscripten_fetch.c"], extraCflags := mtFlags },
     -- 25. libstb_image
     { name := "libstb_image", fileName := "libstb_image.a",
-      neverForce := true, srcDirs := #["system/lib/stb_image"] },
-    -- 26..28. libwasmfs family
+      neverForce := true, includes := #["third_party"],
+      srcFiles := #["system/lib/stb_image.c"] },
+    -- 26..28. libwasmfs family (exact tools/system_libs.py:2073-2155)
     { name := "libwasmfs", fileName := s!"libwasmfs{mtSuf}{asanSuf}{dbgSuf}{if s.getBool "CASE_INSENSITIVE_FS" then "-icase" else ""}.a",
-      isCxx := true, srcDirs := #["system/lib/wasmfs"], extraCflags := mtFlags ++ asanFlags ++ dbgFlags },
+      isCxx := true, includes := #["system/lib/wasmfs", "system/lib/pthread"],
+      srcFiles := #[
+        "system/lib/wasmfs/backends/fetch_backend.cpp",
+        "system/lib/wasmfs/backends/ignore_case_backend.cpp",
+        "system/lib/wasmfs/backends/js_file_backend.cpp",
+        "system/lib/wasmfs/backends/memory_backend.cpp",
+        "system/lib/wasmfs/backends/node_backend.cpp",
+        "system/lib/wasmfs/backends/opfs_backend.cpp",
+        "system/lib/wasmfs/file.cpp",
+        "system/lib/wasmfs/file_table.cpp",
+        "system/lib/wasmfs/js_api.cpp",
+        "system/lib/wasmfs/emscripten.cpp",
+        "system/lib/wasmfs/paths.cpp",
+        "system/lib/wasmfs/special_files.cpp",
+        "system/lib/wasmfs/support.cpp",
+        "system/lib/wasmfs/syscalls.cpp",
+        "system/lib/wasmfs/wasmfs.cpp"
+      ],
+      extraCflags := #["-fno-exceptions", "-std=c++17"] ++ mtFlags ++ asanFlags ++ dbgFlags ++
+        (if s.getBool "CASE_INSENSITIVE_FS" then #["-DWASMFS_CASE_INSENSITIVE"] else #[]) },
     { name := "libwasmfs_no_fs", fileName := "libwasmfs_no_fs.a",
-      isCxx := true, srcFiles := #["system/lib/wasmfs/no_fs.cpp"] },
+      isCxx := false, srcFiles := #["system/lib/wasmfs/no_fs.c"] },
     { name := "libwasmfs_noderawfs", fileName := "libwasmfs_noderawfs.a",
-      isCxx := true, srcFiles := #["system/lib/wasmfs/noderawfs_root.cpp"] },
+      isCxx := true, includes := #["system/lib/wasmfs"],
+      srcFiles := #["system/lib/wasmfs/backends/noderawfs_root.cpp"],
+      extraCflags := #["-fno-exceptions", "-std=c++17"] },
     -- 29. libhtml5
     { name := "libhtml5", fileName := "libhtml5.a",
       includes := #["system/lib/libc"], srcDirs := #["system/lib/html5"],
       extraCflags := #["-Oz"] },
-    -- 30..35. Sanitizer libraries
+    -- 30..35. Sanitizer libraries (exact tools/system_libs.py:2168-2232)
     { name := "libclang_rt.ubsan_minimal", fileName := s!"libclang_rt.ubsan_minimal{mtSuf}.a",
       neverForce := true, forceObjectFiles := true, isCxx := true,
-      srcDirs := #["system/lib/compiler-rt/lib/ubsan_minimal"], extraCflags := mtFlags },
+      includes := #["system/lib/compiler-rt/lib"],
+      srcFiles := #["system/lib/compiler-rt/lib/ubsan_minimal/ubsan_minimal_handlers.cpp"],
+      extraCflags := #["-fno-builtin", "-fno-exceptions"] ++ mtFlags },
     { name := "libclang_rt.sanitizer_common", fileName := s!"libclang_rt.sanitizer_common{mtSuf}.a",
       neverForce := true, forceObjectFiles := true, isCxx := true,
-      srcDirs := #["system/lib/compiler-rt/lib/sanitizer_common"], extraCflags := mtFlags },
+      includes := #["system/lib/compiler-rt/lib", "system/lib/libc"],
+      srcDirs := #["system/lib/compiler-rt/lib/sanitizer_common"],
+      excludes := #["sanitizer_common_nolibc.cpp"],
+      extraCflags := #["-fno-builtin", "-fno-exceptions", "-D_LARGEFILE64_SOURCE", "-Wno-format"] ++ mtFlags },
     { name := "libclang_rt.ubsan", fileName := s!"libclang_rt.ubsan{mtSuf}.a",
       neverForce := true, forceObjectFiles := true, isCxx := true,
-      srcDirs := #["system/lib/compiler-rt/lib/ubsan"], extraCflags := mtFlags },
+      includes := #["system/lib/compiler-rt/lib", "system/lib/libc"],
+      srcDirs := #["system/lib/compiler-rt/lib/ubsan"],
+      excludes := #["ubsan_diag_standalone.cpp"],
+      extraCflags := #["-fno-builtin", "-fno-exceptions", "-DUBSAN_CAN_USE_CXXABI"] ++ mtFlags },
     { name := "libclang_rt.lsan_common", fileName := s!"libclang_rt.lsan_common{mtSuf}.a",
       neverForce := true, forceObjectFiles := true, isCxx := true,
-      srcDirs := #["system/lib/compiler-rt/lib/lsan"], extraCflags := mtFlags },
+      includes := #["system/lib/compiler-rt/lib", "system/lib/libc"],
+      srcFiles := #[
+        "system/lib/compiler-rt/lib/lsan/lsan_common.cpp",
+        "system/lib/compiler-rt/lib/lsan/lsan_common_emscripten.cpp",
+        "system/lib/compiler-rt/lib/lsan/lsan_common_linux.cpp",
+        "system/lib/compiler-rt/lib/lsan/lsan_common_mac.cpp"
+      ],
+      extraCflags := #["-fno-builtin", "-fno-exceptions"] ++ mtFlags },
     { name := "libclang_rt.lsan", fileName := s!"libclang_rt.lsan{mtSuf}.a",
       neverForce := true, forceObjectFiles := true, isCxx := true,
-      srcDirs := #["system/lib/compiler-rt/lib/lsan"], extraCflags := mtFlags },
+      includes := #["system/lib/compiler-rt/lib", "system/lib/libc"],
+      srcDirs := #["system/lib/compiler-rt/lib/lsan"],
+      excludes := #["lsan_common.cpp", "lsan_common_mac.cpp", "lsan_common_linux.cpp", "lsan_common_emscripten.cpp"],
+      extraCflags := #["-fno-builtin", "-fno-exceptions"] ++ mtFlags },
     { name := "libclang_rt.asan", fileName := s!"libclang_rt.asan{mtSuf}.a",
       neverForce := true, forceObjectFiles := true, isCxx := true,
-      srcDirs := #["system/lib/compiler-rt/lib/asan"], extraCflags := mtFlags },
+      includes := #["system/lib/compiler-rt/lib", "system/lib/libc"],
+      srcDirs := #["system/lib/compiler-rt/lib/asan"],
+      extraCflags := #["-fno-builtin", "-fno-exceptions"] ++ mtFlags },
     -- 36. libstandalonewasm
     { name := "libstandalonewasm", fileName := s!"libstandalonewasm{saSuf}.a",
       forceObjectFiles := true, includes := muslIncludes ++ #["system/lib/libc"],
@@ -606,7 +673,11 @@ def calculateSystemLibs (cfg : Config) (cache : Cache) (s : SettingsManager) (op
       selected := addLib "libsockets" false selected
     if s.getBool "WASM_WORKERS" && !s.getBool "SINGLE_FILE" && !s.getBool "MAIN_MODULE" then
       selected := addLib "libwasm_workers" true selected
+    if s.getBool "FETCH" then
+      selected := addLib "libfetch" false selected
     if s.getBool "WASMFS" then
+      if s.getBool "NODERAWFS" then
+        selected := addLib "libwasmfs_noderawfs" true selected
       if !s.getBool "FORCE_FILESYSTEM" then
         selected := addLib "libwasmfs_no_fs" false selected
       selected := addLib "libwasmfs" false selected

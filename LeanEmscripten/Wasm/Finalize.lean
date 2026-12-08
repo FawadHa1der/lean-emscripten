@@ -322,35 +322,78 @@ def injectStackOverflowCheck (m : WasmModule) : WasmModule := Id.run do
     | some e => if e.kind == .global then some e.index else none
     | none =>
       let ns := parseNameSection m
-      ns.globalNames.toList.find? (fun p => p.2 == "__stack_pointer") |>.map (·.1)
+      match ns.globalNames.toList.find? (fun p => p.2 == "__stack_pointer") with
+      | some p => some p.1
+      | none =>
+        -- Fallback: global 0 is LLVM's standard `__stack_pointer` if mutable i32/i64
+        if m.numImportedGlobals == 0 then
+          match m.globals[0]? with
+          | some g => if g.mutable && (g.valType == .i32 || g.valType == .i64) then some 0 else none
+          | none => none
+        else none
   let some spIdx := spIdxOpt | return m
-  let checkFnOpt : Option Nat :=
-    match m.getExport? "__emscripten_stack_check" with
-    | some e => if e.kind == .func then some e.index else none
-    | none =>
-      match m.getExport? "_emscripten_stack_get_end" with
-      | some _ => none
-      | none => none
-  -- If an explicit `__emscripten_stack_check` exists, invoke it after `global.set __stack_pointer`.
-  -- Otherwise check `sp > 0` (non-underflow) directly inline!
-  let newCodes := m.codes.map fun body => Id.run do
+  let isMem64 := m.memories.any (·.is64) || m.imports.any fun imp =>
+    match imp.desc with | .memory mt => mt.is64 | _ => false
+  let ptrTy : ValType := if isMem64 then .i64 else .i32
+  let zeroConst : Instr := if isMem64 then .i64Const 0 else .i32Const 0
+  let neOp : Instr := .simple (if isMem64 then 0x52 else 0x47)   -- ne
+  let ltUOp : Instr := .simple (if isMem64 then 0x54 else 0x49)  -- lt_u
+  let gtUOp : Instr := .simple (if isMem64 then 0x56 else 0x4b)  -- gt_u
+  let geUOp : Instr := .simple (if isMem64 then 0x5a else 0x4f)  -- ge_u
+
+  -- Add mutable `__stack_max` and `__stack_min` globals (initialized to 0 = unchecked until `__set_stack_limits` is called)
+  let stackMaxG := m.numImportedGlobals + m.globals.size
+  let stackMinG := stackMaxG + 1
+  let mut mod := {
+    m with
+    globals := m.globals
+      |>.push { valType := ptrTy, mutable := true, init := #[zeroConst, .simple 0x0b] }
+      |>.push { valType := ptrTy, mutable := true, init := #[zeroConst, .simple 0x0b] }
+  }
+
+  -- Instrument every `global.set __stack_pointer` in existing defined functions
+  let newCodes := mod.codes.map fun body => Id.run do
     let mut out : Array Instr := Array.mkEmpty body.instrs.size
     for ins in body.instrs do
       out := out.push ins
       if let .globalSet gidx := ins then
         if gidx == spIdx then
-          match checkFnOpt with
-          | some chk => out := out.push (.call chk)
-          | none =>
-            -- Guard against stack wrapping negative (underflow past 0)
-            out := out.push (.globalGet spIdx)
-              |>.push (.i32Const 0)
-              |>.push (.simple 0x48) -- i32.lt_s
+          -- if (stackMax != 0) { if (sp > stackMax || sp < stackMin) unreachable; }
+          out := out
+            |>.push (.globalGet stackMaxG) |>.push zeroConst |>.push neOp
+            |>.push (.«if» .empty)
+              |>.push (.globalGet spIdx) |>.push (.globalGet stackMaxG) |>.push gtUOp
+              |>.push (.globalGet spIdx) |>.push (.globalGet stackMinG) |>.push ltUOp
+              |>.push (.simple 0x72) -- i32.or
               |>.push (.«if» .empty)
-              |>.push (.simple 0x00) -- unreachable
-              |>.push (.simple 0x0b) -- end
+                |>.push (.simple 0x00) -- unreachable
+              |>.push (.simple 0x0b)
+            |>.push (.simple 0x0b)
     return { body with instrs := out }
-  return { m with codes := newCodes }
+  mod := { mod with codes := newCodes }
+
+  -- Emit & export `__set_stack_limits(a : ptrTy, b : ptrTy)` (storing max -> stackMaxG, min -> stackMinG)
+  if (mod.getExport? "__set_stack_limits").isNone then
+    let (mod1, setLimTidx) := mod.internFuncType { params := #[ptrTy, ptrTy], results := #[] }
+    let setLimFidx := mod1.numImportedFuncs + mod1.funcTypes.size
+    let setLimInstrs : Array Instr := #[
+      .localGet 0, .localGet 1, geUOp,
+      .«if» .empty,
+        .localGet 0, .globalSet stackMaxG,
+        .localGet 1, .globalSet stackMinG,
+      .simple 0x05, -- else
+        .localGet 1, .globalSet stackMaxG,
+        .localGet 0, .globalSet stackMinG,
+      .simple 0x0b,
+      .simple 0x0b
+    ]
+    mod := {
+      mod1 with
+      funcTypes := mod1.funcTypes.push setLimTidx
+      codes := mod1.codes.push { locals := #[], instrs := setLimInstrs }
+      exports := mod1.exports.push { name := "__set_stack_limits", kind := .func, index := setLimFidx }
+    }
+  return mod
 
 /--
 Pure Lean replacement for `wasm-emscripten-finalize`.

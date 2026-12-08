@@ -105,10 +105,67 @@ def phaseLinkerSetup (s : SettingsManager) (fm : FeatureMatrix) (opts : EmccOpti
       "$CMD_LOAD", "$CMD_LOADED", "$CMD_CALL_HANDLER", "$CMD_RUN", "$CMD_CHECK_MAILBOX"
     ]
     cur := cur.setRaw "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE" (.list (dedupPreserveOrder ptLibDeps))
+    if cur.getBool "PROXY_TO_PTHREAD" then
+      cur := cur.setRaw "PTHREAD_POOL_SIZE_STRICT" (.int 0)
+      cur := cur.setRaw "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE"
+        (.list (dedupPreserveOrder (cur.getList "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE" |>.push "$runtimeKeepalivePush")))
+      cur := cur.setRaw "REQUIRED_EXPORTS"
+        (.list (dedupPreserveOrder (cur.getList "REQUIRED_EXPORTS" |>.push "_emscripten_proxy_main")))
+  if cur.getBool "AUDIO_WORKLET" then
+    cur := cur.setRaw "WASM_WORKERS" (.int 1)
+    cur := cur.setRaw "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE"
+      (.list (dedupPreserveOrder (cur.getList "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE" ++ #["$getWasmTableEntry", "$STACK_ALIGN"])))
   if cur.getBool "WASM_WORKERS" then
     cur := cur.setRaw "SHARED_MEMORY" (.int 1)
+    cur := cur.setRaw "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE"
+      (.list (dedupPreserveOrder (cur.getList "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE" |>.push "$_wasmWorkerInitializeRuntime")))
+    cur := cur.setRaw "REQUIRED_EXPORTS"
+      (.list (dedupPreserveOrder (cur.getList "REQUIRED_EXPORTS" |>.push "_emscripten_wasm_worker_initialize")))
   if cur.getBool "SHARED_MEMORY" then
     cur := cur.setRaw "IMPORTED_MEMORY" (.int 1)
+
+  -- WASMFS setup (tools/link.py:1426-1460, 1772-1774)
+  if cur.getBool "WASMFS" then
+    cur := cur.setRaw "FILESYSTEM" (.int 1)
+    cur := cur.setRaw "SYSCALLS_REQUIRE_FILESYSTEM" (.int 0)
+    cur := cur.setRaw "LINK_AS_CXX" (.int 1)
+    if cur.getBool "ASSERTIONS" then
+      cur := cur.setRaw "REQUIRED_EXPORTS"
+        (.list (dedupPreserveOrder (cur.getList "REQUIRED_EXPORTS" |>.push "wasmfs_flush")))
+    if cur.getBool "FORCE_FILESYSTEM" || cur.getBool "INCLUDE_FULL_LIBRARY" then
+      let wfsExps := #[
+        "emscripten_builtin_memalign", "wasmfs_create_file", "wasmfs_unmount",
+        "_wasmfs_mount", "_wasmfs_read_file", "_wasmfs_write_file", "_wasmfs_open",
+        "_wasmfs_close", "_wasmfs_write", "_wasmfs_pwrite", "_wasmfs_rename",
+        "_wasmfs_mkdir", "_wasmfs_unlink", "_wasmfs_chdir", "_wasmfs_mknod"
+      ]
+      cur := cur.setRaw "REQUIRED_EXPORTS"
+        (.list (dedupPreserveOrder (cur.getList "REQUIRED_EXPORTS" ++ wfsExps)))
+
+  -- Sanitizers (`-fsanitize=address`, `-fsanitize=undefined`, `-fsanitize=leak`: tools/link.py:640-738)
+  if !opts.sanitize.isEmpty then
+    let hasAsan := opts.sanitize.contains "address"
+    let hasLsan := opts.sanitize.contains "leak"
+    let hasUbsan := opts.sanitize.toList.any fun x => x != "address" && x != "leak"
+    if hasUbsan then
+      cur := cur.setRaw "UBSAN_RUNTIME" (.int (if opts.sanitizeMinimalRuntime then 1 else 2))
+    if hasLsan then
+      cur := cur.setRaw "USE_LSAN" (.int 1)
+      if !cur.userSettings.contains "EXIT_RUNTIME" then
+        cur := cur.setRaw "EXIT_RUNTIME" (.int 1)
+    if hasAsan then
+      cur := cur.setRaw "USE_ASAN" (.int 1)
+      cur := cur.setRaw "CHECK_NULL_WRITES" (.int 0)
+      cur := cur.setRaw "STACK_FIRST" (.int 0)
+      if !cur.userSettings.contains "EXIT_RUNTIME" then
+        cur := cur.setRaw "EXIT_RUNTIME" (.int 1)
+      if cur.getInt "UBSAN_RUNTIME" == 0 then
+        cur := cur.setRaw "UBSAN_RUNTIME" (.int 2)
+      cur := cur.setRaw "REQUIRED_EXPORTS"
+        (.list (dedupPreserveOrder (cur.getList "REQUIRED_EXPORTS" ++ #["__asan_loadN", "__asan_storeN", "__lsan_disable", "__lsan_enable"])))
+    else if hasLsan then
+      cur := cur.setRaw "REQUIRED_EXPORTS"
+        (.list (dedupPreserveOrder (cur.getList "REQUIRED_EXPORTS" ++ #["__lsan_disable", "__lsan_enable"])))
 
   -- EXIT_RUNTIME calls `___funcs_on_exit()` in `exitRuntime()` (`src/preamble.js`)
   if cur.getBool "EXIT_RUNTIME" then
@@ -160,6 +217,47 @@ def phaseLinkerSetup (s : SettingsManager) (fm : FeatureMatrix) (opts : EmccOpti
     cur := cur.setRaw "WASM_BIGINT" (.int 0)
     cur := cur.setRaw "IMPORTED_MEMORY" (.int 0)
 
+  -- SUPPORT_BIG_ENDIAN pulls in liblittle_endian_heap.js helpers (`tools/link.py:1348-1380`)
+  if cur.getBool "SUPPORT_BIG_ENDIAN" then
+    let leSyms := #[
+      "$LE_HEAP_STORE_U16", "$LE_HEAP_STORE_I16", "$LE_HEAP_STORE_U32", "$LE_HEAP_STORE_I32",
+      "$LE_HEAP_STORE_U64", "$LE_HEAP_STORE_I64", "$LE_HEAP_STORE_F32", "$LE_HEAP_STORE_F64",
+      "$LE_HEAP_LOAD_U16", "$LE_HEAP_LOAD_I16", "$LE_HEAP_LOAD_U32", "$LE_HEAP_LOAD_I32",
+      "$LE_HEAP_LOAD_U64", "$LE_HEAP_LOAD_I64", "$LE_HEAP_LOAD_F32", "$LE_HEAP_LOAD_F64",
+      "$LE_ATOMICS_NATIVE_BYTE_ORDER", "$LE_ATOMICS_ADD", "$LE_ATOMICS_AND",
+      "$LE_ATOMICS_COMPAREEXCHANGE", "$LE_ATOMICS_EXCHANGE", "$LE_ATOMICS_ISLOCKFREE",
+      "$LE_ATOMICS_LOAD", "$LE_ATOMICS_NOTIFY", "$LE_ATOMICS_OR", "$LE_ATOMICS_STORE",
+      "$LE_ATOMICS_SUB", "$LE_ATOMICS_WAIT", "$LE_ATOMICS_WAITASYNC", "$LE_ATOMICS_XOR"
+    ]
+    cur := cur.setRaw "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE"
+      (.list (dedupPreserveOrder (cur.getList "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE" ++ leSyms)))
+
+  if !cur.getBool "PURE_WASI" && !opts.nostdlib && !opts.nodefaultlibs &&
+     !cur.userSettings.contains "STACK_OVERFLOW_CHECK" then
+    let effChk := max (cur.getInt "ASSERTIONS") (cur.getInt "STACK_OVERFLOW_CHECK")
+    if effChk > 0 then
+      cur := cur.setRaw "STACK_OVERFLOW_CHECK" (.int effChk)
+
+  if cur.getBool "RUNTIME_DEBUG" || cur.getBool "ASSERTIONS" || cur.getBool "STACK_OVERFLOW_CHECK" ||
+     cur.getBool "PTHREADS_PROFILING" || cur.getBool "GL_ASSERTIONS" then
+    cur := cur.setRaw "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE"
+      (.list (dedupPreserveOrder (cur.getList "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE" |>.push "$ptrToString")))
+
+  if cur.getBool "STACK_OVERFLOW_CHECK" then
+    let stackExps := #[
+      "emscripten_stack_get_end", "emscripten_stack_get_free",
+      "emscripten_stack_get_base", "emscripten_stack_get_current", "emscripten_stack_init"
+    ]
+    cur := cur.setRaw "REQUIRED_EXPORTS"
+      (.list (dedupPreserveOrder (cur.getList "REQUIRED_EXPORTS" ++ stackExps)))
+  if cur.getInt "STACK_OVERFLOW_CHECK" >= 2 then
+    cur := cur.setRaw "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE"
+      (.list (dedupPreserveOrder (cur.getList "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE" |>.push "$setStackLimits")))
+
+  if cur.getBool "STB_IMAGE" then
+    cur := cur.setRaw "EXPORTED_FUNCTIONS"
+      (.list (dedupPreserveOrder (cur.getList "EXPORTED_FUNCTIONS" ++ #["_stbi_load", "_stbi_load_from_memory", "_stbi_image_free"])))
+
   -- SINGLE_FILE without binary encoding needs $base64Decode
   if cur.getBool "SINGLE_FILE" && cur.getBool "WASM" && !cur.getBool "SINGLE_FILE_BINARY_ENCODE" then
     cur := cur.setRaw "SUPPORT_BASE64_EMBEDDING" (.int 1)
@@ -168,12 +266,32 @@ def phaseLinkerSetup (s : SettingsManager) (fm : FeatureMatrix) (opts : EmccOpti
 
   -- Memory page alignment (64KB); default INITIAL_MEMORY = -1 -> 16MB (link.py:515)
   let rawInitMem := cur.getInt "INITIAL_MEMORY"
-  let effInitMem := if rawInitMem <= 0 then 16777216 else alignMemory rawInitMem.toNat 65536
+  let mut effInitMem := if rawInitMem <= 0 then 16777216 else alignMemory rawInitMem.toNat 65536
+  if (cur.getBool "USE_ASAN" || cur.getBool "USE_LSAN") && !cur.getBool "ALLOW_MEMORY_GROWTH" then
+    let extra := 50 * 1024 * 1024 + (if cur.getBool "PTHREADS" then 50 * 1024 * 1024 else 0)
+    effInitMem := alignMemory (effInitMem + extra) 65536
   cur := cur.setRaw "INITIAL_MEMORY" (.int (Int.ofNat (max effInitMem 65536)))
   if cur.getBool "ALLOW_MEMORY_GROWTH" || cur.getBool "SHARED_MEMORY" then
     let maxMem := cur.getInt "MAXIMUM_MEMORY"
     if maxMem <= 0 then
       cur := cur.setRaw "MAXIMUM_MEMORY" (.int 2147483648)
+  -- ASan shadow region at address 0: GLOBAL_BASE = shadow_size = total_mem / 8 (tools/link.py:699-733)
+  if cur.getBool "USE_ASAN" then
+    let allowGrow := cur.getBool "ALLOW_MEMORY_GROWTH"
+    let userMem : Nat :=
+      if !allowGrow then effInitMem
+      else
+        let mm := cur.getInt "MAXIMUM_MEMORY"
+        if mm > 0 then mm.toNat else 2147483648
+    let totalMem := alignMemory ((userMem * 8 + 6) / 7) 65536
+    let shadowSize := totalMem / 8
+    cur := cur.setRaw "GLOBAL_BASE" (.int (Int.ofNat shadowSize))
+    let asanInitMem :=
+      if allowGrow then effInitMem + alignMemory shadowSize 65536
+      else totalMem
+    cur := cur.setRaw "INITIAL_MEMORY" (.int (Int.ofNat (max asanInitMem 65536)))
+    if cur.getInt "MAXIMUM_MEMORY" > 0 && cur.getInt "MAXIMUM_MEMORY" < Int.ofNat asanInitMem then
+      cur := cur.setRaw "MAXIMUM_MEMORY" (.int (Int.ofNat (alignMemory asanInitMem 65536)))
 
   -- Pre/post JS files from CLI
   if !opts.preJs.isEmpty then
