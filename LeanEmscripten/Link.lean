@@ -482,7 +482,14 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
           mapLines := mapLines.push s!"{newMod}:{oldMod}"
         IO.FS.writeFile minMapFile ("\n".intercalate mapLines.toList ++ (if mapLines.isEmpty then "" else "\n"))
 
-    if (optLevel >= 2 || shrinkLevel >= 1) && debugLevel == 0 && !opts.noMinify then
+    let closureLevel := s.getInt "USE_CLOSURE_COMPILER"
+    if closureLevel >= 1 then
+      jsCode := Js.runClosureOptimize jsCode (closureLevel >= 2)
+      jsCode := Js.minifyJsWhitespace jsCode
+    else if (optLevel >= 2 || shrinkLevel >= 1) && debugLevel == 0 && !opts.noMinify then
+      jsCode := Js.simplifyJsAst jsCode false
+      if optLevel >= 3 || shrinkLevel >= 1 then
+        jsCode := Js.minifyJsLocals jsCode {} true
       jsCode := Js.minifyJsWhitespace jsCode
     IO.FS.writeFile jsPath jsCode
 

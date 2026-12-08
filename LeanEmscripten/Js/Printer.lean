@@ -37,8 +37,8 @@ partial def printExpr (e : JsExpr) (minify : Bool := false) : String :=
   match e with
   | .num _ raw => raw
   | .str s => quoteJsStr s
-  | .bool true => "true"
-  | .bool false => "false"
+  | .bool true => if minify then "!0" else "true"
+  | .bool false => if minify then "!1" else "false"
   | .null => "null"
   | .undef => "undefined"
   | .regex pat flags => s!"/{pat}/{flags}"
@@ -64,9 +64,14 @@ partial def printExpr (e : JsExpr) (minify : Bool := false) : String :=
       | .prop key val isMethod isAsync =>
         if isMethod then
           match val with
-          | .funcExpr _ _ _ _ raw => if !raw.isEmpty then raw else
-            let kStr := match key with | .inl s => s | .inr ke => s!"[{printExpr ke minify}]"
-            s!"{if isAsync then "async " else ""}{kStr}()"
+          | .funcExpr _ ps body ia raw =>
+            if !raw.isEmpty then raw
+            else
+              let kStr := match key with
+                | .inl s => if isJsIdentifier s then s else quoteJsStr s
+                | .inr ke => s!"[{printExpr ke minify}]"
+              let nl := if minify then "" else "\n"
+              s!"{if isAsync || ia then "async " else ""}{kStr}({printParams ps minify}){sp}\{" ++ nl ++ printStmts body minify ++ "}"
           | _ => printExpr val minify
         else
           let kStr := match key with
@@ -76,6 +81,10 @@ partial def printExpr (e : JsExpr) (minify : Bool := false) : String :=
   | .unary op arg =>
     if op == "typeof" || op == "void" || op == "delete" then
       s!"{op} {printExpr arg minify}"
+    else if (op == "!" || op == "~") && match arg with
+      | .ident _ | .num .. | .str _ | .null | .undef | .thisExpr | .member .. | .index .. | .call .. => true
+      | _ => false then
+      s!"{op}{printExpr arg minify}"
     else
       s!"{op}({printExpr arg minify})"
   | .update op isPre arg =>
@@ -92,17 +101,17 @@ partial def printExpr (e : JsExpr) (minify : Bool := false) : String :=
     "(" ++ sep.intercalate (exprs.toList.map fun x => printExpr x minify) ++ ")"
   | .member obj prop opt =>
     let oStr := match obj with
-      | .funcExpr .. | .arrowExpr .. | .num .. | .unary .. | .awaitExpr .. => s!"({printExpr obj minify})"
+      | .funcExpr .. | .arrowExpr .. | .num .. | .bool .. | .unary .. | .awaitExpr .. => s!"({printExpr obj minify})"
       | _ => printExpr obj minify
     s!"{oStr}{if opt then "?." else "."}{prop}"
   | .index obj idx opt =>
     let oStr := match obj with
-      | .funcExpr .. | .arrowExpr .. | .unary .. | .awaitExpr .. => s!"({printExpr obj minify})"
+      | .funcExpr .. | .arrowExpr .. | .bool .. | .unary .. | .awaitExpr .. => s!"({printExpr obj minify})"
       | _ => printExpr obj minify
     s!"{oStr}{if opt then "?.[" else "["}{printExpr idx minify}]"
   | .call callee args opt =>
     let cStr := match callee with
-      | .funcExpr .. | .arrowExpr .. | .unary .. | .awaitExpr .. => s!"({printExpr callee minify})"
+      | .funcExpr .. | .arrowExpr .. | .bool .. | .unary .. | .awaitExpr .. => s!"({printExpr callee minify})"
       | _ => printExpr callee minify
     s!"{cStr}{if opt then "?.(" else "("}{printArgs args minify})"
   | .newExpr callee args =>
@@ -128,6 +137,11 @@ partial def printExpr (e : JsExpr) (minify : Bool := false) : String :=
   | .awaitExpr arg => s!"await {printExpr arg minify}"
   | .rawJs code => code
 
+partial def printChildStmt (s : JsStmt) (minify : Bool) : String :=
+  match s with
+  | .empty => ";"
+  | other => printStmt other minify
+
 partial def printStmt (s : JsStmt) (minify : Bool := false) : String :=
   let sp := if minify then "" else " "
   let nl := if minify then "" else "\n"
@@ -150,14 +164,21 @@ partial def printStmt (s : JsStmt) (minify : Bool := false) : String :=
     let hdr := (if isAsync then "async " else "") ++ s!"function {nm}({printParams params minify})"
     hdr ++ sp ++ "{" ++ nl ++ printStmts body minify ++ "}"
   | .«if» test cons altOpt =>
-    let base := s!"if{sp}({printExpr test minify}){sp}{printStmt cons minify}"
+    let consStr :=
+      match altOpt, cons with
+      | some _, .«if» _ _ none => "{" ++ printStmt cons minify ++ "}"
+      | _, _ => printChildStmt cons minify
+    let base := s!"if{sp}({printExpr test minify}){sp}{consStr}"
     match altOpt with
-    | some alt => base ++ s!"{sp}else {printStmt alt minify}"
+    | some alt =>
+      let altStr := printChildStmt alt minify
+      let elseSep := if altStr.startsWith "{" then sp else " "
+      base ++ s!"{sp}else{elseSep}{altStr}"
     | none => base
   | .«while» test body =>
-    s!"while{sp}({printExpr test minify}){sp}{printStmt body minify}"
+    s!"while{sp}({printExpr test minify}){sp}{printChildStmt body minify}"
   | .doWhile body test =>
-    s!"do {printStmt body minify}{sp}while{sp}({printExpr test minify});"
+    s!"do {printChildStmt body minify}{sp}while{sp}({printExpr test minify});"
   | .forLoop initOpt testOpt updOpt body =>
     let iStr := match initOpt with
       | some (.inl st) =>
@@ -167,13 +188,13 @@ partial def printStmt (s : JsStmt) (minify : Bool := false) : String :=
       | none => ""
     let tStr := match testOpt with | some e => printExpr e minify | none => ""
     let uStr := match updOpt with | some e => printExpr e minify | none => ""
-    s!"for{sp}({iStr};{sp}{tStr};{sp}{uStr}){sp}{printStmt body minify}"
+    s!"for{sp}({iStr};{sp}{tStr};{sp}{uStr}){sp}{printChildStmt body minify}"
   | .forIn kindOpt lv obj body =>
     let k := match kindOpt with | some s => s ++ " " | none => ""
-    s!"for{sp}({k}{printLValue lv} in {printExpr obj minify}){sp}{printStmt body minify}"
+    s!"for{sp}({k}{printLValue lv} in {printExpr obj minify}){sp}{printChildStmt body minify}"
   | .forOf kindOpt lv iter body =>
     let k := match kindOpt with | some s => s ++ " " | none => ""
-    s!"for{sp}({k}{printLValue lv} of {printExpr iter minify}){sp}{printStmt body minify}"
+    s!"for{sp}({k}{printLValue lv} of {printExpr iter minify}){sp}{printChildStmt body minify}"
   | .«return» argOpt =>
     match argOpt with
     | some e => s!"return {printExpr e minify};"
@@ -196,16 +217,27 @@ partial def printStmt (s : JsStmt) (minify : Bool := false) : String :=
       let hdr := match tOpt with | some e => s!"case {printExpr e minify}:" | none => "default:"
       hdr ++ nl ++ printStmts ss minify)
     s!"switch({printExpr disc minify})\{" ++ nl ++ body ++ "}"
-  | .labeled lbl st => s!"{lbl}:{printStmt st minify}"
+  | .labeled lbl st => s!"{lbl}:{printChildStmt st minify}"
   | .classDecl _ raw => raw
   | .exportDecl st => "export " ++ printStmt st minify
-  | .importDecl raw => raw
+  | .importDecl raw => if raw.endsWith ";" then raw else raw ++ ";"
 
 partial def printStmts (stmts : Array JsStmt) (minify : Bool := false) : String :=
-  let sep := if minify then "" else "\n"
-  sep.intercalate (stmts.toList.filterMap fun st =>
-    let s := printStmt st minify
-    if s.isEmpty then none else some s)
+  if !minify then
+    "\n".intercalate (stmts.toList.filterMap fun st =>
+      let s := printStmt st false
+      if s.isEmpty then none else some s)
+  else Id.run do
+    let mut out := ""
+    let mut prevEndsSep := true
+    for st in stmts do
+      let s := printStmt st true
+      if s.isEmpty then continue
+      if !out.isEmpty && !prevEndsSep then
+        out := out ++ "\n"
+      out := out ++ s
+      prevEndsSep := s.endsWith ";" || s.endsWith "}"
+    return out
 
 end
 

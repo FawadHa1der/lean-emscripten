@@ -41,7 +41,7 @@ for tool in "${TOOLS[@]}"; do
   rm -f "$BIN_DIR/$tool"
   cat > "$BIN_DIR/$tool" <<EOF
 #!/bin/sh
-DIR=\$(CDPATH= cd -- "\$(dirname -- "\$0")" && pwd)
+DIR=\$(CDPATH= cd -- "\${0%/*}" && pwd)
 exec "\$DIR/../.lake/build/bin/lean-emscripten" --lean-tool=${tool} "\$@"
 EOF
   chmod +x "$BIN_DIR/$tool"

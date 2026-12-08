@@ -175,7 +175,7 @@ private def minLaterChars : Array Char :=
   "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_$0123456789".toList.toArray
 
 /-- Deterministic short JS identifier generator (matching `acorn-optimizer.mjs:ensureMinifiedNames`). -/
-private def nthShortIdent (idx : Nat) : String := Id.run do
+def shortIdent (idx : Nat) : String := Id.run do
   let n0 := minInitChars.size
   let n1 := minLaterChars.size
   if idx < n0 then
@@ -341,6 +341,35 @@ end
 private def eraseKeys (ren : Std.HashMap String String) (names : Array String) : Std.HashMap String String :=
   names.foldl (fun m n => m.erase n) ren
 
+/-- Collect all variable/function names directly declared inside a nested function body (excluding deeper functions). -/
+private partial def collectDirectDeclaredNames (stmts : Array JsStmt) : Array String := Id.run do
+  let mut out : Array String := #[]
+  for s in stmts do
+    match s with
+    | .varDecl _ ds =>
+      for (lv, _) in ds do out := out ++ lvalueNames lv
+    | .funcDecl nm .. => out := out.push nm
+    | .block ss => out := out ++ collectDirectDeclaredNames ss
+    | .«if» _ c a =>
+      out := out ++ collectDirectDeclaredNames #[c]
+      if let some alt := a then out := out ++ collectDirectDeclaredNames #[alt]
+    | .«while» _ b | .doWhile b _ => out := out ++ collectDirectDeclaredNames #[b]
+    | .forLoop i _ _ b =>
+      if let some (.inl st) := i then out := out ++ collectDirectDeclaredNames #[st]
+      out := out ++ collectDirectDeclaredNames #[b]
+    | .forIn _ lv _ b | .forOf _ lv _ b =>
+      out := out ++ lvalueNames lv ++ collectDirectDeclaredNames #[b]
+    | .tryCatch tb cv cb fb =>
+      out := out ++ collectDirectDeclaredNames tb
+      if let some v := cv then out := out.push v
+      if let some bs := cb then out := out ++ collectDirectDeclaredNames bs
+      if let some bs := fb then out := out ++ collectDirectDeclaredNames bs
+    | .«switch» _ cs =>
+      for (_, ss) in cs do out := out ++ collectDirectDeclaredNames ss
+    | .labeled _ st | .exportDecl st => out := out ++ collectDirectDeclaredNames #[st]
+    | _ => pure ()
+  return out
+
 mutual
 private partial def substExpr (ren : Std.HashMap String String) (e : JsExpr) : JsExpr :=
   match e with
@@ -363,12 +392,13 @@ private partial def substExpr (ren : Std.HashMap String String) (e : JsExpr) : J
         .prop k' (substExpr ren v) im ia)
   | .template parts exprs => .template parts (exprs.map (substExpr ren))
   | .funcExpr nm ps body ia _ =>
-    let shadowed := ps.map (·.1) ++ (match nm with | some n => #[n] | none => #[])
+    let shadowed := ps.map (·.1) ++ (match nm with | some n => #[n] | none => #[]) ++ collectDirectDeclaredNames body
     let ren' := eraseKeys ren shadowed
     let ps' := ps.map fun (n, r, d) => (n, r, d.map (substExpr ren'))
     .funcExpr nm ps' (body.map (substStmt ren')) ia ""
   | .arrowExpr ps body ia _ =>
-    let ren' := eraseKeys ren (ps.map (·.1))
+    let bodyDecls := match body with | .inl _ => #[] | .inr ss => collectDirectDeclaredNames ss
+    let ren' := eraseKeys ren (ps.map (·.1) ++ bodyDecls)
     let ps' := ps.map fun (n, r, d) => (n, r, d.map (substExpr ren'))
     let b' := match body with
       | .inl ex => .inl (substExpr ren' ex)
@@ -383,7 +413,7 @@ private partial def substStmt (ren : Std.HashMap String String) (s : JsStmt) : J
   | .block ss => .block (ss.map (substStmt ren))
   | .varDecl k ds => .varDecl k (ds.map fun (lv, init) => (renameLValue ren lv, init.map (substExpr ren)))
   | .funcDecl nm ps body ia _ =>
-    let ren' := eraseKeys ren (ps.map (·.1) |>.push nm)
+    let ren' := eraseKeys ren ((ps.map (·.1) |>.push nm) ++ collectDirectDeclaredNames body)
     let ps' := ps.map fun (n, r, d) => (n, r, d.map (substExpr ren'))
     .funcDecl nm ps' (body.map (substStmt ren')) ia ""
   | .«if» t c a => .«if» (substExpr ren t) (substStmt ren c) (a.map (substStmt ren))
@@ -406,42 +436,64 @@ private partial def substStmt (ren : Std.HashMap String String) (s : JsStmt) : J
   | other => other
 end
 
+private def buildLocalRenameMap (ps : Array (String × Bool × Option JsExpr)) (body : Array JsStmt)
+    (extraFixed : Array String) (globalMap : Std.HashMap String String) : Option (Std.HashMap String String) := Id.run do
+  let initLocals := ps.map (·.1)
+  let mut scan : LocalScan := { locals := initLocals }
+  for (pnm, _, defOpt) in ps do
+    scan := { scan with allIdents := scan.allIdents.insert pnm }
+    if let some d := defOpt then scan := scanExprLocals scan d
+  for stmt in body do
+    scan := scanStmtLocals scan stmt
+  if scan.isUnsafe then return none
+  let localSet := Std.HashSet.ofList scan.locals.toList
+  let mut used : Std.HashSet String := {}
+  for ef in extraFixed do used := used.insert ef
+  let mut ren : Std.HashMap String String := {}
+  for id in scan.allIdents.toList do
+    if !localSet.contains id then
+      match globalMap.get? id with
+      | some gMin =>
+        ren := ren.insert id gMin
+        used := used.insert gMin
+      | none =>
+        used := used.insert id
+  let mut nextIdx := 0
+  for loc in scan.locals do
+    if !ren.contains loc && !jsReservedNames.contains loc then
+      let mut cand := shortIdent nextIdx
+      nextIdx := nextIdx + 1
+      while jsReservedNames.contains cand || used.contains cand || localSet.contains cand do
+        cand := shortIdent nextIdx
+        nextIdx := nextIdx + 1
+      ren := ren.insert loc cand
+      used := used.insert cand
+  return some ren
+
 private def minifyFuncLocals (st : JsStmt) (globalMap : Std.HashMap String String) : JsStmt :=
   match st with
-  | .funcDecl nm ps body isAsync _ => Id.run do
-    let initLocals := ps.map (·.1)
-    let mut scan : LocalScan := { locals := initLocals }
-    for (pnm, _, defOpt) in ps do
-      scan := { scan with allIdents := scan.allIdents.insert pnm }
-      if let some d := defOpt then scan := scanExprLocals scan d
-    for stmt in body do
-      scan := scanStmtLocals scan stmt
-    if scan.isUnsafe then return st
-    let localSet := Std.HashSet.ofList scan.locals.toList
-    -- Preserve all free/non-local identifiers so shortened locals can NEVER shadow globals or outer vars
-    let mut used : Std.HashSet String := {}
-    let mut ren : Std.HashMap String String := {}
-    for id in scan.allIdents.toList do
-      if !localSet.contains id then
-        match globalMap.get? id with
-        | some gMin =>
-          ren := ren.insert id gMin
-          used := used.insert gMin
-        | none =>
-          used := used.insert id
-    let mut nextIdx := 0
-    for loc in scan.locals do
-      if !ren.contains loc then
-        let mut cand := nthShortIdent nextIdx
-        nextIdx := nextIdx + 1
-        while jsReservedNames.contains cand || used.contains cand || localSet.contains cand do
-          cand := nthShortIdent nextIdx
-          nextIdx := nextIdx + 1
-        ren := ren.insert loc cand
-        used := used.insert cand
-    let ps' := ps.map fun (pnm, isRest, defOpt) => (ren.getD pnm pnm, isRest, defOpt.map (substExpr ren))
-    let body' := body.map (substStmt ren)
-    return .funcDecl nm ps' body' isAsync ""
+  | .funcDecl nm ps body isAsync _ =>
+    match buildLocalRenameMap ps body #[nm] globalMap with
+    | none => st
+    | some ren =>
+      let ps' := ps.map fun (pnm, isRest, defOpt) => (ren.getD pnm pnm, isRest, defOpt.map (substExpr ren))
+      let body' := body.map (substStmt ren)
+      .funcDecl nm ps' body' isAsync ""
+  | .varDecl kind #[(.ident nm, some (.funcExpr fnOpt ps body isAsync _))] =>
+    let fixed := match fnOpt with | some fn => #[nm, fn] | none => #[nm]
+    match buildLocalRenameMap ps body fixed globalMap with
+    | none => st
+    | some ren =>
+      let ps' := ps.map fun (pnm, isRest, defOpt) => (ren.getD pnm pnm, isRest, defOpt.map (substExpr ren))
+      let body' := body.map (substStmt ren)
+      .varDecl kind #[(.ident nm, some (.funcExpr fnOpt ps' body' isAsync ""))]
+  | .varDecl kind #[(.ident nm, some (.arrowExpr ps (.inr body) isAsync _))] =>
+    match buildLocalRenameMap ps body #[nm] globalMap with
+    | none => st
+    | some ren =>
+      let ps' := ps.map fun (pnm, isRest, defOpt) => (ren.getD pnm pnm, isRest, defOpt.map (substExpr ren))
+      let body' := body.map (substStmt ren)
+      .varDecl kind #[(.ident nm, some (.arrowExpr ps' (.inr body') isAsync ""))]
   | other => other
 
 /--
@@ -455,6 +507,210 @@ def minifyJsLocals (jsCode : String) (globalMap : Std.HashMap String String := {
   | .ok prog =>
     let stmts' := prog.stmts.map (fun st => minifyFuncLocals st globalMap)
     printProgram { stmts := stmts' } minify
+
+-- ============================================================================
+-- Pure Lean JS AST Simplifier: Constant Folding, Dead Branches, Unreachable DCE
+-- ============================================================================
+
+private def jsConstTruthy? : JsExpr → Option Bool
+  | .bool b => some b
+  | .null | .undef => some false
+  | .num v raw =>
+    if raw.endsWith "n" then none
+    else if v != v then some false -- NaN
+    else some (v != 0.0)
+  | .str s => some (!s.isEmpty)
+  | _ => none
+
+private def jsIntLit? : JsExpr → Option Int
+  | .num _ raw =>
+    if raw.endsWith "n" || raw.contains '.' || raw.contains 'e' || raw.contains 'E' || raw.startsWith "0x" || raw.startsWith "0X" then
+      none
+    else raw.toInt?
+  | _ => none
+
+private def mkIntExpr (v : Int) : JsExpr :=
+  if v >= 0 then .num (Float.ofNat v.toNat) (toString v)
+  else .unary "-" (.num (Float.ofNat (-v).toNat) (toString (-v)))
+
+/-- Check whether a statement contains a JS-hoisted `var` or `function` declaration (must not be dropped after `return`). -/
+private partial def hasHoistedDecl : JsStmt → Bool
+  | .varDecl "var" _ => true
+  | .funcDecl .. => true
+  | .block ss => ss.any hasHoistedDecl
+  | .«if» _ c a => hasHoistedDecl c || (a.map hasHoistedDecl |>.getD false)
+  | .«while» _ b | .doWhile b _ | .forIn _ _ _ b | .forOf _ _ _ b | .labeled _ b => hasHoistedDecl b
+  | .forLoop i _ _ b =>
+    (match i with | some (.inl st) => hasHoistedDecl st | _ => false) || hasHoistedDecl b
+  | .tryCatch tb _ cb fb =>
+    tb.any hasHoistedDecl || (cb.map (·.any hasHoistedDecl) |>.getD false) || (fb.map (·.any hasHoistedDecl) |>.getD false)
+  | .«switch» _ cs => cs.any fun (_, ss) => ss.any hasHoistedDecl
+  | _ => false
+
+private def hasLexicalDecl : JsStmt → Bool
+  | .varDecl "let" _ | .varDecl "const" _ | .classDecl .. => true
+  | _ => false
+
+mutual
+partial def simplifyJsExpr (e : JsExpr) : JsExpr :=
+  match e with
+  | .unary op a =>
+    let a' := simplifyJsExpr a
+    if op == "!" then
+      match jsConstTruthy? a' with
+      | some b => .bool (!b)
+      | none => .unary "!" a'
+    else if op == "-" then
+      match jsIntLit? a' with
+      | some v => if v == 0 then .num 0.0 "0" else .unary "-" a'
+      | none => .unary "-" a'
+    else .unary op a'
+  | .update op pre a => .update op pre (simplifyJsExpr a)
+  | .binary op l r =>
+    let l' := simplifyJsExpr l
+    let r' := simplifyJsExpr r
+    match op with
+    | "&&" =>
+      match jsConstTruthy? l' with
+      | some true => r'
+      | some false => l'
+      | none => .binary "&&" l' r'
+    | "||" =>
+      match jsConstTruthy? l' with
+      | some true => l'
+      | some false => r'
+      | none => .binary "||" l' r'
+    | "+" | "-" | "*" | "===" | "!==" | "<" | "<=" | ">" | ">=" =>
+      match jsIntLit? l', jsIntLit? r' with
+      | some a, some b =>
+        match op with
+        | "+" => mkIntExpr (a + b)
+        | "-" => mkIntExpr (a - b)
+        | "*" => mkIntExpr (a * b)
+        | "===" => .bool (a == b)
+        | "!==" => .bool (a != b)
+        | "<" => .bool (a < b)
+        | "<=" => .bool (a <= b)
+        | ">" => .bool (a > b)
+        | ">=" => .bool (a >= b)
+        | _ => .binary op l' r'
+      | _, _ => .binary op l' r'
+    | _ => .binary op l' r'
+  | .assign op l r => .assign op (simplifyJsExpr l) (simplifyJsExpr r)
+  | .cond t c a =>
+    let t' := simplifyJsExpr t
+    let c' := simplifyJsExpr c
+    let a' := simplifyJsExpr a
+    match jsConstTruthy? t' with
+    | some true => c'
+    | some false => a'
+    | none => .cond t' c' a'
+  | .seq xs => .seq (xs.map simplifyJsExpr)
+  | .member o p opt => .member (simplifyJsExpr o) p opt
+  | .index o i opt => .index (simplifyJsExpr o) (simplifyJsExpr i) opt
+  | .call c args opt => .call (simplifyJsExpr c) (args.map fun (sp, a) => (sp, simplifyJsExpr a)) opt
+  | .newExpr c args => .newExpr (simplifyJsExpr c) (args.map fun (sp, a) => (sp, simplifyJsExpr a))
+  | .array xs => .array (xs.map fun (sp, a) => (sp, simplifyJsExpr a))
+  | .object ps => .object (ps.map fun p => match p with
+      | .spread a => .spread (simplifyJsExpr a)
+      | .prop k v im ia =>
+        let k' := match k with | .inl s => .inl s | .inr ke => .inr (simplifyJsExpr ke)
+        .prop k' (simplifyJsExpr v) im ia)
+  | .template parts exprs => .template parts (exprs.map simplifyJsExpr)
+  | .funcExpr nm ps body ia raw =>
+    let ps' := ps.map fun (n, r, d) => (n, r, d.map simplifyJsExpr)
+    let body' := simplifyJsStmts body
+    -- Preserve `raw` if untouched, clear `raw` if body simplified
+    let raw' := if raw.isEmpty then "" else if body'.size == body.size then raw else ""
+    .funcExpr nm ps' body' ia raw'
+  | .arrowExpr ps body ia _ =>
+    let ps' := ps.map fun (n, r, d) => (n, r, d.map simplifyJsExpr)
+    let b' := match body with
+      | .inl ex => .inl (simplifyJsExpr ex)
+      | .inr ss => .inr (simplifyJsStmts ss)
+    .arrowExpr ps' b' ia ""
+  | .awaitExpr a => .awaitExpr (simplifyJsExpr a)
+  | other => other
+
+partial def simplifyJsStmts (stmts : Array JsStmt) : Array JsStmt := Id.run do
+  let mut out : Array JsStmt := Array.mkEmpty stmts.size
+  let mut terminated := false
+  for st in stmts do
+    let s' := simplifyJsStmt st
+    match s' with
+    | .empty => continue
+    | _ =>
+      if terminated then
+        -- Only keep hoisted `var`/`function` declarations after an unconditional terminator
+        if hasHoistedDecl s' then
+          out := out.push s'
+      else
+        out := out.push s'
+        match s' with
+        | .«return» _ | .«throw» _ | .«break» _ | .«continue» _ => terminated := true
+        | _ => pure ()
+  return out
+
+partial def simplifyJsStmt (s : JsStmt) : JsStmt :=
+  match s with
+  | .exprStmt e => .exprStmt (simplifyJsExpr e)
+  | .block ss =>
+    let ss' := simplifyJsStmts ss
+    if ss'.isEmpty then .empty
+    else if ss'.size == 1 && !hasLexicalDecl ss'[0]! then ss'[0]!
+    else .block ss'
+  | .varDecl k ds => .varDecl k (ds.map fun (lv, init) => (lv, init.map simplifyJsExpr))
+  | .funcDecl nm ps body ia _ =>
+    let ps' := ps.map fun (n, r, d) => (n, r, d.map simplifyJsExpr)
+    .funcDecl nm ps' (simplifyJsStmts body) ia ""
+  | .«if» t c a =>
+    let t' := simplifyJsExpr t
+    let c' := simplifyJsStmt c
+    let a' := a.map simplifyJsStmt
+    match jsConstTruthy? t' with
+    | some true =>
+      -- Preserve hoisted decls from dead `else` if any
+      match a' with
+      | some alt => if hasHoistedDecl alt then .«if» t' c' (some alt) else c'
+      | none => c'
+    | some false =>
+      if hasHoistedDecl c' then .«if» t' c' a'
+      else a'.getD .empty
+    | none =>
+      match a' with
+      | some .empty => .«if» t' c' none
+      | _ => .«if» t' c' a'
+  | .«while» t b =>
+    let t' := simplifyJsExpr t
+    let b' := simplifyJsStmt b
+    match jsConstTruthy? t' with
+    | some false => if hasHoistedDecl b' then .«while» t' b' else .empty
+    | _ => .«while» t' b'
+  | .doWhile b t => .doWhile (simplifyJsStmt b) (simplifyJsExpr t)
+  | .forLoop i t u b =>
+    let i' := i.map fun x => match x with | .inl st => .inl (simplifyJsStmt st) | .inr ex => .inr (simplifyJsExpr ex)
+    .forLoop i' (t.map simplifyJsExpr) (u.map simplifyJsExpr) (simplifyJsStmt b)
+  | .forIn k lv o b => .forIn k lv (simplifyJsExpr o) (simplifyJsStmt b)
+  | .forOf k lv o b => .forOf k lv (simplifyJsExpr o) (simplifyJsStmt b)
+  | .«return» a => .«return» (a.map simplifyJsExpr)
+  | .«throw» a => .«throw» (simplifyJsExpr a)
+  | .tryCatch tb cv cb fb =>
+    .tryCatch (simplifyJsStmts tb) cv (cb.map simplifyJsStmts) (fb.map simplifyJsStmts)
+  | .«switch» d cs =>
+    .«switch» (simplifyJsExpr d) (cs.map fun (te, ss) => (te.map simplifyJsExpr, simplifyJsStmts ss))
+  | .labeled l st => .labeled l (simplifyJsStmt st)
+  | .exportDecl st => .exportDecl (simplifyJsStmt st)
+  | other => other
+end
+
+def simplifyJsProgram (prog : JsProgram) : JsProgram :=
+  { stmts := simplifyJsStmts prog.stmts }
+
+/-- Run Pure Lean AST constant-folding, dead-branch, and unreachable-statement simplification on JS source. -/
+def simplifyJsAst (jsCode : String) (minify : Bool := false) : String :=
+  match parseJsProgram jsCode with
+  | .error _ => jsCode
+  | .ok prog => printProgram (simplifyJsProgram prog) minify
 
 /--
 Collect all identifier names referenced in a `JsStmt` (used by `JSDCE`/`AJSDCE` and `emitDCEGraph`).
@@ -474,16 +730,71 @@ private def topLevelDeclName? : JsStmt → Option String
   | .varDecl _ #[(.ident nm, _)] => some nm
   | _ => none
 
+/-- Recursively check whether a JS expression is guaranteed side-effect-free (safe for DCE). -/
+private partial def isPureJsExpr : JsExpr → Bool
+  | .num .. | .str _ | .bool _ | .null | .undef | .regex .. | .ident _ | .thisExpr => true
+  | .funcExpr .. | .arrowExpr .. => true
+  | .array xs => xs.all fun (sp, e) => !sp && isPureJsExpr e
+  | .object ps => ps.all fun p => match p with
+    | .spread _ => false
+    | .prop (.inl _) v _ _ => isPureJsExpr v
+    | .prop (.inr ke) v _ _ => isPureJsExpr ke && isPureJsExpr v
+  | .unary op a => (op == "!" || op == "~" || op == "+" || op == "-" || op == "typeof" || op == "void") && isPureJsExpr a
+  | .binary op l r => (op != "in" && op != "instanceof") && isPureJsExpr l && isPureJsExpr r
+  | .cond t c a => isPureJsExpr t && isPureJsExpr c && isPureJsExpr a
+  | _ => false
+
 /-- Check whether a top-level statement is pure/removable when unreferenced (`AJSDCE` / `JSDCE`). -/
 private def isRemovableDecl : JsStmt → Bool
   | .funcDecl .. => true
   | .varDecl _ #[(.ident _, none)] => true
-  | .varDecl _ #[(.ident _, some init)] =>
-    match init with
-    | .funcExpr .. | .arrowExpr .. | .num .. | .str .. | .bool .. | .null | .undef | .ident _ => true
-    | .object _ | .array _ => true
-    | _ => false
+  | .varDecl _ #[(.ident _, some init)] => isPureJsExpr init
   | _ => false
+
+/-- Pinned Emscripten runtime top-level identifiers that must never be eliminated by JSDCE. -/
+private def dcePinnedRoots : Std.HashSet String :=
+  Std.HashSet.ofList [
+    "Module", "wasmImports", "wasmExports", "wasmMemory", "wasmTable",
+    "run", "createWasm", "assignWasmExports", "assignWasmImports",
+    "applySignatureConversions", "ASM_CONSTS", "proxiedFunctionTable",
+    "checkIncomingModuleAPI", "callMain", "abort", "out", "err",
+    "EXITSTATUS", "noExitRuntime", "dynCalls", "FS", "PThread", "Asyncify",
+    "LE_HEAP_UPDATE", "LE_ATOMICS_NATIVE_BYTE_ORDER",
+    "HEAP8", "HEAPU8", "HEAP16", "HEAPU16", "HEAP32", "HEAPU32",
+    "HEAPF32", "HEAPF64", "HEAP64", "HEAPU64", "HEAP_DATA_VIEW",
+    "readyPromiseResolve", "readyPromiseReject", "ENVIRONMENT_IS_PTHREAD",
+    "ENVIRONMENT_IS_WASM_WORKER", "ENVIRONMENT_IS_AUDIO_WORKLET"
+  ]
+
+/-- Core AST-level iterative JSDCE pass on a parsed `JsProgram`. -/
+def runJsDceProgram (prog : JsProgram) (aggressive : Bool := true) : JsProgram := Id.run do
+  let mut stmts := prog.stmts
+  let rounds := if aggressive then 8 else 1
+  for _ in [:rounds] do
+    let mut refCounts : Std.HashMap String Nat := {}
+    for i in [:stmts.size] do
+      let st := stmts[i]!
+      let declOpt := topLevelDeclName? st
+      let ids := collectStmtIdents st
+      for id in ids.toList do
+        if declOpt != some id then
+          refCounts := refCounts.insert id (refCounts.getD id 0 + 1)
+    let mut kept : Array JsStmt := Array.mkEmpty stmts.size
+    let mut removed := 0
+    for st in stmts do
+      match topLevelDeclName? st with
+      | some nm =>
+        let refs := refCounts.getD nm 0
+        let keepPinned := dcePinnedRoots.contains nm || nm.startsWith "dynCall_" || nm.startsWith "invoke_"
+        if refs == 0 && !keepPinned && isRemovableDecl st then
+          removed := removed + 1
+        else
+          kept := kept.push st
+      | none =>
+        kept := kept.push st
+    stmts := kept
+    if removed == 0 then break
+  return { stmts := stmts }
 
 /--
 Pure Lean replacement for `acorn-optimizer.mjs` `JSDCE` / `AJSDCE`.
@@ -493,36 +804,32 @@ while preserving roots (`Module`, `wasmImports`, `wasmExports`, `exports`, etc.)
 def runJsDce (jsCode : String) (aggressive : Bool := true) : String :=
   match parseJsProgram jsCode with
   | .error _ => jsCode
-  | .ok prog => Id.run do
-    let mut stmts := prog.stmts
-    let rounds := if aggressive then 6 else 1
-    for _ in [:rounds] do
-      let mut refCounts : Std.HashMap String Nat := {}
-      for i in [:stmts.size] do
-        let st := stmts[i]!
-        let declOpt := topLevelDeclName? st
-        let ids := collectStmtIdents st
-        for id in ids.toList do
-          -- Don't count a function's own declaration name as an external reference unless recursive
-          if declOpt != some id then
-            refCounts := refCounts.insert id (refCounts.getD id 0 + 1)
-      let mut kept : Array JsStmt := Array.mkEmpty stmts.size
-      let mut removed := 0
-      for st in stmts do
-        match topLevelDeclName? st with
-        | some nm =>
-          let refs := refCounts.getD nm 0
-          let keepPinned := nm == "Module" || nm == "wasmImports" || nm == "wasmExports" ||
-                            nm == "run" || nm == "createWasm" || nm == "assignWasmExports"
-          if refs == 0 && !keepPinned && isRemovableDecl st then
-            removed := removed + 1
-          else
-            kept := kept.push st
-        | none =>
-          kept := kept.push st
-      stmts := kept
-      if removed == 0 then break
-    return printProgram { stmts := stmts } false
+  | .ok prog =>
+    let simp := simplifyJsProgram prog
+    let dced := runJsDceProgram simp aggressive
+    printProgram dced false
+
+/--
+Pure Lean whole-JS optimizer & minifier (replaces Google Closure Compiler `--closure 1` / `--closure 2`
+inside the zero-Node/zero-Java LLVM-only sandbox!):
+1. AST constant folding, dead-branch elimination, and unreachable post-return pruning (`simplifyJsProgram`)
+2. Iterative aggressive dead-code elimination (`runJsDceProgram`)
+3. Capture-avoiding function-local & parameter alpha-renaming (`minifyFuncLocals`)
+4. Compact AST emission (`printProgram ... minify:=true`) with parse round-trip verification!
+-/
+def runClosureOptimize (jsCode : String) (aggressive : Bool := true) : String :=
+  match parseJsProgram jsCode with
+  | .error _ => jsCode
+  | .ok prog =>
+    let p1 := simplifyJsProgram prog
+    let p2 := runJsDceProgram p1 aggressive
+    let p3 : JsProgram := { stmts := p2.stmts.map (fun st => minifyFuncLocals st {}) }
+    let p4 := simplifyJsProgram p3
+    let printed := printProgram p4 true
+    -- Verify the minified AST round-trips cleanly through our JS parser
+    match parseJsProgram printed with
+    | .ok _ => printed
+    | .error _ => printProgram p2 false
 
 /--
 Pure Lean replacement for `acorn-optimizer.mjs:emitDCEGraph`.
