@@ -259,6 +259,12 @@ def phaseLinkerSetup (s : SettingsManager) (fm : FeatureMatrix) (opts : EmccOpti
     cur := cur.setRaw "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE"
       (.list (dedupPreserveOrder (cur.getList "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE" |>.push "$setStackLimits")))
 
+  -- Match upstream tools/link.py:1487-1489: make_invoke & EM_ASM stack helpers need $stackSave/$stackRestore
+  if !cur.getBool "SIDE_MODULE" && !cur.getBool "STANDALONE_WASM" &&
+     (cur.getStr "SUPPORT_LONGJMP" == "emscripten" || cur.getInt "DISABLE_EXCEPTION_CATCHING" != 1) then
+    cur := cur.setRaw "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE"
+      (.list (dedupPreserveOrder (cur.getList "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE" ++ #["$stackSave", "$stackRestore"])))
+
   if cur.getBool "STB_IMAGE" then
     cur := cur.setRaw "EXPORTED_FUNCTIONS"
       (.list (dedupPreserveOrder (cur.getList "EXPORTED_FUNCTIONS" ++ #["_stbi_load", "_stbi_load_from_memory", "_stbi_image_free"])))
@@ -759,7 +765,7 @@ def runLink (cfg : Config) (cache : Cache) (tf : TempFiles) (s0 : SettingsManage
     if s.getBool "GENERATE_SOURCE_MAP" then
       some (opts.sourceMapBase ++ pathBasename wasmTarget.toString ++ ".map")
     else none
-  let (sAfter, md, fwd) ← runEmscript cfg cache s tempWasm wasmTarget jsTarget userRequestedExports true sourceMapUrl
+  let (sAfter, md, fwd) ← runEmscript cfg cache s tempWasm wasmTarget jsTarget userRequestedExports true sourceMapUrl symInfo.deps
   s := sAfter
 
   -- Phase 6b: Pure Lean Source Map v3 generation when `-gsource-map` is enabled!

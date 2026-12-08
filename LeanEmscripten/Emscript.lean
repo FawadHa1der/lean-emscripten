@@ -200,9 +200,42 @@ def finalizeWasmPure (s : SettingsManager) (inWasm outWasm : System.FilePath)
     IO.FS.writeBinFile outWasm (Wasm.encodeModule finalized)
     return md
 
+/-- Exact match of upstream `tools/shared.py:is_internal_symbol`. -/
+private def isInternalSymbol (name : String) : Bool :=
+  name == "__start_em_asm" || name == "__stop_em_asm" ||
+  name == "__start_em_js" || name == "__stop_em_js" ||
+  name == "__start_em_lib_deps" || name == "__stop_em_lib_deps" ||
+  name == "__start_em_embind" || name == "__stop_em_embind" ||
+  name == "__rodata_start" || name == "__rodata_end" ||
+  name == "__em_lib_deps" ||
+  name.startsWith "__em_js__" || name.startsWith "__em_lib_deps" ||
+  name == "__asyncify_data" || name == "__asyncify_state" ||
+  name == "__indirect_function_table" || name == "memory" ||
+  name.startsWith "dynCall_" || name.startsWith "orig$"
+
+/-- Runtime-internal `--export-if-defined` symbols added by `Building.lean` that are NOT user `EMSCRIPTEN_KEEPALIVE`. -/
+private def runtimeInternalExports : Array String := #[
+  "__wasm_call_ctors", "emscripten_stack_init", "emscripten_stack_get_current",
+  "emscripten_stack_get_free", "emscripten_stack_get_base", "emscripten_stack_get_end",
+  "_emscripten_stack_restore", "_emscripten_stack_alloc", "stackSave", "stackRestore", "stackAlloc",
+  "_emscripten_tempret_set", "_emscripten_tempret_get",
+  "main", "__main_argc_argv", "__original_main", "__errno_location", "malloc", "free", "setThrew", "fflush", "__cxa_demangle",
+  "_emscripten_thread_init", "_emscripten_thread_exit", "_emscripten_thread_crashed",
+  "_emscripten_tls_init", "pthread_self", "__pthread_tsd_run_dtors",
+  "_emscripten_check_mailbox", "_emscripten_proxy_main", "emscripten_main_runtime_thread_id",
+  "__cpp_exception", "__c_longjmp", "__cxa_can_catch", "__cxa_increment_exception_refcount",
+  "__cxa_decrement_exception_refcount", "__cxa_is_pointer_type", "__cxa_free_exception", "__get_exception_message",
+  "sbrk", "emscripten_get_sbrk_ptr", "__set_stack_limits", "__funcs_on_exit",
+  "__stack_pointer", "__heap_base", "__data_end", "__global_base", "__memory_base", "__table_base",
+  "__wasm_apply_data_relocs", "__wasm_init_tls", "__tls_size", "__tls_align", "__tls_base",
+  "_start", "_initialize", "asyncify_start_unwind", "asyncify_stop_unwind",
+  "asyncify_start_rewind", "asyncify_stop_rewind", "asyncify_get_state"
+]
+
 /-- Update settings from extracted Wasm metadata (exact port of `tools/emscripten.py:update_settings_glue`). -/
 def updateSettingsGlue (s : SettingsManager) (md : Wasm.Metadata)
-    (userRequestedExports : Std.HashSet String) : SettingsManager := Id.run do
+    (userRequestedExports : Std.HashSet String)
+    (jsSymDeps : Std.HashMap String (Array String) := {}) : SettingsManager := Id.run do
   let mut cur := maybeDisableFilesystem s md.imports
   if cur.getBool "SIDE_MODULE" then
     cur := cur.setRaw "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE" (.list #[])
@@ -211,6 +244,25 @@ def updateSettingsGlue (s : SettingsManager) (md : Wasm.Metadata)
     let mut syms := cur.getList "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE" ++ md.imports
     syms := dedupPreserveOrder (syms.filter fun sym => !exportSet.contains sym)
     cur := cur.setRaw "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE" (.list syms)
+
+  -- Calculate `unexpected_exports` (symbols explicitly marked `EMSCRIPTEN_KEEPALIVE` / `llvm.used`)
+  -- and append them to `EXPORTED_FUNCTIONS` (exact port of `tools/emscripten.py:651-686`).
+  if !cur.getBool "SIDE_MODULE" && cur.getInt "MAIN_MODULE" != 1 then
+    let mut expected : Std.HashSet String := Std.HashSet.ofList (cur.getList "EXPORTED_FUNCTIONS").toList
+    for r in cur.getList "REQUIRED_EXPORTS" do expected := expected.insert (asmjsMangle r)
+    for r in cur.getList "EXPORT_IF_DEFINED" do expected := expected.insert (asmjsMangle r)
+    for r in runtimeInternalExports do expected := expected.insert (asmjsMangle r)
+    for (_, deps) in jsSymDeps.toList do
+      for d in deps do expected := expected.insert (asmjsMangle d)
+    let mut keepalives : Array String := #[]
+    for e in md.allExports do
+      if !isInternalSymbol e then
+        let m := asmjsMangle e
+        if !expected.contains m then
+          keepalives := keepalives.push m
+    if !keepalives.isEmpty then
+      cur := cur.setRaw "EXPORTED_FUNCTIONS"
+        (.list (dedupPreserveOrder (cur.getList "EXPORTED_FUNCTIONS" ++ keepalives)))
 
   let mut wasmExports := md.allExports
   if md.emptyCtors && !cur.getBool "EVAL_CTORS" then
@@ -583,6 +635,7 @@ def runEmscript (cfg : Config) (cache : Cache) (s : SettingsManager)
     (inWasm outWasm : System.FilePath) (outfileJs : Option System.FilePath)
     (userRequestedExports : Std.HashSet String)
     (finalize : Bool := true) (sourceMapUrl : Option String := none)
+    (jsSymDeps : Std.HashMap String (Array String) := {})
     : IO (SettingsManager × Wasm.Metadata × Js.ForwardedData) := do
   let mut cur := s.setRaw "WASM_BINARY_FILE" (.str (Js.escapeForJsString (pathBasename outWasm.toString)))
   let md ←
@@ -596,7 +649,7 @@ def runEmscript (cfg : Config) (cache : Cache) (s : SettingsManager)
       | .error e => throw (IO.userError s!"failed to parse Wasm '{outWasm}': {e}")
 
   if finalize then
-    cur := updateSettingsGlue cur md userRequestedExports
+    cur := updateSettingsGlue cur md userRequestedExports jsSymDeps
 
   let asmConsts := createAsmConsts md
   let emJsFuncs := createEmJs cur md

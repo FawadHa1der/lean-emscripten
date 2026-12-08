@@ -986,6 +986,23 @@ def testCompanionTools (r : TestRunner) : IO Unit := do
   r.checkEq "Js.shortIdent 0" (Js.shortIdent 0) "a"
   r.check "Js.shortIdent 54 is 2-char valid ident" ((Js.shortIdent 54).length == 2)
 
+  -- 7i. Phase G6: EMSCRIPTEN_VERSION & EMSCRIPTEN_KEEPALIVE unexpected_exports parity
+  let emRoot := (← Config.load).emscriptenRoot
+  let g6Settings ← SettingsManager.load emRoot
+  r.checkEq "G6 EMSCRIPTEN_VERSION initialized to emscriptenVersion"
+    (g6Settings.getStr "EMSCRIPTEN_VERSION") emscriptenVersion
+  let keepaliveMd : Wasm.Metadata := {
+    allExports := #["main", "memory", "foobar", "emscripten_stack_get_current", "__wasm_call_ctors"]
+  }
+  let g6Updated := updateSettingsGlue g6Settings keepaliveMd {} {}
+  let g6Exps := g6Updated.getList "EXPORTED_FUNCTIONS"
+  r.check "G6 updateSettingsGlue promotes EMSCRIPTEN_KEEPALIVE _foobar to EXPORTED_FUNCTIONS"
+    (g6Exps.contains "_foobar")
+  r.check "G6 updateSettingsGlue does not promote runtime-internal emscripten_stack_get_current"
+    (!g6Exps.contains "_emscripten_stack_get_current")
+  r.check "G6 updateSettingsGlue does not promote internal memory export"
+    (!g6Exps.contains "_memory" && !g6Exps.contains "memory")
+
 def main : IO UInt32 := do
   let r : TestRunner := { passed := ← IO.mkRef 0, failed := ← IO.mkRef 0 }
   testEncodings r

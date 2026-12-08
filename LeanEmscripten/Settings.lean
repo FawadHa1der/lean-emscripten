@@ -2,6 +2,7 @@ import Lean.Data.Json
 import Std.Data.HashMap
 import Std.Data.HashSet
 import LeanEmscripten.Utils
+import LeanEmscripten.Version
 import LeanEmscripten.Diagnostics
 
 namespace LeanEmscripten
@@ -454,6 +455,9 @@ def SettingsManager.load (emscriptenRoot : System.FilePath) : IO SettingsManager
       if let some first := allowed[0]? then
         attrs := attrs.insert name first
         types := types.insert name first.typeTag
+
+  attrs := attrs.insert "EMSCRIPTEN_VERSION" (.str emscriptenVersion)
+  types := types.insert "EMSCRIPTEN_VERSION" "str"
 
   let strictEnv := (← IO.getEnv "EMCC_STRICT").getD ""
   let mut mgr : SettingsManager := {
