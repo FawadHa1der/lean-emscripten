@@ -56,6 +56,8 @@ def runEmbuilder (cfg0 : Config) (args : Array String) : IO UInt32 := do
   let targets := positional.extract 1 positional.size
   let cache ← Cache.create cfg
   let mut s ← SettingsManager.load cfg.emscriptenRoot
+  if s.getStr "SUPPORT_LONGJMP" == "1" || s.getStr "SUPPORT_LONGJMP" == "true" then
+    s := s.setRaw "SUPPORT_LONGJMP" (.str "emscripten")
   if pic then
     s := s.setRaw "MAIN_MODULE" (.int 1) |>.setRaw "RELOCATABLE" (.int 1)
   if wasm64 then

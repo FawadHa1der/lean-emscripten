@@ -127,6 +127,13 @@ def runEmcc (cfg0 : Config) (rawArgs : Array String) (isCxx : Bool := false) : I
   let mut s := parsed.settings
   if isCxx then
     s := s.setRaw "LINK_AS_CXX" (.int 1)
+  -- Normalize SUPPORT_LONGJMP=true/1 -> 'wasm' (if WASM_EXCEPTIONS) or 'emscripten' (emcc.py:514-521)
+  let rawSjlj := s.getStr "SUPPORT_LONGJMP"
+  if rawSjlj == "1" || rawSjlj == "true" then
+    let normSjlj := if s.getBool "WASM_EXCEPTIONS" then "wasm" else "emscripten"
+    s := s.setRaw "SUPPORT_LONGJMP" (.str normSjlj)
+  else if rawSjlj == "0" || rawSjlj == "false" then
+    s := s.setRaw "SUPPORT_LONGJMP" (.int 0)
 
   -- Handle early exit flags (`--version`, `--help`, `--check`, `--show-ports`, `--clear-cache`, `--cflags`, etc.)
   if let some rc ← handleEarlyExit cfg cache s opts expandedArgs isCxx then
