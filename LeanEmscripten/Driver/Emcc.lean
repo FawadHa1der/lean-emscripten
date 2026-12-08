@@ -175,20 +175,22 @@ def runEmcc (cfg0 : Config) (rawArgs : Array String) (isCxx : Bool := false) : I
       i := i + 1
     else if a == "-l" && i + 1 < remainingArgs.size then
       let lib := remainingArgs[i + 1]!
+      let ignoredSysLibs : Array String := #["m", "c", "rt", "dl", "pthread", "stdc++", "c++", "c++abi", "gcc", "gcc_s", "ssp", "ssp_nonshared", "util", "resolv", "anl"]
       if lib == "embind" then
         s := s.setRaw "EMBIND" (.int 1)
       else if lib.endsWith ".js" then
         s := s.setRaw "JS_LIBRARIES" (.list (s.getList "JS_LIBRARIES" ++ #[lib]))
-      else
+      else if !ignoredSysLibs.contains lib then
         linkerInputs := linkerInputs.push ("-l" ++ lib)
       i := i + 2
     else if a.startsWith "-l" then
       let lib := strDrop a 2
+      let ignoredSysLibs : Array String := #["m", "c", "rt", "dl", "pthread", "stdc++", "c++", "c++abi", "gcc", "gcc_s", "ssp", "ssp_nonshared", "util", "resolv", "anl"]
       if lib == "embind" then
         s := s.setRaw "EMBIND" (.int 1)
       else if lib.endsWith ".js" then
         s := s.setRaw "JS_LIBRARIES" (.list (s.getList "JS_LIBRARIES" ++ #[lib]))
-      else
+      else if !ignoredSysLibs.contains lib then
         linkerInputs := linkerInputs.push a
       i := i + 1
     else if a == "-I" || a == "-isystem" || a == "-include" || a == "-D" || a == "-U" ||

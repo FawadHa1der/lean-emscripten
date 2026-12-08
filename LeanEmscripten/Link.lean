@@ -275,6 +275,9 @@ def phaseLinkerSetup (s : SettingsManager) (fm : FeatureMatrix) (opts : EmccOpti
     let extra := 50 * 1024 * 1024 + (if cur.getBool "PTHREADS" then 50 * 1024 * 1024 else 0)
     effInitMem := alignMemory (effInitMem + extra) 65536
   cur := cur.setRaw "INITIAL_MEMORY" (.int (Int.ofNat (max effInitMem 65536)))
+  if cur.getBool "ALLOW_MEMORY_GROWTH" then
+    -- Match upstream tools/link.py:1516-1521: ALLOW_MEMORY_GROWTH defaults ABORTING_MALLOC to 0
+    cur := cur.defaultSetting "ABORTING_MALLOC" (.bool false)
   if cur.getBool "ALLOW_MEMORY_GROWTH" || cur.getBool "SHARED_MEMORY" then
     let maxMem := cur.getInt "MAXIMUM_MEMORY"
     if maxMem <= 0 then

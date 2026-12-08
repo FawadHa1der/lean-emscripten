@@ -1709,6 +1709,88 @@ else
   fail "P6 EMPROFILE=2" "$PROF2_ERR"
 fi
 
+# 11g. QED64 / lean4@qed64-wasm64 Drop-in Equivalence Regression (wasm64 + mimalloc + pthreads + legacy EH + NODEFS/WORKERFS + PROXY_TO_PTHREAD)
+cat > "$T11/qed64_equiv.cpp" <<'EOF'
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <pthread.h>
+#include <stdexcept>
+#include <emscripten.h>
+
+extern "C" {
+  EMSCRIPTEN_KEEPALIVE int keep_entry(int x) { return x * 3 + 1; }
+}
+
+static void* worker_fn(void* arg) {
+  int* p = (int*)arg;
+  *p = keep_entry(*p);
+  return nullptr;
+}
+
+int main(int argc, char** argv) {
+  int caught = 0;
+  try { throw std::runtime_error("qed64-eh"); } catch (const std::exception&) { caught = 1; }
+  int val = 14;
+  pthread_t th;
+  if (pthread_create(&th, nullptr, worker_fn, &val) != 0) return 2;
+  pthread_join(th, nullptr);
+  FILE* f = fopen("/etc/hostname", "rb");
+  int read_ok = 0;
+  if (f) {
+    char buf[16];
+    size_t n = fread(buf, 1, sizeof(buf), f);
+    read_ok = (n >= 0) ? 1 : 0;
+    fclose(f);
+  }
+  printf("QED64_EQUIV bits=%zu caught=%d worker=%d arg=%s\n",
+         sizeof(void*) * 8, caught, val, argc > 1 ? argv[1] : "none");
+  fflush(stdout);
+  return 0;
+}
+EOF
+cat > "$T11/qed64_exports.txt" <<'EOF'
+# QED64 export list with inline comments
+_main # entry point
+_keep_entry # kept out of line
+_malloc
+_free
+EOF
+if "$BIN/emcc" -O3 "$T11/qed64_equiv.cpp" \
+    -fwasm-exceptions -sWASM_LEGACY_EXCEPTIONS=1 -pthread -m64 \
+    -sALLOW_MEMORY_GROWTH=1 -sMALLOC=mimalloc -sDEFAULT_TO_CXX=1 \
+    -lnodefs.js -lworkerfs.js -sEXIT_RUNTIME=1 -sERROR_ON_UNDEFINED_SYMBOLS=0 \
+    -sALLOW_TABLE_GROWTH=1 --emit-symbol-map \
+    -sEXPORTED_FUNCTIONS=@"$T11/qed64_exports.txt" \
+    -sEXPORTED_RUNTIME_METHODS=ccall,callMain,FS,ENV,getValue,setValue,stringToNewUTF8,UTF8ToString,NODEFS,WORKERFS \
+    -sSTACK_SIZE=16777216 -sINITIAL_MEMORY=134217728 -sMAXIMUM_MEMORY=17179869184 \
+    -sDEFAULT_PTHREAD_STACK_SIZE=8388608 -sPROXY_TO_PTHREAD=1 -sPTHREAD_POOL_SIZE=24 \
+    -o "$T11/qed64_equiv.js" >"$T11/qed64.log" 2>&1; then
+  if grep -q "pthreadPoolSize = 24" "$T11/qed64_equiv.js" || grep -q "pthreadPoolSize=24" "$T11/qed64_equiv.js"; then
+    pass "QED64 wasm64: PTHREAD_POOL_SIZE=24 emitted"
+  else
+    fail "QED64 wasm64: PTHREAD_POOL_SIZE=24" "missing pthreadPoolSize=24"
+  fi
+  if grep -q ":keep_entry$" "$T11/qed64_equiv.js.symbols" && grep -q ":__lockfile$" "$T11/qed64_equiv.js.symbols"; then
+    pass "QED64 wasm64: --emit-symbol-map keeps exported fn out-of-line & __lockfile real"
+  else
+    fail "QED64 wasm64: symbol map" "missing keep_entry or __lockfile"
+  fi
+  if grep -q "doChunkedIO" "$T11/qed64_equiv.js" && grep -q "HEAPU64" "$T11/qed64_equiv.js" && ! grep -q "Cannot enlarge memory arrays" "$T11/qed64_equiv.js"; then
+    pass "QED64 wasm64: NODEFS chunked IO, HEAPU64 SIZE_TYPE, ABORTING_MALLOC=0"
+  else
+    fail "QED64 wasm64: glue invariants" "missing doChunkedIO/HEAPU64 or unexpected aborting malloc"
+  fi
+  QED_OUT="$(timeout 10 "$NODE_BIN" "$T11/qed64_equiv.js" ok-arg 2>&1 || true)"
+  if grep -q "QED64_EQUIV bits=64 caught=1 worker=43 arg=ok-arg" <<<"$QED_OUT"; then
+    pass "QED64 wasm64: live execution (64-bit, mimalloc, pthreads, legacy EH, PROXY_TO_PTHREAD)"
+  else
+    fail "QED64 wasm64: live execution" "$QED_OUT"
+  fi
+else
+  fail "QED64 wasm64 compile" "$(tail -n 10 "$T11/qed64.log" | tr '\n' ' ')"
+fi
+
 echo ""
 echo "=================================================================="
 echo "E2E SUMMARY: $PASS passed, $FAIL failed"

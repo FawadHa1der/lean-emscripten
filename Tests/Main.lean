@@ -442,11 +442,12 @@ def testJsCompilerAndOptimizer (r : TestRunner) : IO Unit := do
   Js.hydrateSettingsIntoEnv pEnv sm64
   Js.loadStructInfoIntoEnv pEnv (cfg.pathFromRoot "src") true
   Js.installParseTools pEnv cts
-  let preSrc := "#if MEMORY64\nvar x = {{{ to64('p') }}};\n#else\nvar x = p;\n#endif\nvar y = {{{ makeGetValue('ptr', '8', 'i32') }}};\n"
+  let preSrc := "#if MEMORY64\nvar x = {{{ to64('p') }}};\n#else\nvar x = p;\n#endif\nvar y = {{{ makeGetValue('ptr', '8', 'i32') }}};\n{{{ makeSetValue('pnum', 0, 'num', SIZE_TYPE) }}};\n"
   let pre1 ← Js.preprocessText pEnv (cfg.pathFromRoot "src") preSrc "<test>" (cfg.pathFromRoot "src")
   let pre2 ← Js.processMacros pEnv sm64 pre1 "<test>"
   r.check "preprocessor + to64 MEMORY64" (strContainsSubstr pre2 "BigInt(p)")
-  r.check "preprocessor + makeGetValue" (strContainsSubstr pre2 "HEAP32[(((ptr)+(8))>>2)]")
+  r.check "preprocessor + makeGetValue MEMORY64 div" (strContainsSubstr pre2 "HEAP32[(((ptr)+(8))/4)]")
+  r.check "preprocessor + makeSetValue SIZE_TYPE MEMORY64" (strContainsSubstr pre2 "HEAPU64[((pnum)/8)] = BigInt(num)")
 
   -- 3. Pure Lean Js.runJsSymbolsOnly on REAL upstream src/lib/*.js (zero Node.js!)
   let symInfo ← Js.runJsSymbolsOnly sm (cfg.pathFromRoot "src")

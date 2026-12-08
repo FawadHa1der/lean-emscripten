@@ -65,7 +65,10 @@ def runEmcmake (cfg : Config) (args : Array String) : IO UInt32 := do
   let env ← getBuildingEnv cfg cache binDir
   let cmd := args[0]!
   let rest := args.extract 1 args.size
-  let toolchainFile := cfg.pathFromRoot "cmake/Modules/Platform/Emscripten.cmake"
+  let localToolchain := (binDir / ".." / "cmake" / "Modules" / "Platform" / "Emscripten.cmake").normalize
+  let toolchainFile ←
+    if ← isRegularFile localToolchain then pure localToolchain
+    else pure (cfg.pathFromRoot "cmake/Modules/Platform/Emscripten.cmake")
   let nodeExe := cfg.nodeJs[0]?.getD "node"
   let mut cmakeArgs : Array String := #[]
   if !rest.any (·.startsWith "-DCMAKE_TOOLCHAIN_FILE=") then

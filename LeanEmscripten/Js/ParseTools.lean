@@ -64,11 +64,14 @@ def hydrateSettingsIntoEnv (env : JsScope) (s : SettingsManager) : IO Unit := do
   -- Ensure ALL_INCOMING_MODULE_JS_API is populated
   let allIn := dedupPreserveOrder (s.getList "INCOMING_MODULE_JS_API" ++ s.getList "EXTRA_INCOMING_JS_API")
   env.define "ALL_INCOMING_MODULE_JS_API" (← env.mkSet (allIn.map JsVal.str))
-  -- Also expose `ENVIRONMENT_MAY_BE_*` booleans & `POINTER_SIZE`
+  -- Also expose `ENVIRONMENT_MAY_BE_*` booleans & `POINTER_SIZE` / `POINTER_TYPE` / `SIZE_TYPE` / `LONG_TYPE`
   let mem64 := s.getBool "MEMORY64"
   let ptrSize : Float := if mem64 then 8.0 else 4.0
+  let ptrBitsNat : Nat := if mem64 then 64 else 32
   env.define "POINTER_SIZE" (.num ptrSize)
-  env.define "POINTER_TYPE" (.str (if mem64 then "u53" else "u32"))
+  env.define "POINTER_TYPE" (.str s!"u{ptrBitsNat}")
+  env.define "SIZE_TYPE" (.str s!"u{ptrBitsNat}")
+  env.define "LONG_TYPE" (.str s!"i{ptrBitsNat}")
   env.define "FOUR_GB" (.num (4.0 * 1024.0 * 1024.0 * 1024.0))
   env.define "WASM_PAGE_SIZE" (.num 65536.0)
   env.define "TARGET_NOT_SUPPORTED" (.num 2147483647.0)
@@ -126,21 +129,19 @@ private def getNativeTypeSizePure (ty : String) (memory64 : Bool) : Nat :=
     | _ => 4
 
 private def getHeapForTypePure (ty : String) (memory64 wasmBigInt : Bool) : String :=
-  if isPointerTypeStr ty || ty == "*" then
-    if memory64 then "HEAP64" else "HEAP32"
-  else
-    match ty with
-    | "i1" | "i8" => "HEAP8"
-    | "u8" => "HEAPU8"
-    | "i16" => "HEAP16"
-    | "u16" => "HEAPU16"
-    | "i32" => "HEAP32"
-    | "u32" => "HEAPU32"
-    | "i64" | "i53" => if wasmBigInt then "HEAP64" else "HEAP32"
-    | "u64" | "u53" => if wasmBigInt then "HEAPU64" else "HEAPU32"
-    | "float" => "HEAPF32"
-    | "double" => "HEAPF64"
-    | _ => "HEAP32"
+  let effTy := if isPointerTypeStr ty || ty == "*" then (if memory64 then "u64" else "u32") else ty
+  match effTy with
+  | "i1" | "i8" => "HEAP8"
+  | "u8" => "HEAPU8"
+  | "i16" => "HEAP16"
+  | "u16" => "HEAPU16"
+  | "i32" => "HEAP32"
+  | "u32" => "HEAPU32"
+  | "i64" | "i53" => if wasmBigInt then "HEAP64" else "HEAP32"
+  | "u64" | "u53" => if wasmBigInt then "HEAPU64" else "HEAPU32"
+  | "float" => "HEAPF32"
+  | "double" => "HEAPF64"
+  | _ => "HEAP32"
 
 private def getHeapShift (ty : String) (memory64 : Bool) : Nat :=
   match getNativeTypeSizePure ty memory64 with
@@ -150,18 +151,28 @@ private def getHeapShift (ty : String) (memory64 : Bool) : Nat :=
   | 8 => 3
   | _ => 2
 
-private def getHeapOffsetExpr (offset ty : String) (memory64 : Bool) : String :=
-  let sz := getNativeTypeSizePure ty memory64
+private def getHeapOffsetExpr (offset ty : String) (memory64Int : Int) (canAddress2GB : Bool) : String :=
+  let mem64 := memory64Int != 0
+  let sz := getNativeTypeSizePure ty mem64
   if sz == 1 then offset
-  else
-    let sh := getHeapShift ty memory64
+  else if memory64Int == 1 then
     match parseIntAuto offset with
     | some iv => toString (iv / sz)
     | none =>
       if offset.startsWith "(" && offset.endsWith ")" then
-        s!"({offset}>>{sh})"
+        s!"({offset}/{sz})"
       else
-        s!"(({offset})>>{sh})"
+        s!"(({offset})/{sz})"
+  else
+    let sh := getHeapShift ty mem64
+    let op := if canAddress2GB then ">>>" else ">>"
+    match parseIntAuto offset with
+    | some iv => toString (iv / sz)
+    | none =>
+      if offset.startsWith "(" && offset.endsWith ")" then
+        s!"({offset}{op}{sh})"
+      else
+        s!"(({offset}){op}{sh})"
 
 private def getFastValueExpr (a op b : String) : String :=
   if b == "0" && (op == "+" || op == "-") then a
@@ -176,35 +187,54 @@ private def getFastValueExpr (a op b : String) : String :=
       | _ => s!"(({a}){op}({b}))"
     | _, _ => s!"(({a}){op}({b}))"
 
-private def makeGetValuePure (ptr pos ty : String) (unsigned : Bool) (memory64 wasmBigInt : Bool) : String :=
+private def castToBigIntExpr (val : String) : String :=
+  match parseIntAuto (strTrim val) with
+  | some iv =>
+    if iv.natAbs < 9007199254740991 then s!"{strTrim val}n"
+    else s!"BigInt({val})"
+  | none => s!"BigInt({val})"
+
+private def makeGetValuePure (ptr pos ty : String) (unsigned : Bool)
+    (memory64Int : Int) (canAddress2GB wasmBigInt : Bool) : String :=
+  let mem64 := memory64Int != 0
   let effPtr := getFastValueExpr ptr "+" pos
-  if ty == "i53" || ty == "u53" then
-    let signed := if ty == "u53" then "U" else "I"
-    s!"HEAP{signed}53[{getHeapOffsetExpr effPtr "i64" memory64}]"
+  if ty == "i53" then
+    s!"readI53FromI64({effPtr})"
+  else if ty == "u53" then
+    s!"readI53FromU64({effPtr})"
   else if isPointerTypeStr ty || ty == "*" then
-    let heap := if memory64 then (if unsigned then "HEAPU64" else "HEAP64") else (if unsigned then "HEAPU32" else "HEAP32")
-    let raw := s!"{heap}[{getHeapOffsetExpr effPtr ty memory64}]"
-    if memory64 then s!"Number({raw})" else raw
+    let heap := getHeapForTypePure ty mem64 wasmBigInt
+    let raw := s!"{heap}[{getHeapOffsetExpr effPtr ty memory64Int canAddress2GB}]"
+    if mem64 then s!"Number({raw})" else raw
   else
     let effTy :=
       if unsigned then
         match ty with
         | "i8" => "u8" | "i16" => "u16" | "i32" => "u32" | "i64" => "u64" | other => other
       else ty
-    let heap := getHeapForTypePure effTy memory64 wasmBigInt
-    let idx := getHeapOffsetExpr effPtr effTy memory64
+    let heap := getHeapForTypePure effTy mem64 wasmBigInt
+    let idx := getHeapOffsetExpr effPtr effTy memory64Int canAddress2GB
     s!"{heap}[{idx}]"
 
-private def makeSetValuePure (ptr pos value ty : String) (memory64 wasmBigInt : Bool) : String :=
+private def makeSetValuePure (ptr pos value ty : String)
+    (memory64Int : Int) (canAddress2GB wasmBigInt : Bool) : String :=
+  let mem64 := memory64Int != 0
   let effPtr := getFastValueExpr ptr "+" pos
-  let heap := getHeapForTypePure ty memory64 wasmBigInt
-  let idx := getHeapOffsetExpr effPtr ty memory64
-  if (ty == "i64" || ty == "u64") && wasmBigInt then
-    s!"{heap}[{idx}] = BigInt({value})"
-  else if (isPointerTypeStr ty || ty == "*") && memory64 then
-    s!"{heap}[{idx}] = BigInt({value})"
+  if ty == "i53" || ty == "u53" then
+    s!"writeI53ToI64({effPtr}, {value})"
+  else if ty == "i64" && !wasmBigInt then
+    let lo := s!"({value}) >>> 0"
+    let hi := s!"Math.floor(({value}) / 4294967296.0) >>> 0"
+    let p0 := getHeapOffsetExpr effPtr "i32" memory64Int canAddress2GB
+    let p1 := getHeapOffsetExpr (getFastValueExpr effPtr "+" "4") "i32" memory64Int canAddress2GB
+    s!"(tempI64 = [{lo}, {hi}], HEAP32[{p0}] = tempI64[0], HEAP32[{p1}] = tempI64[1])"
   else
-    s!"{heap}[{idx}] = {value}"
+    let heap := getHeapForTypePure ty mem64 wasmBigInt
+    let idx := getHeapOffsetExpr effPtr ty memory64Int canAddress2GB
+    if heap == "HEAP64" || heap == "HEAPU64" then
+      s!"{heap}[{idx}] = {castToBigIntExpr value}"
+    else
+      s!"{heap}[{idx}] = {value}"
 
 /--
 Install ALL Emscripten `parseTools.mjs` compile-time helper functions into `env`!
@@ -212,7 +242,9 @@ Every helper from `src/parseTools.mjs` lines 1213-1275 is registered natively in
 -/
 def installParseTools (env : JsScope) (cts : CompileTimeState) : IO Unit := do
   let s := cts.settings
-  let mem64 := s.getBool "MEMORY64"
+  let mem64Int := s.getInt "MEMORY64"
+  let mem64 := mem64Int != 0
+  let canAddress2GB := s.getBool "CAN_ADDRESS_2GB"
   let wasmBigInt := s.getBool "WASM_BIGINT"
   let assertions := s.getBool "ASSERTIONS"
   let pthreads := s.getBool "PTHREADS"
@@ -331,6 +363,7 @@ def installParseTools (env : JsScope) (cts : CompileTimeState) : IO Unit := do
     "<parseTools:getNativeTypeSize>"
   let _ ← env.defineNative "getBitWidth" fun sc _ args => do
     let ty ← sc.toJsString (args.getD 0 (.str "i32"))
+    if ty == "i53" || ty == "u53" then return .num 53.0
     return .num (Float.ofNat (getNativeTypeSizePure ty mem64 * 8))
   let _ ← env.defineNative "getHeapForType" fun sc _ args => do
     let ty ← sc.toJsString (args.getD 0 (.str "i32"))
@@ -338,7 +371,7 @@ def installParseTools (env : JsScope) (cts : CompileTimeState) : IO Unit := do
   let _ ← env.defineNative "getHeapOffset" fun sc _ args => do
     let off ← sc.toJsString (args.getD 0 (.str "0"))
     let ty ← sc.toJsString (args.getD 1 (.str "i32"))
-    return .str (getHeapOffsetExpr off ty mem64)
+    return .str (getHeapOffsetExpr off ty mem64Int canAddress2GB)
   let _ ← env.defineNative "getFastValue" fun sc _ args => do
     let a ← sc.toJsString (args.getD 0 (.str "0"))
     let op ← sc.toJsString (args.getD 1 (.str "+"))
@@ -353,21 +386,25 @@ def installParseTools (env : JsScope) (cts : CompileTimeState) : IO Unit := do
     let pos ← sc.toJsString (args.getD 1 (.str "0"))
     let ty ← sc.toJsString (args.getD 2 (.str "i32"))
     let unsigned := (args.getD 4 (.bool false)).isTruthy
-    return .str (makeGetValuePure ptr pos ty unsigned mem64 wasmBigInt)
+    return .str (makeGetValuePure ptr pos ty unsigned mem64Int canAddress2GB wasmBigInt)
   let _ ← env.defineNative "makeSetValue" fun sc _ args => do
     let ptr ← sc.toJsString (args.getD 0 (.str "0"))
     let pos ← sc.toJsString (args.getD 1 (.str "0"))
     let val ← sc.toJsString (args.getD 2 (.str "0"))
     let ty ← sc.toJsString (args.getD 3 (.str "i32"))
-    return .str (makeSetValuePure ptr pos val ty mem64 wasmBigInt)
+    return .str (makeSetValuePure ptr pos val ty mem64Int canAddress2GB wasmBigInt)
   let _ ← env.defineNative "makeHEAPView" fun sc _ args => do
-    let ty ← sc.toJsString (args.getD 0 (.str "U8"))
+    let which ← sc.toJsString (args.getD 0 (.str "U8"))
     let start ← sc.toJsString (args.getD 1 (.str "0"))
     let stop ← sc.toJsString (args.getD 2 (.str "0"))
-    let sh := match ty with | "U8" | "8" => 0 | "U16" | "16" => 1 | "U32" | "32" | "F32" => 2 | _ => 3
-    let sExpr := if sh == 0 then start else s!"(({start})>>>{sh})"
-    let eExpr := if sh == 0 then stop else s!"(({stop})>>>{sh})"
-    return .str s!"HEAP{ty}.subarray({sExpr}, {eExpr})"
+    let ty := match which with
+      | "8" => "i8" | "U8" => "u8" | "16" => "i16" | "U16" => "u16"
+      | "32" => "i32" | "U32" => "u32" | "64" => "i64" | "U64" => "u64"
+      | "F32" => "float" | "F64" => "double" | _ => "u8"
+    let heap := getHeapForTypePure ty mem64 wasmBigInt
+    let sExpr := getHeapOffsetExpr start ty mem64Int canAddress2GB
+    let eExpr := getHeapOffsetExpr stop ty mem64Int canAddress2GB
+    return .str s!"{heap}.subarray(({sExpr}), {eExpr})"
   let _ ← env.defineNative "getHeapViewOrCopy" fun sc _ args => do
     let heap ← sc.toJsString (args.getD 0 (.str "HEAPU8"))
     let start ← sc.toJsString (args.getD 1 (.str "0"))
@@ -390,7 +427,7 @@ def installParseTools (env : JsScope) (cts : CompileTimeState) : IO Unit := do
     return .str (if mem64 then s!"BigInt({x})" else x)
   let _ ← env.defineNative "splitI64" fun sc _ args => do
     let x ← sc.toJsString (args.getD 0 (.str ""))
-    return .str (if wasmBigInt then x else s!"{x} >>> 0, ({x} / 4294967296) >>> 0")
+    return .str (if wasmBigInt then castToBigIntExpr x else s!"{x} >>> 0, ({x} / 4294967296) >>> 0")
   let _ ← env.defineNative "defineI64Param" fun sc _ args => do
     let nm ← sc.toJsString (args.getD 0 (.str "x"))
     return .str (if wasmBigInt then nm else s!"{nm}_low, {nm}_high")

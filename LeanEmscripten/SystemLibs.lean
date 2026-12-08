@@ -28,8 +28,8 @@ structure SysLibSpec where
 
 /-- Compute `-mt` / `-ww` / `` suffix and flags for `MTLibrary`. -/
 private def mtSuffixAndFlags (s : SettingsManager) : String × Array String :=
-  if s.getBool "PTHREADS" then ("-mt", #["-pthread"])
-  else if s.getBool "SHARED_MEMORY" then ("-ww", #["-matomics", "-mbulk-memory", "-D__EMSCRIPTEN_WASM_WORKERS__=1"])
+  if s.getBool "PTHREADS" then ("-mt", #["-pthread", "-D__EMSCRIPTEN_SHARED_MEMORY__=1"])
+  else if s.getBool "SHARED_MEMORY" then ("-ww", #["-matomics", "-mbulk-memory", "-D__EMSCRIPTEN_SHARED_MEMORY__=1", "-D__EMSCRIPTEN_WASM_WORKERS__=1"])
   else ("", #["-mthread-model", "single", "-fno-threadsafe-statics"])
 
 /-- Compute exception-handling suffix and flags for `ExceptionLibrary`. -/
@@ -639,10 +639,10 @@ def buildSystemLib (cfg : Config) (cache : Cache) (s : SettingsManager) (opts : 
             if strContainsSubstr patched blockAnchor then
               patched := patched.replace blockAnchor
                 "  unsigned char* block = emscripten_builtin_malloc(size);\n  if (!block) {\n    return EAGAIN;\n  }\n  memset(block, 0, zero_size);"
-            let mboxAnchor := "  _emscripten_thread_mailbox_init(new);\n"
-            if strContainsSubstr patched mboxAnchor && !strContainsSubstr patched "if (!new->mailbox)" then
-              patched := patched.replace mboxAnchor
-                "  _emscripten_thread_mailbox_init(new);\n  if (!new->mailbox) {\n    emscripten_builtin_free(block);\n    return EAGAIN;\n  }\n"
+              let mboxAnchor := "  _emscripten_thread_mailbox_init(new);\n"
+              if strContainsSubstr patched mboxAnchor && !strContainsSubstr patched "if (!new->mailbox)" then
+                patched := patched.replace mboxAnchor
+                  "  _emscripten_thread_mailbox_init(new);\n  if (!new->mailbox) {\n    emscripten_builtin_free(block);\n    return EAGAIN;\n  }\n"
             if patched != rawTxt then
               let patchedFile := tmpDir / "pthread_create_patched.c"
               IO.FS.writeFile patchedFile patched
