@@ -881,15 +881,18 @@ def emitDceGraph (jsCode : String) (wasmExports : Array String)
     let reaches := if strContainsSubstr jsCode fld then #["emcc$def$" ++ fld] else #[]
     nodes := nodes.push { name := nName, «import» := some (modNm, fld), reaches := reaches }
 
-  -- Scan top-level JS defs for edges between JS defs and Wasm exports
+  -- Scan top-level JS defs AND top-level executable statements for edges between JS defs and Wasm exports
   match parseJsProgram jsCode with
   | .ok prog =>
     let mut defNames : Std.HashSet String := {}
     for st in prog.stmts do
       if let some nm := topLevelDeclName? st then defNames := defNames.insert nm
+    let mut topLevelReaches : Array String := #[]
+    let mut topLevelSeen : Std.HashSet String := {}
     for st in prog.stmts do
-      if let some nm := topLevelDeclName? st then
-        let ids := collectStmtIdents st
+      let ids := collectStmtIdents st
+      match topLevelDeclName? st with
+      | some nm =>
         let mut reaches : Array String := #[]
         for id in ids.toList do
           if id != nm then
@@ -897,8 +900,27 @@ def emitDceGraph (jsCode : String) (wasmExports : Array String)
             let dem := demangleCSymbol id
             if let some en := exportNodeNames.get? dem then reaches := reaches.push en
             else if let some en := exportNodeNames.get? id then reaches := reaches.push en
-        let isRoot := !isRemovableDecl st || nm == "run" || nm == "createWasm" || nm == "Module"
+        let isRoot := !isRemovableDecl st || dcePinnedRoots.contains nm ||
+                      nm.startsWith "dynCall_" || nm.startsWith "invoke_"
         nodes := nodes.push { name := "emcc$def$" ++ nm, root := isRoot, reaches := reaches }
+      | none =>
+        for id in ids.toList do
+          if defNames.contains id then
+            let target := "emcc$def$" ++ id
+            if !topLevelSeen.contains target then
+              topLevelSeen := topLevelSeen.insert target
+              topLevelReaches := topLevelReaches.push target
+          let dem := demangleCSymbol id
+          if let some en := exportNodeNames.get? dem then
+            if !topLevelSeen.contains en then
+              topLevelSeen := topLevelSeen.insert en
+              topLevelReaches := topLevelReaches.push en
+          else if let some en := exportNodeNames.get? id then
+            if !topLevelSeen.contains en then
+              topLevelSeen := topLevelSeen.insert en
+              topLevelReaches := topLevelReaches.push en
+    if !topLevelReaches.isEmpty then
+      nodes := nodes.push { name := "emcc$js_toplevel", root := true, reaches := topLevelReaches }
   | .error _ => pure ()
   return nodes
 

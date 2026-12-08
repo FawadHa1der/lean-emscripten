@@ -61,7 +61,7 @@ echo "Workdir: $WORKDIR"
 # 1. C & C++ Optimization Ladder + Differential Verification vs Upstream 7.0.3
 # ---------------------------------------------------------------------------
 echo ""
-echo "[1/10] C & C++ Optimization Ladder + Differential Check vs Upstream Emscripten 7.0.3"
+echo "[1/11] C & C++ Optimization Ladder + Differential Check vs Upstream Emscripten 7.0.3"
 T1="$WORKDIR/t1"
 mkdir -p "$T1"
 
@@ -159,7 +159,7 @@ done
 # 2. Multi-file Compilation + Static Archives (emar, emranlib, emnm, emsize, emstrip)
 # ---------------------------------------------------------------------------
 echo ""
-echo "[2/10] Multi-file Compilation & Static Archives"
+echo "[2/11] Multi-file Compilation & Static Archives"
 T2="$WORKDIR/t2"
 mkdir -p "$T2"
 cat > "$T2/a.c" <<'EOF'
@@ -202,7 +202,7 @@ fi
 # 3. Exceptions (-fwasm-exceptions, -fexceptions) & setjmp/longjmp
 # ---------------------------------------------------------------------------
 echo ""
-echo "[3/10] Exceptions & Setjmp/Longjmp"
+echo "[3/11] Exceptions & Setjmp/Longjmp"
 T3="$WORKDIR/t3"
 mkdir -p "$T3"
 cat > "$T3/eh.cpp" <<'EOF'
@@ -270,7 +270,7 @@ fi
 # 4. JS Interop, Custom --js-library, --pre-js/--post-js/--extern-pre/post-js
 # ---------------------------------------------------------------------------
 echo ""
-echo "[4/10] JS Interop & Custom Hooks"
+echo "[4/11] JS Interop & Custom Hooks"
 T4="$WORKDIR/t4"
 mkdir -p "$T4"
 cat > "$T4/lib_custom.js" <<'EOF'
@@ -334,7 +334,7 @@ fi
 # 5. Output Formats (.mjs, .html, MINIMAL_RUNTIME, STANDALONE_WASM, SINGLE_FILE)
 # ---------------------------------------------------------------------------
 echo ""
-echo "[5/10] Output Formats (.mjs, .html, MINIMAL_RUNTIME, STANDALONE_WASM, SINGLE_FILE)"
+echo "[5/11] Output Formats (.mjs, .html, MINIMAL_RUNTIME, STANDALONE_WASM, SINGLE_FILE)"
 T5="$WORKDIR/t5"
 mkdir -p "$T5"
 cat > "$T5/hello.c" <<'EOF'
@@ -436,7 +436,7 @@ fi
 # 6. Memory & ABI Modes (ALLOW_MEMORY_GROWTH, INITIAL_MEMORY, MEMORY64, WASM_BIGINT=0, EVAL_CTORS, SAFE_HEAP)
 # ---------------------------------------------------------------------------
 echo ""
-echo "[6/10] Memory & ABI Modes"
+echo "[6/11] Memory & ABI Modes"
 T6="$WORKDIR/t6"
 mkdir -p "$T6"
 cat > "$T6/grow.c" <<'EOF'
@@ -521,7 +521,7 @@ fi
 # 7. Virtual Filesystem (--preload-file, --embed-file, file_packager --lz4)
 # ---------------------------------------------------------------------------
 echo ""
-echo "[7/10] Virtual Filesystem (Pure Lean file_packager)"
+echo "[7/11] Virtual Filesystem (Pure Lean file_packager)"
 T7="$WORKDIR/t7"
 mkdir -p "$T7/assets"
 printf "Hello from Lean Virtual FS!" > "$T7/assets/msg.txt"
@@ -580,7 +580,7 @@ fi
 # 8. Dynamic Linking, Asyncify, Wasm2Js, Pthreads, Embind
 # ---------------------------------------------------------------------------
 echo ""
-echo "[8/10] Dynamic Linking, Asyncify, Wasm2Js, Pthreads, Embind"
+echo "[8/11] Dynamic Linking, Asyncify, Wasm2Js, Pthreads, Embind"
 T8="$WORKDIR/t8"
 mkdir -p "$T8"
 
@@ -861,7 +861,7 @@ fi
 # 9. Debug, Symbols & All Companion CLI Tools
 # ---------------------------------------------------------------------------
 echo ""
-echo "[9/10] Debug, Symbols & All Companion CLI Tools"
+echo "[9/11] Debug, Symbols & All Companion CLI Tools"
 T9="$WORKDIR/t9"
 mkdir -p "$T9"
 
@@ -1117,7 +1117,7 @@ check_eq "emcc --js-transform ran in place" "$TX_OUT" "TX_OK,cli=42,"
 # 10. STRICT LLVM-ONLY ISOLATION PROOF (ZERO Python, ZERO Binaryen, ZERO Node during build!)
 # ---------------------------------------------------------------------------
 echo ""
-echo "[10/10] STRICT LLVM-ONLY ISOLATION PROOF (No Python, No Binaryen, No Node during compile/link!)"
+echo "[10/11] STRICT LLVM-ONLY ISOLATION PROOF (No Python, No Binaryen, No Node during compile/link!)"
 T10="$WORKDIR/t10"
 ISO_BIN="$T10/iso_bin"
 mkdir -p "$ISO_BIN" "$T10/out"
@@ -1165,6 +1165,10 @@ run_check "isolated emcc -sMEMORY64=2 lowering" run_isolated "$BIN/emcc" -O1 -sM
 run_check "isolated emcc -sEMULATE_FUNCTION_POINTER_CASTS=1" run_isolated "$BIN/emcc" -O1 -sEMULATE_FUNCTION_POINTER_CASTS=1 "$T8/fpcast.c" -o "$T10/out/iso_fpcast.js"
 run_check "isolated emcc --emit-minification-map" run_isolated "$BIN/emcc" -O2 --emit-minification-map "$T10/out/iso.min.map" "$T5/hello.c" -o "$T10/out/iso_min.js"
 run_check "isolated emcc -sSAFE_HEAP=1" run_isolated "$BIN/emcc" -O0 -sSAFE_HEAP=1 "$T8/null_deref.c" -o "$T10/out/iso_sh.js"
+run_check "isolated emcc -O3 --closure 1" run_isolated "$BIN/emcc" -O3 --closure 1 "$T1/bench.c" -o "$T10/out/iso_closure.js"
+run_check "isolated emcc -O2 -sASYNCIFY=1" run_isolated "$BIN/emcc" -O2 -sASYNCIFY=1 "$T5/hello.c" -o "$T10/out/iso_async.js"
+run_check "isolated emcc -sWASMFS=1" run_isolated "$BIN/emcc" -O1 -sWASMFS=1 "$T5/hello.c" -o "$T10/out/iso_wasmfs.js"
+run_check "isolated emcoverage report" run_isolated env EMCOVERAGE_DIR="$T10/out/iso_cov" "$BIN/emcoverage" report
 run_check "isolated file_packager --lz4" run_isolated "$BIN/file_packager" "$T10/out/iso_lz4.data" --preload "$T7/assets/big.txt@/big.txt" --js-output="$T10/out/iso_lz4.js" --lz4
 run_check "isolated webidl_binder" run_isolated "$BIN/webidl_binder" "$T9/idl/counter.idl" "$T10/out/iso_glue"
 run_check "isolated emsymbolizer -s dwarf" run_isolated "$BIN/emsymbolizer" -s dwarf "$T9/dbg.wasm" "$SYM_OFF"
@@ -1173,6 +1177,9 @@ run_check "isolated empath-split" run_isolated "$BIN/empath-split" "$T9/split/bo
 
 # Verify isolated outputs execute accurately (outside isolated env)
 check_eq "isolated emcc -O2 output matches upstream" "$("$NODE_BIN" "$T10/out/iso_o2.js" hello 2>&1)" "$REF_C_OUT"
+check_eq "isolated emcc -O3 --closure 1 output matches upstream" "$("$NODE_BIN" "$T10/out/iso_closure.js" hello 2>&1)" "$REF_C_OUT"
+check_eq "isolated emcc -O2 -sASYNCIFY=1 output" "$("$NODE_BIN" "$T10/out/iso_async.js" 2>&1)" "hi=42"
+check_eq "isolated emcc -sWASMFS=1 output" "$("$NODE_BIN" "$T10/out/iso_wasmfs.js" 2>&1)" "hi=42"
 check_eq "isolated emcc SINGLE_FILE=1 output" "$("$NODE_BIN" "$T10/out/iso_single.js" 2>&1)" "hi=42"
 check_eq "isolated emcc WASM=0 rich output" "$("$NODE_BIN" "$T10/out/iso_w2j.js" 2>&1)" "w2j_rich=120,150"
 check_eq "isolated emcc MEMORY64=2 output" "$("$NODE_BIN" "$T10/out/iso_m64_2.js" 2>&1)" "m64_2_ptr=8"
@@ -1180,6 +1187,527 @@ check_eq "isolated emcc fpcast-emu output" "$("$NODE_BIN" "$T10/out/iso_fpcast.j
 check_eq "isolated emcc minified output" "$("$NODE_BIN" "$T10/out/iso_min.js" 2>&1)" "hi=42"
 check_eq "isolated em++ -fwasm-exceptions output" "$("$NODE_BIN" "$T10/out/iso_eh.js" 2>&1)" "caught:boom_err"
 check_eq "isolated --preload-file output" "$("$NODE_BIN" "$T10/out/iso_pre.js" 2>&1)" "read(27):Hello from Lean Virtual FS!"
+
+# ---------------------------------------------------------------------------
+# 11. Production Drop-In Parity (Phases P1-P6: Full-CFG Asyncify/JSPI, Deep Opt,
+#     Official Ports, 13 Advanced Runtime Modes, --closure 1/2, emcoverage/EMPROFILE)
+# ---------------------------------------------------------------------------
+echo ""
+echo "[11/11] Production Drop-In Parity (Phases P1-P6)"
+T11="$WORKDIR/t11"
+mkdir -p "$T11"
+
+# 11a. Phase P1: Full-CFG Asyncify Torture (-O0/-O2/-O3) + Live JSPI (ASYNCIFY=2 / JSPI=1)
+cat > "$T11/async_torture.c" <<'EOF'
+#include <stdio.h>
+#include <emscripten.h>
+
+EM_ASYNC_JS(int, async_add, (int a, int b), {
+  await new Promise(r => setTimeout(r, 1));
+  return a + b;
+});
+
+__attribute__((noinline)) int rec_async(int n) {
+  if (n <= 0) return 0;
+  int sub = rec_async(n - 1);
+  return async_add(sub, n);
+}
+
+int main(void) {
+  int total = 0;
+  for (int i = 1; i <= 4; i++) {
+    int base = i * 10;
+    int v = (i % 2 == 0) ? async_add(base, i) : async_add(base, i * 2);
+    total += v;
+  }
+  int r = rec_async(4);
+  int sw = 0;
+  for (int k = 0; k < 3; k++) {
+    switch (k) {
+      case 0: sw += async_add(1, 2); break;
+      case 1: sw += async_add(3, 4); break;
+      default: sw += async_add(5, 6); break;
+    }
+  }
+  printf("async_torture=%d,%d,%d\n", total, r, sw);
+  return 0;
+}
+EOF
+
+for OPT in -O0 -O2 -O3; do
+  if "$BIN/emcc" "$OPT" -sASYNCIFY=1 "$T11/async_torture.c" -o "$T11/at_${OPT#-}.js" >"$T11/at_${OPT#-}.log" 2>&1; then
+    run_check "P1 Asyncify torture $OPT wasm-validate" "$WASM_VALIDATE" "$T11/at_${OPT#-}.wasm"
+    check_eq "P1 Asyncify torture $OPT live output" "$("$NODE_BIN" "$T11/at_${OPT#-}.js" 2>&1)" "async_torture=114,10,21"
+  else
+    fail "P1 Asyncify torture $OPT compile" "$(tail -n 6 "$T11/at_${OPT#-}.log" | tr '\n' ' ')"
+  fi
+done
+
+if "$BIN/emcc" -O2 -sJSPI=1 "$T11/async_torture.c" -o "$T11/at_jspi.js" >"$T11/at_jspi.log" 2>&1; then
+  check_eq "P1 Live JSPI (-sJSPI=1) in Node 24" "$("$NODE_BIN" --experimental-wasm-jspi "$T11/at_jspi.js" 2>&1)" "async_torture=114,10,21"
+else
+  fail "P1 JSPI compile" "$(tail -n 6 "$T11/at_jspi.log" | tr '\n' ' ')"
+fi
+
+# 11b. Phase P2: Loop-based C++ CtorEval, MEMORY64=2+SIMD, Wasm2Js+SIMD, Wasm -O0 -> -Oz Shrinkage
+cat > "$T11/ctor_loop.cpp" <<'EOF'
+#include <stdio.h>
+static int tbl[6];
+struct InitLoop {
+  InitLoop() {
+    int acc = 0;
+    for (int i = 0; i < 6; i++) { acc += (i + 1) * 3; tbl[i] = acc; }
+  }
+};
+static InitLoop g_loop;
+int main() { printf("ctor_loop=%d,%d\n", tbl[0], tbl[5]); return 0; }
+EOF
+if "$BIN/em++" -O2 -sEVAL_CTORS=1 "$T11/ctor_loop.cpp" -o "$T11/ctor_loop.js" >"$T11/ctor_loop.log" 2>&1; then
+  run_check "P2 CtorEval loop wasm-validate" "$WASM_VALIDATE" "$T11/ctor_loop.wasm"
+  check_eq "P2 CtorEval loop output" "$("$NODE_BIN" "$T11/ctor_loop.js" 2>&1)" "ctor_loop=3,63"
+else
+  fail "P2 CtorEval loop compile" "$(tail -n 6 "$T11/ctor_loop.log" | tr '\n' ' ')"
+fi
+
+cat > "$T11/m64_simd.c" <<'EOF'
+#include <stdio.h>
+#include <wasm_simd128.h>
+int main(void) {
+  int a[4] = {10, 20, 30, 40};
+  int b[4] = {1, 2, 3, 4};
+  int c[4] = {0};
+  v128_t va = wasm_v128_load(a);
+  v128_t vb = wasm_v128_load(b);
+  wasm_v128_store(c, wasm_i32x4_add(va, vb));
+  printf("m64_simd=%zu:%d,%d,%d,%d\n", sizeof(void*), c[0], c[1], c[2], c[3]);
+  return 0;
+}
+EOF
+if "$BIN/emcc" -O2 -sMEMORY64=2 -msimd128 "$T11/m64_simd.c" -o "$T11/m64_simd.js" >"$T11/m64_simd.log" 2>&1; then
+  run_check "P2 MEMORY64=2 + SIMD wasm32 validate" "$WASM_VALIDATE" "$T11/m64_simd.wasm"
+  check_eq "P2 MEMORY64=2 + SIMD output" "$("$NODE_BIN" "$T11/m64_simd.js" 2>&1)" "m64_simd=8:11,22,33,44"
+else
+  fail "P2 MEMORY64=2 + SIMD compile" "$(tail -n 6 "$T11/m64_simd.log" | tr '\n' ' ')"
+fi
+
+cat > "$T11/w2js_simd.c" <<'EOF'
+#include <stdio.h>
+#include <wasm_simd128.h>
+int main(void) {
+  float a[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+  float c[4] = {0};
+  v128_t va = wasm_v128_load(a);
+  wasm_v128_store(c, wasm_f32x4_add(va, va));
+  printf("w2js_simd=%.1f,%.1f,%.1f,%.1f\n", c[0], c[1], c[2], c[3]);
+  return 0;
+}
+EOF
+if "$BIN/emcc" -O1 -sWASM=0 -msimd128 "$T11/w2js_simd.c" -o "$T11/w2js_simd.js" >"$T11/w2js_simd.log" 2>&1; then
+  check_eq "P2 Wasm2Js scalarized SIMD output" "$("$NODE_BIN" "$T11/w2js_simd.js" 2>&1)" "w2js_simd=2.0,4.0,6.0,8.0"
+else
+  fail "P2 Wasm2Js SIMD compile" "$(tail -n 6 "$T11/w2js_simd.log" | tr '\n' ' ')"
+fi
+
+SZ_WASM_O0=$(wc -c < "$T1/lean_c_O0.wasm")
+SZ_WASM_OZ=$(wc -c < "$T1/lean_c_Oz.wasm")
+if [[ "$SZ_WASM_OZ" -lt "$SZ_WASM_O0" ]]; then
+  pass "P2 Wasm -Oz shrinks binary vs -O0 (${SZ_WASM_O0}B -> ${SZ_WASM_OZ}B)"
+else
+  fail "P2 Wasm -Oz shrinkage" "O0=${SZ_WASM_O0}B Oz=${SZ_WASM_OZ}B"
+fi
+
+# 11c. Phase P3: Real Official Ports (zlib, bzip2, sqlite3, libpng+zlib)
+cat > "$T11/port_zlib.c" <<'EOF'
+#include <stdio.h>
+#include <string.h>
+#include <zlib.h>
+int main(void) {
+  const char *msg = "lean-emscripten-zlib-roundtrip-ok!";
+  unsigned char comp[256], out[256];
+  uLongf clen = sizeof(comp), olen = sizeof(out);
+  if (compress2(comp, &clen, (const Bytef*)msg, strlen(msg)+1, 6) != Z_OK) return 1;
+  if (uncompress(out, &olen, comp, clen) != Z_OK) return 2;
+  printf("zlib=%s\n", (char*)out);
+  return 0;
+}
+EOF
+if "$BIN/emcc" -O2 -sUSE_ZLIB=1 "$T11/port_zlib.c" -o "$T11/port_zlib.js" >"$T11/port_zlib.log" 2>&1; then
+  check_eq "P3 official port zlib roundtrip" "$("$NODE_BIN" "$T11/port_zlib.js" 2>&1)" "zlib=lean-emscripten-zlib-roundtrip-ok!"
+else
+  fail "P3 port zlib compile" "$(tail -n 6 "$T11/port_zlib.log" | tr '\n' ' ')"
+fi
+
+cat > "$T11/port_bz2.c" <<'EOF'
+#include <stdio.h>
+#include <string.h>
+#include <bzlib.h>
+int main(void) {
+  const char *msg = "lean-emscripten-bzip2-ok";
+  char comp[512], out[512];
+  unsigned int clen = sizeof(comp), olen = sizeof(out);
+  if (BZ2_bzBuffToBuffCompress(comp, &clen, (char*)msg, strlen(msg)+1, 1, 0, 0) != BZ_OK) return 1;
+  if (BZ2_bzBuffToBuffDecompress(out, &olen, comp, clen, 0, 0) != BZ_OK) return 2;
+  printf("bz2=%s\n", out);
+  return 0;
+}
+EOF
+if "$BIN/emcc" -O2 -sUSE_BZIP2=1 "$T11/port_bz2.c" -o "$T11/port_bz2.js" >"$T11/port_bz2.log" 2>&1; then
+  check_eq "P3 official port bzip2 roundtrip" "$("$NODE_BIN" "$T11/port_bz2.js" 2>&1)" "bz2=lean-emscripten-bzip2-ok"
+else
+  fail "P3 port bzip2 compile" "$(tail -n 6 "$T11/port_bz2.log" | tr '\n' ' ')"
+fi
+
+cat > "$T11/port_sqlite.c" <<'EOF'
+#include <stdio.h>
+#include <sqlite3.h>
+static int cb(void *u, int argc, char **argv, char **col) {
+  (void)u; (void)col;
+  if (argc >= 2) printf("sql=%s:%s\n", argv[0], argv[1]);
+  return 0;
+}
+int main(void) {
+  sqlite3 *db = NULL;
+  if (sqlite3_open(":memory:", &db) != SQLITE_OK) return 1;
+  sqlite3_exec(db, "CREATE TABLE t(k TEXT, v INT); INSERT INTO t VALUES('lean', 42); SELECT k, v FROM t;", cb, NULL, NULL);
+  sqlite3_close(db);
+  return 0;
+}
+EOF
+if "$BIN/emcc" -O2 -sUSE_SQLITE3=1 "$T11/port_sqlite.c" -o "$T11/port_sqlite.js" >"$T11/port_sqlite.log" 2>&1; then
+  check_eq "P3 official port sqlite3 in-memory SQL" "$("$NODE_BIN" "$T11/port_sqlite.js" 2>&1)" "sql=lean:42"
+else
+  fail "P3 port sqlite3 compile" "$(tail -n 6 "$T11/port_sqlite.log" | tr '\n' ' ')"
+fi
+
+cat > "$T11/port_png.c" <<'EOF'
+#include <stdio.h>
+#include <png.h>
+int main(void) {
+  png_structp p = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
+  printf("png=%d\n", p != NULL ? 1 : 0);
+  if (p) png_destroy_read_struct(&p, NULL, NULL);
+  return 0;
+}
+EOF
+if "$BIN/emcc" -O2 -sUSE_LIBPNG=1 "$T11/port_png.c" -o "$T11/port_png.js" >"$T11/port_png.log" 2>&1; then
+  check_eq "P3 official port libpng (+ transitive zlib)" "$("$NODE_BIN" "$T11/port_png.js" 2>&1)" "png=1"
+else
+  fail "P3 port libpng compile" "$(tail -n 6 "$T11/port_png.log" | tr '\n' ' ')"
+fi
+
+# 11d. Phase P4: All 13 Advanced Runtime Modes
+# 1) WASMFS=1
+cat > "$T11/wfs.c" <<'EOF'
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+int main(void) {
+  FILE *f = fopen("/tmp_wfs.txt", "wb");
+  if (!f) return 1;
+  fwrite("wasmfs_ok_42", 1, 12, f);
+  fclose(f);
+  struct stat st;
+  stat("/tmp_wfs.txt", &st);
+  char buf[32] = {0};
+  f = fopen("/tmp_wfs.txt", "rb");
+  fread(buf, 1, 12, f);
+  fclose(f);
+  unlink("/tmp_wfs.txt");
+  int gone = (fopen("/tmp_wfs.txt", "rb") == NULL) ? 1 : 0;
+  printf("wfs=%s:sz=%lld:gone=%d\n", buf, (long long)st.st_size, gone);
+  return 0;
+}
+EOF
+if "$BIN/emcc" -O1 -sWASMFS=1 "$T11/wfs.c" -o "$T11/wfs.js" >"$T11/wfs.log" 2>&1; then
+  check_eq "P4 WASMFS=1 live FS operations" "$("$NODE_BIN" "$T11/wfs.js" 2>&1)" "wfs=wasmfs_ok_42:sz=12:gone=1"
+else
+  fail "P4 WASMFS=1 compile" "$(tail -n 6 "$T11/wfs.log" | tr '\n' ' ')"
+fi
+
+# 2) PROXY_TO_PTHREAD=1
+cat > "$T11/proxy_pt.c" <<'EOF'
+#include <stdio.h>
+#include <emscripten/threading.h>
+int main(void) {
+  printf("proxy_to_pthread=%d\n", emscripten_is_main_runtime_thread() ? 0 : 1);
+  return 0;
+}
+EOF
+if "$BIN/emcc" -O1 -pthread -sPROXY_TO_PTHREAD=1 -sEXIT_RUNTIME=1 "$T11/proxy_pt.c" -o "$T11/proxy_pt.js" >"$T11/proxy_pt.log" 2>&1; then
+  check_eq "P4 PROXY_TO_PTHREAD=1 runs main off main thread" "$(timeout 15 "$NODE_BIN" "$T11/proxy_pt.js" 2>&1)" "proxy_to_pthread=1"
+else
+  fail "P4 PROXY_TO_PTHREAD=1 compile" "$(tail -n 6 "$T11/proxy_pt.log" | tr '\n' ' ')"
+fi
+
+# 3) WASM_WORKERS=1
+cat > "$T11/ww.c" <<'EOF'
+#include <stdio.h>
+#include <emscripten/wasm_worker.h>
+int main(void) {
+  printf("wasm_worker_main=%d\n", emscripten_current_thread_is_wasm_worker() ? 1 : 0);
+  return 0;
+}
+EOF
+if "$BIN/emcc" -O1 -sWASM_WORKERS=1 "$T11/ww.c" -o "$T11/ww.js" >"$T11/ww.log" 2>&1; then
+  run_check "P4 WASM_WORKERS=1 wasm-validate --enable-threads" "$WASM_VALIDATE" --enable-threads "$T11/ww.wasm"
+  check_eq "P4 WASM_WORKERS=1 live execution" "$("$NODE_BIN" "$T11/ww.js" 2>&1)" "wasm_worker_main=0"
+else
+  fail "P4 WASM_WORKERS=1 compile" "$(tail -n 6 "$T11/ww.log" | tr '\n' ' ')"
+fi
+
+# 4) SUPPORT_BIG_ENDIAN=1
+cat > "$T11/be.c" <<'EOF'
+#include <stdio.h>
+#include <stdint.h>
+int main(void) {
+  uint32_t x = 0x12345678u;
+  printf("be=%08x\n", x);
+  return 0;
+}
+EOF
+if "$BIN/emcc" -O1 -sSUPPORT_BIG_ENDIAN=1 "$T11/be.c" -o "$T11/be.js" >"$T11/be.log" 2>&1; then
+  check_eq "P4 SUPPORT_BIG_ENDIAN=1 live execution" "$("$NODE_BIN" "$T11/be.js" 2>&1)" "be=12345678"
+else
+  fail "P4 SUPPORT_BIG_ENDIAN=1 compile" "$(tail -n 6 "$T11/be.log" | tr '\n' ' ')"
+fi
+
+# 5) STACK_OVERFLOW_CHECK=2 + ASSERTIONS=2
+if "$BIN/emcc" -O1 -sSTACK_OVERFLOW_CHECK=2 -sASSERTIONS=2 "$T5/hello.c" -o "$T11/stk2.js" >"$T11/stk2.log" 2>&1; then
+  run_check "P4 STACK_OVERFLOW_CHECK=2 wasm-validate" "$WASM_VALIDATE" "$T11/stk2.wasm"
+  check_eq "P4 STACK_OVERFLOW_CHECK=2 + ASSERTIONS=2 execution" "$("$NODE_BIN" "$T11/stk2.js" 2>&1)" "hi=42"
+else
+  fail "P4 STACK_OVERFLOW_CHECK=2 compile" "$(tail -n 6 "$T11/stk2.log" | tr '\n' ' ')"
+fi
+
+# 6) DYNAMIC_EXECUTION=0 + STRICT=1
+if "$BIN/emcc" -O2 -sDYNAMIC_EXECUTION=0 -sSTRICT=1 "$T5/hello.c" -o "$T11/strict.js" >"$T11/strict.log" 2>&1; then
+  check_eq "P4 DYNAMIC_EXECUTION=0 + STRICT=1 execution" "$("$NODE_BIN" "$T11/strict.js" 2>&1)" "hi=42"
+else
+  fail "P4 DYNAMIC_EXECUTION=0 + STRICT=1 compile" "$(tail -n 6 "$T11/strict.log" | tr '\n' ' ')"
+fi
+
+# 7) FETCH=1
+cat > "$T11/fetch_test.c" <<'EOF'
+#include <stdio.h>
+#include <emscripten/fetch.h>
+int main(void) {
+  emscripten_fetch_attr_t attr;
+  attr.requestMethod[0] = 'X';
+  emscripten_fetch_attr_init(&attr);
+  printf("fetch_init=%d\n", attr.requestMethod[0] == 0 ? 1 : 0);
+  return 0;
+}
+EOF
+if "$BIN/emcc" -O1 -sFETCH=1 "$T11/fetch_test.c" -o "$T11/fetch_test.js" >"$T11/fetch_test.log" 2>&1; then
+  check_eq "P4 FETCH=1 emscripten_fetch_attr_init" "$("$NODE_BIN" "$T11/fetch_test.js" 2>&1)" "fetch_init=1"
+else
+  fail "P4 FETCH=1 compile" "$(tail -n 6 "$T11/fetch_test.log" | tr '\n' ' ')"
+fi
+
+# 8) MAX_WEBGL_VERSION=2 + FULL_ES3=1
+cat > "$T11/gl2.c" <<'EOF'
+#include <stdio.h>
+#include <emscripten/html5.h>
+int main(void) {
+  EmscriptenWebGLContextAttributes attrs;
+  emscripten_webgl_init_context_attributes(&attrs);
+  printf("gl2_init=%d\n", attrs.majorVersion >= 1 ? 1 : 0);
+  return 0;
+}
+EOF
+if "$BIN/emcc" -O1 -sMAX_WEBGL_VERSION=2 -sFULL_ES3=1 "$T11/gl2.c" -o "$T11/gl2.js" >"$T11/gl2.log" 2>&1; then
+  check_eq "P4 MAX_WEBGL_VERSION=2 + FULL_ES3=1 init" "$("$NODE_BIN" "$T11/gl2.js" 2>&1)" "gl2_init=1"
+else
+  fail "P4 MAX_WEBGL_VERSION=2 compile" "$(tail -n 6 "$T11/gl2.log" | tr '\n' ' ')"
+fi
+
+# 9) AUDIO_WORKLET=1
+cat > "$T11/aw.c" <<'EOF'
+#include <stdio.h>
+#include <emscripten/webaudio.h>
+int main(void) { printf("aw_ok=1\n"); return 0; }
+EOF
+if "$BIN/emcc" -O1 -sAUDIO_WORKLET=1 -sWASM_WORKERS=1 "$T11/aw.c" -o "$T11/aw.js" >"$T11/aw.log" 2>&1; then
+  run_check "P4 AUDIO_WORKLET=1 wasm-validate --enable-threads" "$WASM_VALIDATE" --enable-threads "$T11/aw.wasm"
+  check_eq "P4 AUDIO_WORKLET=1 execution" "$("$NODE_BIN" "$T11/aw.js" 2>&1)" "aw_ok=1"
+else
+  fail "P4 AUDIO_WORKLET=1 compile" "$(tail -n 6 "$T11/aw.log" | tr '\n' ' ')"
+fi
+
+# 10) MAIN_MODULE=2 + SIDE_MODULE=2 + NODERAWFS=1
+cat > "$T11/side2.c" <<'EOF'
+#include <emscripten.h>
+EMSCRIPTEN_KEEPALIVE int side2_fn(int x) { return x * 3 + 1; }
+EOF
+cat > "$T11/main2.c" <<EOF
+#include <stdio.h>
+#include <dlfcn.h>
+int main(void) {
+  void *h = dlopen("$T11/side2.wasm", RTLD_NOW);
+  if (!h) { printf("err=%s\n", dlerror()); return 1; }
+  int (*f)(int) = (int(*)(int))dlsym(h, "side2_fn");
+  if (!f) { printf("sym_err\n"); return 1; }
+  printf("mm2_res=%d\n", f(20));
+  return 0;
+}
+EOF
+if "$BIN/emcc" -O1 -sSIDE_MODULE=2 "$T11/side2.c" -o "$T11/side2.wasm" >"$T11/side2.log" 2>&1 \
+   && "$BIN/emcc" -O1 -sMAIN_MODULE=2 -sNODERAWFS=1 "$T11/main2.c" -o "$T11/main2.js" >"$T11/main2.log" 2>&1; then
+  check_eq "P4 MAIN_MODULE=2 + SIDE_MODULE=2 + NODERAWFS=1 dlopen" "$("$NODE_BIN" "$T11/main2.js" 2>&1)" "mm2_res=61"
+else
+  fail "P4 MAIN_MODULE=2 + NODERAWFS=1 compile" "$(tail -n 6 "$T11/main2.log" 2>/dev/null | tr '\n' ' ')"
+fi
+
+# 11) MEMORY64=1 + -pthread
+cat > "$T11/m64_pt.c" <<'EOF'
+#include <stdio.h>
+#include <pthread.h>
+static void* work(void* arg) { return (void*)((long)arg * 7 + (long)sizeof(void*)); }
+int main(void) {
+  pthread_t t;
+  pthread_create(&t, NULL, work, (void*)42);
+  void* r = NULL;
+  pthread_join(t, &r);
+  printf("m64_pt=%ld\n", (long)r);
+  return 0;
+}
+EOF
+if "$BIN/emcc" -O1 -sMEMORY64=1 -pthread -sPTHREAD_POOL_SIZE=2 -sEXIT_RUNTIME=1 "$T11/m64_pt.c" -o "$T11/m64_pt.js" >"$T11/m64_pt.log" 2>&1; then
+  check_eq "P4 MEMORY64=1 + -pthread live in Node 24" "$(timeout 15 "$NODE_BIN" "$T11/m64_pt.js" 2>&1)" "m64_pt=302"
+else
+  fail "P4 MEMORY64=1 + -pthread compile" "$(tail -n 6 "$T11/m64_pt.log" | tr '\n' ' ')"
+fi
+
+# 12) -fsanitize=undefined (UBSan live signed integer overflow catch)
+cat > "$T11/ubsan.c" <<'EOF'
+#include <limits.h>
+#include <stdio.h>
+volatile int g_one = 1;
+int main(void) {
+  int x = INT_MAX;
+  printf("%d\n", x + g_one);
+  return 0;
+}
+EOF
+if "$BIN/emcc" -O1 -fsanitize=undefined "$T11/ubsan.c" -o "$T11/ubsan.js" >"$T11/ubsan.log" 2>&1; then
+  UB_OUT="$("$NODE_BIN" "$T11/ubsan.js" 2>&1 || true)"
+  if grep -qi "signed integer overflow" <<<"$UB_OUT"; then
+    pass "P4 -fsanitize=undefined catches live signed integer overflow"
+  else
+    fail "P4 UBSan live trap" "$UB_OUT"
+  fi
+else
+  fail "P4 UBSan compile" "$(tail -n 6 "$T11/ubsan.log" | tr '\n' ' ')"
+fi
+
+# 13) -fsanitize=address (ASan live heap-buffer-overflow catch)
+cat > "$T11/asan.c" <<'EOF'
+#include <stdlib.h>
+#include <stdio.h>
+int main(void) {
+  volatile int *p = (volatile int*)malloc(4 * sizeof(int));
+  p[8] = 99;
+  printf("%d\n", p[0]);
+  free((void*)p);
+  return 0;
+}
+EOF
+if "$BIN/emcc" -O1 -fsanitize=address "$T11/asan.c" -o "$T11/asan.js" >"$T11/asan.log" 2>&1; then
+  AS_OUT="$("$NODE_BIN" "$T11/asan.js" 2>&1 || true)"
+  if grep -qi "AddressSanitizer: heap-buffer-overflow" <<<"$AS_OUT"; then
+    pass "P4 -fsanitize=address catches live heap-buffer-overflow"
+  else
+    fail "P4 ASan live trap" "$AS_OUT"
+  fi
+else
+  fail "P4 ASan compile" "$(tail -n 6 "$T11/asan.log" | tr '\n' ' ')"
+fi
+
+# 11e. Phase P5: Production Pure Lean JS Optimizer & --closure 1/2 Pipeline
+SZ_JS_O0=$(wc -c < "$T1/lean_c_O0.js")
+if "$BIN/emcc" -O3 --closure 1 "$T1/bench.c" -o "$T11/clos1.js" >"$T11/clos1.log" 2>&1; then
+  SZ_JS_C1=$(wc -c < "$T11/clos1.js")
+  check_eq "P5 --closure 1 matches upstream stdout" "$("$NODE_BIN" "$T11/clos1.js" hello 2>&1)" "$REF_C_OUT"
+  if [[ "$((SZ_JS_C1 * 2))" -lt "$SZ_JS_O0" ]]; then
+    pass "P5 --closure 1 shrinks JS >50% vs -O0 (${SZ_JS_O0}B -> ${SZ_JS_C1}B)"
+  else
+    fail "P5 --closure 1 shrinkage" "O0=${SZ_JS_O0}B closure1=${SZ_JS_C1}B"
+  fi
+else
+  fail "P5 --closure 1 compile" "$(tail -n 6 "$T11/clos1.log" | tr '\n' ' ')"
+fi
+
+if "$BIN/emcc" -O3 --closure 2 "$T1/bench.c" -o "$T11/clos2.js" >"$T11/clos2.log" 2>&1; then
+  check_eq "P5 --closure 2 matches upstream stdout" "$("$NODE_BIN" "$T11/clos2.js" hello 2>&1)" "$REF_C_OUT"
+else
+  fail "P5 --closure 2 compile" "$(tail -n 6 "$T11/clos2.log" | tr '\n' ' ')"
+fi
+
+if "$BIN/emcc" -O3 --closure 1 -sMODULARIZE=1 "$T5/hello.c" -o "$T11/clos_mod.js" >"$T11/clos_mod.log" 2>&1; then
+  check_eq "P5 --closure 1 + MODULARIZE=1" "$("$NODE_BIN" -e "require('$T11/clos_mod.js')()" 2>&1)" "hi=42"
+else
+  fail "P5 --closure 1 + MODULARIZE=1 compile" "$(tail -n 6 "$T11/clos_mod.log" | tr '\n' ' ')"
+fi
+
+if "$BIN/emcc" -O3 --closure 1 -sSINGLE_FILE=1 "$T5/hello.c" -o "$T11/clos_sf.js" >"$T11/clos_sf.log" 2>&1; then
+  check_eq "P5 --closure 1 + SINGLE_FILE=1" "$("$NODE_BIN" "$T11/clos_sf.js" 2>&1)" "hi=42"
+else
+  fail "P5 --closure 1 + SINGLE_FILE=1 compile" "$(tail -n 6 "$T11/clos_sf.log" | tr '\n' ' ')"
+fi
+
+if "$BIN/emcc" -O3 --closure 1 -sASYNCIFY=1 "$T11/async_torture.c" -o "$T11/clos_async.js" >"$T11/clos_async.log" 2>&1; then
+  check_eq "P5 --closure 1 + ASYNCIFY=1 torture" "$("$NODE_BIN" "$T11/clos_async.js" 2>&1)" "async_torture=114,10,21"
+else
+  fail "P5 --closure 1 + ASYNCIFY=1 compile" "$(tail -n 6 "$T11/clos_async.log" | tr '\n' ' ')"
+fi
+
+if "$BIN/em++" -O3 --closure 1 --bind -sMODULARIZE=1 "$T8/embind_test.cpp" -o "$T11/clos_embind.js" >"$T11/clos_embind.log" 2>&1; then
+  CE_OUT="$("$NODE_BIN" -e "require('$T11/clos_embind.js')().then(m => { const b = new m.Box(5); console.log('ce=' + m.lerpInt(4, 16) + ',' + b.scale(m.Box.magic())); b.delete(); });" 2>&1)"
+  check_eq "P5 --closure 1 + Embind" "$CE_OUT" "ce=10,35"
+else
+  fail "P5 --closure 1 + Embind compile" "$(tail -n 6 "$T11/clos_embind.log" | tr '\n' ' ')"
+fi
+
+if "$BIN/emcc" -O3 --closure 1 -pthread -sPTHREAD_POOL_SIZE=2 -sEXIT_RUNTIME=1 "$T8/pt.c" -o "$T11/clos_pt.js" >"$T11/clos_pt.log" 2>&1; then
+  check_eq "P5 --closure 1 + -pthread" "$(timeout 15 "$NODE_BIN" "$T11/clos_pt.js" 2>&1)" "pt=42"
+else
+  fail "P5 --closure 1 + -pthread compile" "$(tail -n 6 "$T11/clos_pt.log" | tr '\n' ' ')"
+fi
+
+# 11f. Phase P6: 23/23 CLI Tools (emcoverage + EMPROFILE=1/2)
+mkdir -p "$T11/cov_work" "$T11/prof_dir"
+if (cd "$T11/cov_work" && EMCOVERAGE_DIR="$T11/cov_store" "$BIN/emcoverage" reset \
+    && EMCOVERAGE_DIR="$T11/cov_store" "$BIN/emcoverage" emcc -O1 "$T5/hello.c" -o "$T11/cov_work/c.js" \
+    && EMCOVERAGE_DIR="$T11/cov_store" "$BIN/emcoverage" report > "$T11/cov_work/rep.txt" \
+    && EMCOVERAGE_DIR="$T11/cov_store" "$BIN/emcoverage" html \
+    && EMCOVERAGE_DIR="$T11/cov_store" "$BIN/emcoverage" xml) >"$T11/cov.log" 2>&1; then
+  if grep -q "emcc" "$T11/cov_work/rep.txt" && [[ -f "$T11/cov_work/htmlcov/index.html" && -f "$T11/cov_work/coverage.xml" ]]; then
+    pass "P6 emcoverage (23rd CLI tool: reset/run/report/html/xml)"
+  else
+    fail "P6 emcoverage outputs" "missing report/html/xml"
+  fi
+else
+  fail "P6 emcoverage" "$(cat "$T11/cov.log")"
+fi
+
+if EMPROFILE=1 EMPROFILE_DIR="$T11/prof_dir" "$BIN/emcc" -O1 "$T5/hello.c" -o "$T11/prof_app.js" >"$T11/prof1.log" 2>&1; then
+  TRACE_FILE="$(find "$T11/prof_dir" -name 'toolchain_profiler.pid_*.json' | head -n 1)"
+  if [[ -n "$TRACE_FILE" ]] && "$BIN/emprofile" --outfile="$T11/prof_dir/report.html" "$TRACE_FILE" >/dev/null 2>&1 && [[ -s "$T11/prof_dir/report.html" ]]; then
+    pass "P6 EMPROFILE=1 trace JSON -> emprofile HTML timeline"
+  else
+    fail "P6 EMPROFILE=1" "missing trace or HTML report"
+  fi
+else
+  fail "P6 EMPROFILE=1 compile" "$(tail -n 6 "$T11/prof1.log" | tr '\n' ' ')"
+fi
+
+PROF2_ERR="$(EMPROFILE=2 "$BIN/emcc" -O1 "$T5/hello.c" -o "$T11/prof2_app.js" 2>&1)"
+if grep -q "profiler:INFO:" <<<"$PROF2_ERR" && grep -q "took" <<<"$PROF2_ERR"; then
+  pass "P6 EMPROFILE=2 live stderr block profiling"
+else
+  fail "P6 EMPROFILE=2" "$PROF2_ERR"
+fi
 
 echo ""
 echo "=================================================================="

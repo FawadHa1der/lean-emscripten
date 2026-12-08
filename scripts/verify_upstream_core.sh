@@ -104,7 +104,7 @@ run_diff_upstream() {
   fi
 }
 
-echo "=== Running 60 Official Upstream Emscripten 7.0.3 test/core/ Verification Tests ==="
+echo "=== Running 63 Official Upstream Emscripten 7.0.3 test/core/ Verification Tests ==="
 
 # 1..54: Exact golden .out match
 run_golden test_hello_world           test_hello_world.c

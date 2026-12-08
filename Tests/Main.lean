@@ -681,6 +681,182 @@ def testCompanionTools (r : TestRunner) : IO Unit := do
   r.checkEq "Proofs LZ4 back-reference RLE sequence"
     (Proofs.decodeLz4BlockList seqBytes []) (some [0x41, 0x42, 0x43, 0x44, 0x41, 0x42, 0x43, 0x44, 0x41, 0x42, 0x43, 0x44])
 
+  -- 7. Phase P1–P6 Production Parity Unit Tests (Asyncify CFG, CtorEval CFG, Wasm Opt, 26 Ports, JS Closure Opt, Proofs 16–20)
+  -- 7a. Full-CFG Pure Lean Asyncify on nested block/loop/if-else + live operand stack across async import call
+  let asyncMod : Wasm.WasmModule := {
+    types := #[
+      { params := #[.i32], results := #[.i32] },
+      { params := #[], results := #[.i32] }
+    ]
+    imports := #[{ module := "env", field := "sleep_val", desc := .func 0 }]
+    funcTypes := #[1]
+    memories := #[{ flags := 0, initial := 2 }]
+    exports := #[
+      { name := "memory", kind := .memory, index := 0 },
+      { name := "run", kind := .func, index := 1 }
+    ]
+    codes := #[{
+      locals := #[{ count := 1, valType := .i32 }]
+      instrs := #[
+        .i32Const 10,
+        .i32Const 5, .call 0, -- live `10` on stack across async call!
+        .simple 0x6a,         -- i32.add
+        .localSet 0,
+        .localGet 0,
+        .«if» (.valType .i32),
+          .localGet 0, .call 0,
+        .simple 0x05,
+          .i32Const 0,
+        .simple 0x0b,
+        .simple 0x0b
+      ]
+    }]
+  }
+  let asyncOut := Wasm.applyFullAsyncifyPass asyncMod #["env.sleep_val"] #[] #[] #["run"] false false
+  r.check "Asyncify exports asyncify_start_unwind" ((asyncOut.getExport? "asyncify_start_unwind").isSome)
+  r.check "Asyncify exports asyncify_stop_unwind" ((asyncOut.getExport? "asyncify_stop_unwind").isSome)
+  r.check "Asyncify exports asyncify_start_rewind" ((asyncOut.getExport? "asyncify_start_rewind").isSome)
+  r.check "Asyncify exports asyncify_stop_rewind" ((asyncOut.getExport? "asyncify_stop_rewind").isSome)
+  r.check "Asyncify exports asyncify_get_state" ((asyncOut.getExport? "asyncify_get_state").isSome)
+  let asyncBytes := Wasm.encodeModule asyncOut
+  match Wasm.parseModule asyncBytes with
+  | .ok reparsed =>
+    r.check "Asyncify encoded module round-trips cleanly" (reparsed.codes.size == asyncOut.codes.size)
+  | .error e => r.check "Asyncify module round-trip" false e
+
+  -- 7b. Full-CFG CtorEval with loop + memory store
+  let ctorMod : Wasm.WasmModule := {
+    types := #[{ params := #[], results := #[] }]
+    funcTypes := #[0]
+    memories := #[{ flags := 0, initial := 1 }]
+    exports := #[{ name := "__wasm_call_ctors", kind := .func, index := 0 }]
+    codes := #[{
+      locals := #[{ count := 2, valType := .i32 }] -- local 0 = i, local 1 = sum
+      instrs := #[
+        .i32Const 1, .localSet 0,
+        .i32Const 0, .localSet 1,
+        .loop .empty,
+          .localGet 1, .localGet 0, .simple 0x6a, .localSet 1,
+          .localGet 0, .i32Const 1, .simple 0x6a, .localTee 0,
+          .i32Const 5, .simple 0x4c, -- i32.le_s
+          .brIf 0,
+        .simple 0x0b,
+        .i32Const 1024, .localGet 1, .memOp 0x36 { align := 2, offset := 0 }, -- i32.store (1+2+3+4+5 = 15)
+        .simple 0x0b
+      ]
+    }]
+  }
+  let ctorRes := Wasm.evalCtors ctorMod #["__wasm_call_ctors"]
+  r.check "CtorEval evaluates loop ctor completely" (ctorRes.succeededCtors.size >= 1)
+  r.check "CtorEval materializes loop result (15) in data segment"
+    (ctorRes.wasmModule.datas.any fun d => d.data.data.toList.contains (15 : UInt8))
+
+  -- 7c. Deep Wasm Optimizer: inliner + GC + stack-check `__set_stack_limits` + MEMORY64=2 SIMD lowering
+  let optMod : Wasm.WasmModule := {
+    types := #[{ params := #[.i32], results := #[.i32] }]
+    funcTypes := #[0, 0, 0]
+    globals := #[{ valType := .i32, mutable := true, init := #[.i32Const 65536, .simple 0x0b] }]
+    exports := #[{ name := "main", kind := .func, index := 0 }]
+    codes := #[
+      -- func 0 (exported main): calls tiny leaf func 1
+      { locals := #[], instrs := #[.localGet 0, .call 1, .simple 0x0b] },
+      -- func 1 (small leaf helper): x + 7
+      { locals := #[], instrs := #[.localGet 0, .i32Const 7, .simple 0x6a, .simple 0x0b] },
+      -- func 2 (dead unreachable function)
+      { locals := #[], instrs := #[.i32Const 999, .simple 0x0b] }
+    ]
+  }
+  let (afterOpt, _) := Wasm.optimizeWasmModule optMod { optLevel := 3, shrinkLevel := 1 }
+  r.check "Wasm optimizer GCs unreachable functions" (afterOpt.codes.size < optMod.codes.size)
+  let afterStackChk := Wasm.injectStackOverflowCheck optMod
+  r.check "injectStackOverflowCheck exports __set_stack_limits"
+    ((afterStackChk.getExport? "__set_stack_limits").isSome)
+  r.check "injectStackOverflowCheck adds stack_max and stack_min globals"
+    (afterStackChk.globals.size == optMod.globals.size + 2)
+
+  -- 7d. Wasm2Js scalarized SIMD v128 + passive data segment support
+  let simdW2jMod : Wasm.WasmModule := {
+    types := #[{ params := #[], results := #[.i32] }]
+    funcTypes := #[0]
+    memories := #[{ flags := 0, initial := 1 }]
+    datas := #[{ flags := 1, data := "hi".toUTF8 }]
+    exports := #[{ name := "f", kind := .func, index := 0 }]
+    codes := #[{
+      locals := #[]
+      instrs := #[
+        .i32Const 0, .i32Const 0, .i32Const 2, .memoryInit 0 0,
+        .dataDrop 0,
+        .i32Const 42, .simdNoImm 17, -- i32x4.splat
+        .simdLane 27 0,              -- i32x4.extract_lane 0
+        .simple 0x0b
+      ]
+    }]
+  }
+  let w2jStr := Wasm.compileWasm2Js simdW2jMod
+  r.check "Wasm2Js emits passive data table" (strContainsSubstr w2jStr "__passiveData")
+  r.check "Wasm2Js scalarizes SIMD v128 splat/extract" (strContainsSubstr w2jStr "new Int32Array")
+
+  -- 7e. All 26 official Emscripten port recipes & reverse-topo dependency ordering
+  r.checkEq "allOfficialPorts count is 26" allOfficialPorts.size 26
+  r.check "allOfficialPorts all have valid libName (or headerOnly) and descriptions"
+    (allOfficialPorts.all fun p => !p.name.isEmpty && !p.description.isEmpty && (p.headerOnly || !p.libName.isEmpty))
+  r.check "24 downloadable official ports have archive URLs"
+    ((allOfficialPorts.filter fun p => !p.url.isEmpty).size >= 24)
+  let vorbisSpec := lookupPortSpec "vorbis"
+  r.check "vorbis port depends on ogg"
+    ((vorbisSpec.map (·.deps.contains "ogg")).getD false)
+  let sdl2MixerSpec := lookupPortSpec "sdl2_mixer"
+  r.check "sdl2_mixer port depends on sdl2"
+    ((sdl2MixerSpec.map (·.deps.contains "sdl2")).getD false)
+
+  -- 7f. Pure Lean JS AST Optimizer, capture-avoiding local minifier, template-literal DCE, and --closure pipeline
+  let jsSimpIn := "function f(x) { if (false) { deadCall(); } if (true) { var kept = 2 + 3; return kept; unreachableCall(); var hoisted = 1; } }"
+  let jsSimpOut := Js.simplifyJsAst jsSimpIn false
+  r.check "simplifyJsAst folds 2+3 -> 5" (strContainsSubstr jsSimpOut "5")
+  r.check "simplifyJsAst eliminates dead if(false) branch" (!strContainsSubstr jsSimpOut "deadCall")
+  r.check "simplifyJsAst prunes unreachable call after return" (!strContainsSubstr jsSimpOut "unreachableCall")
+  r.check "simplifyJsAst preserves hoisted var after return" (strContainsSubstr jsSimpOut "hoisted")
+
+  let jsDceIn := "var keepTpl = 77; var deadPure = 123; var keptSide = sideFx(); function deadFn() { return 1; } function run() { console.log(`val=${keepTpl}`); }"
+  let jsDceOut := Js.runJsDce jsDceIn true
+  r.check "runJsDce keeps var referenced inside template ${...}" (strContainsSubstr jsDceOut "keepTpl")
+  r.check "runJsDce keeps side-effectful initializer" (strContainsSubstr jsDceOut "keptSide")
+  r.check "runJsDce eliminates unreferenced pure var" (!strContainsSubstr jsDceOut "deadPure")
+  r.check "runJsDce eliminates unreferenced helper func" (!strContainsSubstr jsDceOut "deadFn")
+
+  let jsClosIn := "function deadHelper(a, b) { return a + b; }\nfunction computeScore(firstParam, secondParam) { var intermediateSum = firstParam + secondParam; if (false) { deadHelper(1, 2); } return intermediateSum * 2; }\nModule['computeScore'] = computeScore;"
+  let jsClosOut := Js.runClosureOptimize jsClosIn true
+  r.check "runClosureOptimize shrinks JS significantly" (jsClosOut.length < jsClosIn.length)
+  r.check "runClosureOptimize removes deadHelper" (!strContainsSubstr jsClosOut "deadHelper")
+  r.check "runClosureOptimize shortens local variable names" (!strContainsSubstr jsClosOut "intermediateSum")
+  r.check "runClosureOptimize output parses cleanly" ((Js.parseJsProgram jsClosOut).isOk)
+
+  let dceTopJs := "function initMemory() { return 1; } var init_Reg = () => {}; function unusedDead() { return 2; } init_Reg(); { initMemory(); }"
+  let dceGraph := Js.emitDceGraph dceTopJs #[] #[] {}
+  let dceRes := Wasm.runMetaDce {} dceGraph
+  let dceStripped := Js.applyDceGraphRemovals dceTopJs dceRes.unusedNodes
+  r.check "emitDceGraph keeps function called inside top-level block" (strContainsSubstr dceStripped "initMemory")
+  r.check "emitDceGraph keeps var arrow called from top-level exprStmt" (strContainsSubstr dceStripped "init_Reg")
+  r.check "emitDceGraph still eliminates unreachable dead function" (!strContainsSubstr dceStripped "unusedDead")
+
+  -- 7g. Multi-layer EM_ASM outer paren/brace/quote stripping (`test_em_asm_2` parity)
+  r.checkEq "trimAsmConstBody strips nested parens" (trimAsmConstBody "((((out(1); return 2;))))") "out(1); return 2;"
+  r.checkEq "trimAsmConstBody strips outer quotes + braces" (trimAsmConstBody "\"{ console.log(\\\"hi\\\"); }\"") "console.log(\"hi\");"
+  r.checkEq "trimAsmConstBody preserves non-wrapping parens" (trimAsmConstBody "(a) + (b)") "(a) + (b)"
+
+  -- 7h. Executable sanity checks for formal Theorems 16–20 from Proofs.lean
+  let segBytes : List UInt8 := [0, 0, 0, 7, 8, 9, 0, 0]
+  let (tOff, tBytes) := Proofs.trimZeroData 100 segBytes
+  r.checkEq "Proofs.trimZeroData offset" tOff 103
+  r.checkEq "Proofs.trimZeroData bytes" tBytes [7, 8, 9]
+  r.checkEq "Proofs.readSegMem equivalence at 103"
+    (Proofs.readSegMem tOff tBytes 103) (Proofs.readSegMem 100 segBytes 103)
+  r.checkEq "Proofs.readSegMem equivalence at trimmed zero 101"
+    (Proofs.readSegMem tOff tBytes 101) (Proofs.readSegMem 100 segBytes 101)
+  r.checkEq "Proofs.evalI32BinOp add" (Proofs.evalI32BinOp .add 10 32) 42
+  r.checkEq "Js.shortIdent 0" (Js.shortIdent 0) "a"
+  r.check "Js.shortIdent 54 is 2-char valid ident" ((Js.shortIdent 54).length == 2)
+
 def main : IO UInt32 := do
   let r : TestRunner := { passed := ← IO.mkRef 0, failed := ← IO.mkRef 0 }
   testEncodings r
