@@ -1475,6 +1475,19 @@ def installStdJsBuiltins (sc : JsScope) : IO Unit := do
 
 /-- Evaluate a JavaScript expression string inside `sc`. -/
 def evalJsExprStr (sc : JsScope) (code : String) : IO JsVal := do
+  let t := strTrim code
+  let startsStmt :=
+    t.startsWith "function " || t.startsWith "var " || t.startsWith "let " || t.startsWith "const " ||
+    t.startsWith "if " || t.startsWith "if(" || t.startsWith "for " || t.startsWith "for(" ||
+    t.startsWith "while " || t.startsWith "while("
+  if startsStmt then
+    match parseJsProgram code with
+    | .ok prog =>
+      match ← evalStmts sc prog.stmts with
+      | .normal v | .ret v => return v
+      | .thrown v => throw (IO.userError s!"JS macro throw: {← sc.toJsString v}")
+      | _ => return .undef
+    | .error _ => pure ()
   match parseJsExpr code with
   | .ok expr => evalExpr sc expr
   | .error _ =>

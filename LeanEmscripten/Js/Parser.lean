@@ -820,7 +820,15 @@ partial def parseStmt : ParseM JsStmt := do
 partial def parseJsExpr (src : String) : Except String JsExpr :=
   let st : ParseState := { srcChars := src.toList.toArray, toks := lexJs src, pos := 0 }
   match parseExpr.run st with
-  | .ok (e, _) => .ok e
+  | .ok (e, st') =>
+    let nextPos :=
+      if (st'.toks[st'.pos]?.map (·.kind)) == some (.punct ";") then st'.pos + 1 else st'.pos
+    let atEnd :=
+      nextPos >= st'.toks.size || (st'.toks[nextPos]?.map (·.kind)) == some .eof
+    if atEnd then
+      .ok e
+    else
+      .error s!"trailing tokens after expression at pos {nextPos}"
   | .error err => .error err
 
 end

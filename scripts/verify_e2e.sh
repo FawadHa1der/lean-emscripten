@@ -1911,6 +1911,105 @@ else
   fail "G2 SPLIT_MODULE / empath-split" "$(tail -n 6 "$T11/g2_split.log" | tr '\n' ' ')"
 fi
 
+# 11i. Phase G3 & G5: MINIMAL_RUNTIME=1 live, --closure 2 + --externs, Pure Lean Embind --emit-tsd, live WASM_WORKERS=1
+cat > "$T11/g3_min.c" <<'EOF'
+#include <emscripten.h>
+EMSCRIPTEN_KEEPALIVE int add_min(int a, int b) { return a + b; }
+EOF
+cat > "$T11/g3_min_pre.js" <<'EOF'
+function ready() { console.log("MIN_READY=" + _add_min(19, 23)); }
+EOF
+if "$BIN/emcc" -O1 -sMINIMAL_RUNTIME=1 --no-entry --pre-js "$T11/g3_min_pre.js" -sEXPORTED_FUNCTIONS=_add_min "$T11/g3_min.c" -o "$T11/g3_min.js" >"$T11/g3_min.log" 2>&1; then
+  check_eq "G3 MINIMAL_RUNTIME=1 live execution in Node" "$("$NODE_BIN" "$T11/g3_min.js" 2>&1)" "MIN_READY=42"
+else
+  fail "G3 MINIMAL_RUNTIME=1 compile" "$(tail -n 6 "$T11/g3_min.log" | tr '\n' ' ')"
+fi
+
+cat > "$T11/g3_ext.js" <<'EOF'
+var obj = { __externKeepProp: 1 };
+EOF
+cat > "$T11/g3_clos_pre.js" <<'EOF'
+function myTinyAdd(a, b) { return a + b; }
+var __c2obj = { __internalCounterProp: 10, __externKeepProp: 7 };
+__c2obj.__internalCounterProp += 5;
+Module["c2check"] = function() { return myTinyAdd(10, __c2obj.__internalCounterProp) + __c2obj.__externKeepProp; };
+EOF
+if "$BIN/emcc" -O3 --closure 2 --closure-args="--externs=$T11/g3_ext.js" --pre-js "$T11/g3_clos_pre.js" -sMODULARIZE=1 --no-entry -sEXPORTED_FUNCTIONS=_add_min "$T11/g3_min.c" -o "$T11/g3_clos2.js" >"$T11/g3_clos2.log" 2>&1; then
+  C2_OUT="$("$NODE_BIN" -e "require('$T11/g3_clos2.js')().then(m => console.log('CLOS2=' + m.c2check() + ',add=' + m._add_min(1,2)))" 2>&1)"
+  check_eq "G3 --closure 2 + --closure-args=--externs live execution" "$C2_OUT" "CLOS2=32,add=3"
+  if grep -q "__externKeepProp" "$T11/g3_clos2.js" && ! grep -q "__internalCounterProp" "$T11/g3_clos2.js" && ! grep -q "function myTinyAdd" "$T11/g3_clos2.js"; then
+    pass "G3 --closure 2 preserves extern prop, mangles internal prop, inlines small helper"
+  else
+    fail "G3 --closure 2 AST invariants" "extern/mangle/inline check failed"
+  fi
+else
+  fail "G3 --closure 2 compile" "$(tail -n 6 "$T11/g3_clos2.log" | tr '\n' ' ')"
+fi
+
+cat > "$T11/g5_emb.cpp" <<'EOF'
+#include <emscripten/bind.h>
+using namespace emscripten;
+enum class Color { Red = 0, Green = 1, Blue = 2 };
+struct Vec2 { double x; double y; };
+int lerp_int(int a, int b) { return (a + b) / 2; }
+class Box {
+  int val_;
+public:
+  Box(int v) : val_(v) {}
+  int getVal() const { return val_; }
+  void setVal(int v) { val_ = v; }
+  int scale(int k) const { return val_ * k; }
+  static int magic() { return 7; }
+};
+EMSCRIPTEN_BINDINGS(my_mod) {
+  function("lerpInt", &lerp_int);
+  enum_<Color>("Color").value("Red", Color::Red).value("Green", Color::Green).value("Blue", Color::Blue);
+  value_object<Vec2>("Vec2").field("x", &Vec2::x).field("y", &Vec2::y);
+  class_<Box>("Box").constructor<int>().property("val", &Box::getVal, &Box::setVal).function("scale", &Box::scale).class_function("magic", &Box::magic);
+}
+EOF
+if "$BIN/em++" -O1 --bind -sMODULARIZE=1 --emit-tsd "$T11/g5_emb.d.ts" "$T11/g5_emb.cpp" -o "$T11/g5_emb.js" >"$T11/g5_emb.log" 2>&1; then
+  if grep -q "export interface ClassHandle" "$T11/g5_emb.d.ts" \
+     && grep -q "export interface Box extends ClassHandle" "$T11/g5_emb.d.ts" \
+     && grep -q "scale(_a0: number): number;" "$T11/g5_emb.d.ts" \
+     && grep -q "magic(): number;" "$T11/g5_emb.d.ts" \
+     && grep -q "export interface ColorEnum" "$T11/g5_emb.d.ts" \
+     && grep -q "export interface Vec2" "$T11/g5_emb.d.ts" \
+     && grep -q "lerpInt(_a0: number, _a1: number): number;" "$T11/g5_emb.d.ts"; then
+    pass "G5 Pure Lean Embind --emit-tsd emits classes, ctors, props, methods, statics, enums, value_objects & fns"
+  else
+    fail "G5 Embind --emit-tsd contents" "$(cat "$T11/g5_emb.d.ts" | tr '\n' ' ')"
+  fi
+else
+  fail "G5 Embind --emit-tsd compile" "$(tail -n 6 "$T11/g5_emb.log" | tr '\n' ' ')"
+fi
+
+cat > "$T11/g5_ww.c" <<'EOF'
+#include <stdio.h>
+#include <emscripten.h>
+#include <emscripten/wasm_worker.h>
+void back_on_main(int val) {
+  printf("WW_LIVE=%d\n", val);
+  fflush(stdout);
+  emscripten_terminate_all_wasm_workers();
+  emscripten_force_exit(0);
+}
+void worker_func(int a, int b) {
+  emscripten_wasm_worker_post_function_vi(EMSCRIPTEN_WASM_WORKER_ID_PARENT, back_on_main, a * b + 2);
+}
+int main(void) {
+  emscripten_wasm_worker_t w = emscripten_malloc_wasm_worker(16384);
+  emscripten_wasm_worker_post_function_vii(w, worker_func, 8, 5);
+  emscripten_exit_with_live_runtime();
+  return 0;
+}
+EOF
+if "$BIN/emcc" -O1 -sWASM_WORKERS=1 -sEXIT_RUNTIME=1 "$T11/g5_ww.c" -o "$T11/g5_ww.js" >"$T11/g5_ww.log" 2>&1; then
+  check_eq "G5 live multi-threaded WASM_WORKERS=1 spawn + post_function round-trip" "$(timeout 10 "$NODE_BIN" "$T11/g5_ww.js" 2>&1)" "WW_LIVE=42"
+else
+  fail "G5 WASM_WORKERS=1 compile" "$(tail -n 6 "$T11/g5_ww.log" | tr '\n' ' ')"
+fi
+
 echo ""
 echo "=================================================================="
 echo "E2E SUMMARY: $PASS passed, $FAIL failed"

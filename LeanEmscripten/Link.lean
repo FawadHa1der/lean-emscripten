@@ -501,7 +501,28 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
 
     let closureLevel := s.getInt "USE_CLOSURE_COMPILER"
     if closureLevel >= 1 then
-      jsCode := Js.runClosureOptimize jsCode (closureLevel >= 2)
+      -- Collect built-in Emscripten externs + user `--closure-args=--externs=<file>` / `--closure-externs <file>`
+      let mut externPaths : Array System.FilePath := #[]
+      let builtinExterns := cfg.pathFromRoot "src/closure-externs/closure-externs.js"
+      if ← isRegularFile builtinExterns then
+        externPaths := externPaths.push builtinExterns
+      let mut ci := 0
+      while ci < opts.closureArgs.size do
+        let ca := opts.closureArgs[ci]!
+        if ca.startsWith "--externs=" then
+          externPaths := externPaths.push (System.FilePath.mk (strDrop ca 10))
+          ci := ci + 1
+        else if ca == "--externs" && ci + 1 < opts.closureArgs.size then
+          externPaths := externPaths.push (System.FilePath.mk opts.closureArgs[ci + 1]!)
+          ci := ci + 2
+        else
+          ci := ci + 1
+      let mut externSources : Array String := #[]
+      for ep in externPaths do
+        if ← isRegularFile ep then
+          externSources := externSources.push (← IO.FS.readFile ep)
+      let externNames := Js.parseClosureExterns externSources
+      jsCode := Js.runClosureOptimize jsCode (closureLevel >= 2) externNames
       jsCode := Js.minifyJsWhitespace jsCode
     else if (optLevel >= 2 || shrinkLevel >= 1) && debugLevel == 0 && !opts.noMinify then
       -- Match upstream Emscripten 7.0.x: compress/simplify AST and strip whitespace without mangling local names unless --closure 1
@@ -747,9 +768,14 @@ def runLink (cfg : Config) (cache : Cache) (tf : TempFiles) (s0 : SettingsManage
     let mapJson ← Tools.buildSourceMapV3Json srcs ents (s.getInt "GENERATE_SOURCE_MAP" >= 2)
     IO.FS.writeFile (wasmTarget.toString ++ ".map") mapJson
 
-  -- Phase 7: Emit TypeScript `.d.ts` if requested (`--emit-tsd`)
+  -- Phase 7: Emit TypeScript `.d.ts` if requested (`--emit-tsd` / `--embind-emit-tsd`)
   if !opts.emitTsd.isEmpty then
-    IO.FS.writeFile opts.emitTsd (createTsd s md)
+    let wasmModOpt : Option Wasm.WasmModule ←
+      if ← isRegularFile wasmTarget then
+        let raw ← IO.FS.readBinFile wasmTarget
+        pure (Wasm.parseModule raw).toOption
+      else pure none
+    IO.FS.writeFile opts.emitTsd (createTsd s md wasmModOpt)
 
   -- Phase 8: Pure Lean Wasm/JS post-link optimizations (replaces Binaryen + Acorn!)
   let allAsyncFuncs := dedupPreserveOrder (symInfo.asyncFuncs ++ fwd.asyncFuncs)

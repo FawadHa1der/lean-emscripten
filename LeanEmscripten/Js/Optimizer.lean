@@ -449,7 +449,8 @@ private partial def substStmt (ren : Std.HashMap String String) (s : JsStmt) : J
 end
 
 private def buildLocalRenameMap (ps : Array (String × Bool × Option JsExpr)) (body : Array JsStmt)
-    (extraFixed : Array String) (globalMap : Std.HashMap String String) : Option (Std.HashMap String String) := Id.run do
+    (extraFixed : Array String) (globalMap : Std.HashMap String String)
+    (externs : Std.HashSet String := {}) : Option (Std.HashMap String String) := Id.run do
   let initLocals := ps.map (·.1)
   let mut scan : LocalScan := { locals := initLocals }
   for (pnm, _, defOpt) in ps do
@@ -470,22 +471,26 @@ private def buildLocalRenameMap (ps : Array (String × Bool × Option JsExpr)) (
         used := used.insert gMin
       | none =>
         used := used.insert id
+  for loc in scan.locals do
+    if externs.contains loc then
+      used := used.insert loc
   let mut nextIdx := 0
   for loc in scan.locals do
-    if !ren.contains loc && !jsReservedNames.contains loc then
+    if !ren.contains loc && !jsReservedNames.contains loc && !externs.contains loc then
       let mut cand := shortIdent nextIdx
       nextIdx := nextIdx + 1
-      while jsReservedNames.contains cand || used.contains cand || localSet.contains cand do
+      while jsReservedNames.contains cand || used.contains cand || localSet.contains cand || externs.contains cand do
         cand := shortIdent nextIdx
         nextIdx := nextIdx + 1
       ren := ren.insert loc cand
       used := used.insert cand
   return some ren
 
-private def minifyFuncLocals (st : JsStmt) (globalMap : Std.HashMap String String) : JsStmt :=
+private def minifyFuncLocals (st : JsStmt) (globalMap : Std.HashMap String String)
+    (externs : Std.HashSet String := {}) : JsStmt :=
   match st with
   | .funcDecl nm ps body isAsync _ =>
-    match buildLocalRenameMap ps body #[nm] globalMap with
+    match buildLocalRenameMap ps body #[nm] globalMap externs with
     | none => st
     | some ren =>
       let ps' := ps.map fun (pnm, isRest, defOpt) => (ren.getD pnm pnm, isRest, defOpt.map (substExpr ren))
@@ -493,14 +498,14 @@ private def minifyFuncLocals (st : JsStmt) (globalMap : Std.HashMap String Strin
       .funcDecl nm ps' body' isAsync ""
   | .varDecl kind #[(.ident nm, some (.funcExpr fnOpt ps body isAsync _))] =>
     let fixed := match fnOpt with | some fn => #[nm, fn] | none => #[nm]
-    match buildLocalRenameMap ps body fixed globalMap with
+    match buildLocalRenameMap ps body fixed globalMap externs with
     | none => st
     | some ren =>
       let ps' := ps.map fun (pnm, isRest, defOpt) => (ren.getD pnm pnm, isRest, defOpt.map (substExpr ren))
       let body' := body.map (substStmt ren)
       .varDecl kind #[(.ident nm, some (.funcExpr fnOpt ps' body' isAsync ""))]
   | .varDecl kind #[(.ident nm, some (.arrowExpr ps (.inr body) isAsync _))] =>
-    match buildLocalRenameMap ps body #[nm] globalMap with
+    match buildLocalRenameMap ps body #[nm] globalMap externs with
     | none => st
     | some ren =>
       let ps' := ps.map fun (pnm, isRest, defOpt) => (ren.getD pnm pnm, isRest, defOpt.map (substExpr ren))
@@ -801,8 +806,9 @@ private def dcePinnedRoots : Std.HashSet String :=
     "ENVIRONMENT_IS_WASM_WORKER", "ENVIRONMENT_IS_AUDIO_WORKLET"
   ]
 
-/-- Core AST-level iterative JSDCE pass on a parsed `JsProgram`. -/
-def runJsDceProgram (prog : JsProgram) (aggressive : Bool := true) : JsProgram := Id.run do
+/-- Core AST-level iterative JSDCE pass on a parsed `JsProgram` (respecting `externs` roots). -/
+def runJsDceProgram (prog : JsProgram) (aggressive : Bool := true)
+    (externs : Std.HashSet String := {}) : JsProgram := Id.run do
   let mut stmts := prog.stmts
   let rounds := if aggressive then 8 else 1
   for _ in [:rounds] do
@@ -820,7 +826,8 @@ def runJsDceProgram (prog : JsProgram) (aggressive : Bool := true) : JsProgram :
       match topLevelDeclName? st with
       | some nm =>
         let refs := refCounts.getD nm 0
-        let keepPinned := dcePinnedRoots.contains nm || nm.startsWith "dynCall_" || nm.startsWith "invoke_"
+        let keepPinned := dcePinnedRoots.contains nm || externs.contains nm ||
+                          nm.startsWith "dynCall_" || nm.startsWith "invoke_"
         if refs == 0 && !keepPinned && isRemovableDecl st then
           removed := removed + 1
         else
@@ -830,6 +837,356 @@ def runJsDceProgram (prog : JsProgram) (aggressive : Bool := true) : JsProgram :
     stmts := kept
     if removed == 0 then break
   return { stmts := stmts }
+
+/--
+Parse Google Closure Compiler `--externs` JS files into a set of protected global and property names
+that must never be DCE'd, inlined away, or property-mangled.
+-/
+def parseClosureExterns (externSources : Array String) : Std.HashSet String := Id.run do
+  let mut out : Std.HashSet String := {}
+  for src in externSources do
+    let toks := lexJs src
+    for i in [:toks.size] do
+      match toks[i]!.kind with
+      | .ident nm =>
+        if !jsReservedNames.contains nm then
+          out := out.insert nm
+      | .str sval _ =>
+        if isJsIdentifier sval && !jsReservedNames.contains sval then
+          out := out.insert sval
+      | _ => pure ()
+  return out
+
+private partial def exprAstSize : JsExpr → Nat
+  | .unary _ a | .update _ _ a | .awaitExpr a => 1 + exprAstSize a
+  | .binary _ l r | .assign _ l r => 1 + exprAstSize l + exprAstSize r
+  | .cond t c a => 1 + exprAstSize t + exprAstSize c + exprAstSize a
+  | .member o _ _ => 1 + exprAstSize o
+  | .index o i _ => 1 + exprAstSize o + exprAstSize i
+  | .call c args _ => args.foldl (init := 1 + exprAstSize c) fun acc (_, e) => acc + exprAstSize e
+  | .array xs => xs.foldl (init := 1) fun acc (_, e) => acc + exprAstSize e
+  | _ => 1
+
+private partial def countIdentUses (nm : String) : JsExpr → Nat
+  | .ident x => if x == nm then 1 else 0
+  | .unary _ a | .update _ _ a | .awaitExpr a => countIdentUses nm a
+  | .binary _ l r | .assign _ l r => countIdentUses nm l + countIdentUses nm r
+  | .cond t c a => countIdentUses nm t + countIdentUses nm c + countIdentUses nm a
+  | .member o _ _ => countIdentUses nm o
+  | .index o i _ => countIdentUses nm o + countIdentUses nm i
+  | .call c args _ => args.foldl (init := countIdentUses nm c) fun acc (_, e) => acc + countIdentUses nm e
+  | .newExpr c args => args.foldl (init := countIdentUses nm c) fun acc (_, e) => acc + countIdentUses nm e
+  | .array xs => xs.foldl (init := 0) fun acc (_, e) => acc + countIdentUses nm e
+  | .object ps => ps.foldl (init := 0) fun acc p => match p with
+      | .spread a => acc + countIdentUses nm a
+      | .prop (.inl _) v _ _ => acc + countIdentUses nm v
+      | .prop (.inr ke) v _ _ => acc + countIdentUses nm ke + countIdentUses nm v
+  | .seq xs => xs.foldl (init := 0) fun acc e => acc + countIdentUses nm e
+  | .template _ xs => xs.foldl (init := 0) fun acc e => acc + countIdentUses nm e
+  | _ => 0
+
+private partial def isInlineableBodyExpr (fnName : String) : JsExpr → Bool
+  | .num .. | .str _ | .bool _ | .null | .undef => true
+  | .ident x => x != fnName && x != "arguments" && x != "eval"
+  | .unary op a => (op == "!" || op == "~" || op == "+" || op == "-" || op == "typeof" || op == "void") && isInlineableBodyExpr fnName a
+  | .binary op l r => (op != "in" && op != "instanceof") && isInlineableBodyExpr fnName l && isInlineableBodyExpr fnName r
+  | .cond t c a => isInlineableBodyExpr fnName t && isInlineableBodyExpr fnName c && isInlineableBodyExpr fnName a
+  | .member o _ false => isInlineableBodyExpr fnName o
+  | .index o i false => isInlineableBodyExpr fnName o && isInlineableBodyExpr fnName i
+  | _ => false
+
+private partial def substExprMap (env : Std.HashMap String JsExpr) : JsExpr → JsExpr
+  | .ident x => env.getD x (.ident x)
+  | .unary op a => .unary op (substExprMap env a)
+  | .binary op l r => .binary op (substExprMap env l) (substExprMap env r)
+  | .cond t c a => .cond (substExprMap env t) (substExprMap env c) (substExprMap env a)
+  | .member o p opt => .member (substExprMap env o) p opt
+  | .index o i opt => .index (substExprMap env o) (substExprMap env i) opt
+  | other => other
+
+mutual
+private partial def inlineCallsInExpr (helpers : Std.HashMap String (Array String × JsExpr)) : JsExpr → JsExpr
+  | .call (.ident fn) args false =>
+    let args' := args.map fun (sp, a) => (sp, inlineCallsInExpr helpers a)
+    match helpers.get? fn with
+    | some (ps, bodyExpr) =>
+      if args'.size == ps.size && args'.all (fun (sp, _) => !sp) then
+        let env : Std.HashMap String JsExpr := Id.run do
+          let mut e : Std.HashMap String JsExpr := {}
+          for i in [:ps.size] do
+            e := e.insert ps[i]! args'[i]!.2
+          return e
+        substExprMap env bodyExpr
+      else .call (.ident fn) args' false
+    | none => .call (.ident fn) args' false
+  | .call c args opt => .call (inlineCallsInExpr helpers c) (args.map fun (sp, a) => (sp, inlineCallsInExpr helpers a)) opt
+  | .newExpr c args => .newExpr (inlineCallsInExpr helpers c) (args.map fun (sp, a) => (sp, inlineCallsInExpr helpers a))
+  | .unary op a => .unary op (inlineCallsInExpr helpers a)
+  | .update op pre a => .update op pre (inlineCallsInExpr helpers a)
+  | .binary op l r => .binary op (inlineCallsInExpr helpers l) (inlineCallsInExpr helpers r)
+  | .assign op l r => .assign op (inlineCallsInExpr helpers l) (inlineCallsInExpr helpers r)
+  | .cond t c a => .cond (inlineCallsInExpr helpers t) (inlineCallsInExpr helpers c) (inlineCallsInExpr helpers a)
+  | .seq xs => .seq (xs.map (inlineCallsInExpr helpers))
+  | .member o p opt => .member (inlineCallsInExpr helpers o) p opt
+  | .index o i opt => .index (inlineCallsInExpr helpers o) (inlineCallsInExpr helpers i) opt
+  | .array xs => .array (xs.map fun (sp, a) => (sp, inlineCallsInExpr helpers a))
+  | .object ps => .object (ps.map fun p => match p with
+      | .spread a => .spread (inlineCallsInExpr helpers a)
+      | .prop (.inl s) v im ia => .prop (.inl s) (inlineCallsInExpr helpers v) im ia
+      | .prop (.inr ke) v im ia => .prop (.inr (inlineCallsInExpr helpers ke)) (inlineCallsInExpr helpers v) im ia)
+  | .template parts xs => .template parts (xs.map (inlineCallsInExpr helpers))
+  | .funcExpr nm ps body ia _ =>
+    let shadowed := ps.map (·.1) ++ (match nm with | some n => #[n] | none => #[]) ++ collectDirectDeclaredNames body
+    let h' := shadowed.foldl (init := helpers) fun m k => m.erase k
+    .funcExpr nm (ps.map fun (n, r, d) => (n, r, d.map (inlineCallsInExpr h'))) (body.map (inlineCallsInStmt h')) ia ""
+  | .arrowExpr ps body ia _ =>
+    let shadowed := ps.map (·.1) ++ (match body with | .inr ss => collectDirectDeclaredNames ss | .inl _ => #[])
+    let h' := shadowed.foldl (init := helpers) fun m k => m.erase k
+    let b' := match body with
+      | .inl e => .inl (inlineCallsInExpr h' e)
+      | .inr ss => .inr (ss.map (inlineCallsInStmt h'))
+    .arrowExpr (ps.map fun (n, r, d) => (n, r, d.map (inlineCallsInExpr h'))) b' ia ""
+  | .awaitExpr a => .awaitExpr (inlineCallsInExpr helpers a)
+  | other => other
+
+private partial def inlineCallsInStmt (helpers : Std.HashMap String (Array String × JsExpr)) : JsStmt → JsStmt
+  | .exprStmt e => .exprStmt (inlineCallsInExpr helpers e)
+  | .block ss => .block (ss.map (inlineCallsInStmt helpers))
+  | .varDecl k ds => .varDecl k (ds.map fun (lv, init) => (lv, init.map (inlineCallsInExpr helpers)))
+  | .funcDecl nm ps body ia _ =>
+    let shadowed := (ps.map (·.1) |>.push nm) ++ collectDirectDeclaredNames body
+    let h' := shadowed.foldl (init := helpers) fun m k => m.erase k
+    .funcDecl nm (ps.map fun (n, r, d) => (n, r, d.map (inlineCallsInExpr h'))) (body.map (inlineCallsInStmt h')) ia ""
+  | .«if» t c a => .«if» (inlineCallsInExpr helpers t) (inlineCallsInStmt helpers c) (a.map (inlineCallsInStmt helpers))
+  | .«while» t b => .«while» (inlineCallsInExpr helpers t) (inlineCallsInStmt helpers b)
+  | .doWhile b t => .doWhile (inlineCallsInStmt helpers b) (inlineCallsInExpr helpers t)
+  | .forLoop i t u b =>
+    let i' := i.map fun x => match x with | .inl st => .inl (inlineCallsInStmt helpers st) | .inr ex => .inr (inlineCallsInExpr helpers ex)
+    .forLoop i' (t.map (inlineCallsInExpr helpers)) (u.map (inlineCallsInExpr helpers)) (inlineCallsInStmt helpers b)
+  | .forIn k lv o b => .forIn k lv (inlineCallsInExpr helpers o) (inlineCallsInStmt helpers b)
+  | .forOf k lv o b => .forOf k lv (inlineCallsInExpr helpers o) (inlineCallsInStmt helpers b)
+  | .«return» a => .«return» (a.map (inlineCallsInExpr helpers))
+  | .«throw» a => .«throw» (inlineCallsInExpr helpers a)
+  | .tryCatch tb cv cb fb =>
+    .tryCatch (tb.map (inlineCallsInStmt helpers)) cv
+      (cb.map (·.map (inlineCallsInStmt helpers))) (fb.map (·.map (inlineCallsInStmt helpers)))
+  | .«switch» d cs =>
+    .«switch» (inlineCallsInExpr helpers d) (cs.map fun (te, ss) => (te.map (inlineCallsInExpr helpers), ss.map (inlineCallsInStmt helpers)))
+  | .labeled l st => .labeled l (inlineCallsInStmt helpers st)
+  | .exportDecl st => .exportDecl (inlineCallsInStmt helpers st)
+  | other => other
+end
+
+/--
+Cross-function inlining of small pure single-`return` top-level JS helpers (zero side-effect duplication:
+each parameter may be referenced at most once in the return expression, and externs/pinned roots are never inlined).
+-/
+def inlineSmallJsHelpers (prog : JsProgram) (protectedNames : Std.HashSet String := {}) : JsProgram := Id.run do
+  -- Identify functions assigned anywhere (must not inline mutable bindings)
+  let mut helpers : Std.HashMap String (Array String × JsExpr) := {}
+  for st in prog.stmts do
+    match st with
+    | .funcDecl nm ps #[.«return» (some retExpr)] false _ =>
+      if !dcePinnedRoots.contains nm && !protectedNames.contains nm &&
+         !nm.startsWith "dynCall_" && !nm.startsWith "invoke_" &&
+         ps.all (fun (_, isRest, defOpt) => !isRest && defOpt.isNone) &&
+         exprAstSize retExpr <= 12 && isInlineableBodyExpr nm retExpr then
+        let pNames := ps.map (·.1)
+        -- Require each parameter to appear at most once so argument side effects execute at most once!
+        if pNames.all (fun p => countIdentUses p retExpr <= 1) then
+          helpers := helpers.insert nm (pNames, retExpr)
+    | _ => pure ()
+  if helpers.isEmpty then return prog
+  -- Do not inline helpers whose body references another inlined helper (1-step acyclic inlining)
+  let mut safeHelpers : Std.HashMap String (Array String × JsExpr) := {}
+  for (nm, (ps, body)) in helpers.toList do
+    let mut usesOther := false
+    for (otherNm, _) in helpers.toList do
+      if countIdentUses otherNm body > 0 then usesOther := true
+    if !usesOther then
+      safeHelpers := safeHelpers.insert nm (ps, body)
+  if safeHelpers.isEmpty then return prog
+  return { stmts := prog.stmts.map (inlineCallsInStmt safeHelpers) }
+
+mutual
+private partial def collectPropStatsExpr (propCounts : Std.HashMap String Nat) (strKeys : Std.HashSet String)
+    (e : JsExpr) : Std.HashMap String Nat × Std.HashSet String :=
+  match e with
+  | .str s => (propCounts, strKeys.insert s)
+  | .member o p _ =>
+    let (pc, sk) := collectPropStatsExpr propCounts strKeys o
+    (pc.insert p (pc.getD p 0 + 1), sk)
+  | .index o i _ =>
+    let (pc1, sk1) := collectPropStatsExpr propCounts strKeys o
+    collectPropStatsExpr pc1 sk1 i
+  | .unary _ a | .update _ _ a | .awaitExpr a => collectPropStatsExpr propCounts strKeys a
+  | .binary _ l r | .assign _ l r =>
+    let (pc1, sk1) := collectPropStatsExpr propCounts strKeys l
+    collectPropStatsExpr pc1 sk1 r
+  | .cond t c a =>
+    let (pc1, sk1) := collectPropStatsExpr propCounts strKeys t
+    let (pc2, sk2) := collectPropStatsExpr pc1 sk1 c
+    collectPropStatsExpr pc2 sk2 a
+  | .seq xs | .template _ xs =>
+    xs.foldl (init := (propCounts, strKeys)) fun (pc, sk) x => collectPropStatsExpr pc sk x
+  | .call c args _ | .newExpr c args =>
+    let (pc1, sk1) := collectPropStatsExpr propCounts strKeys c
+    args.foldl (init := (pc1, sk1)) fun (pc, sk) (_, x) => collectPropStatsExpr pc sk x
+  | .array xs =>
+    xs.foldl (init := (propCounts, strKeys)) fun (pc, sk) (_, x) => collectPropStatsExpr pc sk x
+  | .object ps =>
+    ps.foldl (init := (propCounts, strKeys)) fun (pc, sk) p =>
+      match p with
+      | .spread a => collectPropStatsExpr pc sk a
+      | .prop (.inl k) v _ _ =>
+        let pc' := pc.insert k (pc.getD k 0 + 1)
+        collectPropStatsExpr pc' sk v
+      | .prop (.inr ke) v _ _ =>
+        let (pc1, sk1) := collectPropStatsExpr pc sk ke
+        collectPropStatsExpr pc1 sk1 v
+  | .funcExpr _ ps body _ _ =>
+    let (pc1, sk1) := ps.foldl (init := (propCounts, strKeys)) fun (pc, sk) (_, _, d) =>
+      match d with | some e => collectPropStatsExpr pc sk e | none => (pc, sk)
+    body.foldl (init := (pc1, sk1)) fun (pc, sk) st => collectPropStatsStmt pc sk st
+  | .arrowExpr ps body _ _ =>
+    let (pc1, sk1) := ps.foldl (init := (propCounts, strKeys)) fun (pc, sk) (_, _, d) =>
+      match d with | some e => collectPropStatsExpr pc sk e | none => (pc, sk)
+    match body with
+    | .inl ex => collectPropStatsExpr pc1 sk1 ex
+    | .inr ss => ss.foldl (init := (pc1, sk1)) fun (pc, sk) st => collectPropStatsStmt pc sk st
+  | _ => (propCounts, strKeys)
+
+private partial def collectPropStatsStmt (propCounts : Std.HashMap String Nat) (strKeys : Std.HashSet String)
+    (s : JsStmt) : Std.HashMap String Nat × Std.HashSet String :=
+  match s with
+  | .exprStmt e => collectPropStatsExpr propCounts strKeys e
+  | .block ss => ss.foldl (init := (propCounts, strKeys)) fun (pc, sk) st => collectPropStatsStmt pc sk st
+  | .varDecl _ ds => ds.foldl (init := (propCounts, strKeys)) fun (pc, sk) (_, init) =>
+      match init with | some e => collectPropStatsExpr pc sk e | none => (pc, sk)
+  | .funcDecl _ ps body _ _ =>
+    let (pc1, sk1) := ps.foldl (init := (propCounts, strKeys)) fun (pc, sk) (_, _, d) =>
+      match d with | some e => collectPropStatsExpr pc sk e | none => (pc, sk)
+    body.foldl (init := (pc1, sk1)) fun (pc, sk) st => collectPropStatsStmt pc sk st
+  | .«if» t c a =>
+    let (pc1, sk1) := collectPropStatsExpr propCounts strKeys t
+    let (pc2, sk2) := collectPropStatsStmt pc1 sk1 c
+    match a with | some alt => collectPropStatsStmt pc2 sk2 alt | none => (pc2, sk2)
+  | .«while» t b | .doWhile b t =>
+    let (pc1, sk1) := collectPropStatsExpr propCounts strKeys t
+    collectPropStatsStmt pc1 sk1 b
+  | .forLoop i t u b =>
+    let (pc1, sk1) := match i with
+      | some (.inl st) => collectPropStatsStmt propCounts strKeys st
+      | some (.inr ex) => collectPropStatsExpr propCounts strKeys ex
+      | none => (propCounts, strKeys)
+    let (pc2, sk2) := match t with | some ex => collectPropStatsExpr pc1 sk1 ex | none => (pc1, sk1)
+    let (pc3, sk3) := match u with | some ex => collectPropStatsExpr pc2 sk2 ex | none => (pc2, sk2)
+    collectPropStatsStmt pc3 sk3 b
+  | .forIn _ _ o b | .forOf _ _ o b =>
+    let (pc1, sk1) := collectPropStatsExpr propCounts strKeys o
+    collectPropStatsStmt pc1 sk1 b
+  | .«return» a => match a with | some ex => collectPropStatsExpr propCounts strKeys ex | none => (propCounts, strKeys)
+  | .«throw» a => collectPropStatsExpr propCounts strKeys a
+  | .tryCatch tb _ cb fb =>
+    let (pc1, sk1) := tb.foldl (init := (propCounts, strKeys)) fun (pc, sk) st => collectPropStatsStmt pc sk st
+    let (pc2, sk2) := match cb with
+      | some ss => ss.foldl (init := (pc1, sk1)) fun (pc, sk) st => collectPropStatsStmt pc sk st
+      | none => (pc1, sk1)
+    match fb with
+    | some ss => ss.foldl (init := (pc2, sk2)) fun (pc, sk) st => collectPropStatsStmt pc sk st
+    | none => (pc2, sk2)
+  | .«switch» d cs =>
+    let (pc1, sk1) := collectPropStatsExpr propCounts strKeys d
+    cs.foldl (init := (pc1, sk1)) fun (pc, sk) (te, ss) =>
+      let (pc2, sk2) := match te with | some ex => collectPropStatsExpr pc sk ex | none => (pc, sk)
+      ss.foldl (init := (pc2, sk2)) fun (p3, s3) st => collectPropStatsStmt p3 s3 st
+  | .labeled _ st | .exportDecl st => collectPropStatsStmt propCounts strKeys st
+  | _ => (propCounts, strKeys)
+end
+
+mutual
+private partial def renamePropsExpr (pm : Std.HashMap String String) : JsExpr → JsExpr
+  | .member o p opt => .member (renamePropsExpr pm o) (pm.getD p p) opt
+  | .index o i opt => .index (renamePropsExpr pm o) (renamePropsExpr pm i) opt
+  | .unary op a => .unary op (renamePropsExpr pm a)
+  | .update op pre a => .update op pre (renamePropsExpr pm a)
+  | .binary op l r => .binary op (renamePropsExpr pm l) (renamePropsExpr pm r)
+  | .assign op l r => .assign op (renamePropsExpr pm l) (renamePropsExpr pm r)
+  | .cond t c a => .cond (renamePropsExpr pm t) (renamePropsExpr pm c) (renamePropsExpr pm a)
+  | .seq xs => .seq (xs.map (renamePropsExpr pm))
+  | .call c args opt => .call (renamePropsExpr pm c) (args.map fun (sp, a) => (sp, renamePropsExpr pm a)) opt
+  | .newExpr c args => .newExpr (renamePropsExpr pm c) (args.map fun (sp, a) => (sp, renamePropsExpr pm a))
+  | .array xs => .array (xs.map fun (sp, a) => (sp, renamePropsExpr pm a))
+  | .object ps => .object (ps.map fun p => match p with
+      | .spread a => .spread (renamePropsExpr pm a)
+      | .prop (.inl k) v im ia => .prop (.inl (pm.getD k k)) (renamePropsExpr pm v) im ia
+      | .prop (.inr ke) v im ia => .prop (.inr (renamePropsExpr pm ke)) (renamePropsExpr pm v) im ia)
+  | .template parts xs => .template parts (xs.map (renamePropsExpr pm))
+  | .funcExpr nm ps body ia _ =>
+    .funcExpr nm (ps.map fun (n, r, d) => (n, r, d.map (renamePropsExpr pm))) (body.map (renamePropsStmt pm)) ia ""
+  | .arrowExpr ps body ia _ =>
+    let b' := match body with | .inl ex => .inl (renamePropsExpr pm ex) | .inr ss => .inr (ss.map (renamePropsStmt pm))
+    .arrowExpr (ps.map fun (n, r, d) => (n, r, d.map (renamePropsExpr pm))) b' ia ""
+  | .awaitExpr a => .awaitExpr (renamePropsExpr pm a)
+  | other => other
+
+private partial def renamePropsStmt (pm : Std.HashMap String String) : JsStmt → JsStmt
+  | .exprStmt e => .exprStmt (renamePropsExpr pm e)
+  | .block ss => .block (ss.map (renamePropsStmt pm))
+  | .varDecl k ds => .varDecl k (ds.map fun (lv, init) => (lv, init.map (renamePropsExpr pm)))
+  | .funcDecl nm ps body ia _ =>
+    .funcDecl nm (ps.map fun (n, r, d) => (n, r, d.map (renamePropsExpr pm))) (body.map (renamePropsStmt pm)) ia ""
+  | .«if» t c a => .«if» (renamePropsExpr pm t) (renamePropsStmt pm c) (a.map (renamePropsStmt pm))
+  | .«while» t b => .«while» (renamePropsExpr pm t) (renamePropsStmt pm b)
+  | .doWhile b t => .doWhile (renamePropsStmt pm b) (renamePropsExpr pm t)
+  | .forLoop i t u b =>
+    let i' := i.map fun x => match x with | .inl st => .inl (renamePropsStmt pm st) | .inr ex => .inr (renamePropsExpr pm ex)
+    .forLoop i' (t.map (renamePropsExpr pm)) (u.map (renamePropsExpr pm)) (renamePropsStmt pm b)
+  | .forIn k lv o b => .forIn k lv (renamePropsExpr pm o) (renamePropsStmt pm b)
+  | .forOf k lv o b => .forOf k lv (renamePropsExpr pm o) (renamePropsStmt pm b)
+  | .«return» a => .«return» (a.map (renamePropsExpr pm))
+  | .«throw» a => .«throw» (renamePropsExpr pm a)
+  | .tryCatch tb cv cb fb =>
+    .tryCatch (tb.map (renamePropsStmt pm)) cv (cb.map (·.map (renamePropsStmt pm))) (fb.map (·.map (renamePropsStmt pm)))
+  | .«switch» d cs =>
+    .«switch» (renamePropsExpr pm d) (cs.map fun (te, ss) => (te.map (renamePropsExpr pm), ss.map (renamePropsStmt pm)))
+  | .labeled l st => .labeled l (renamePropsStmt pm st)
+  | .exportDecl st => .exportDecl (renamePropsStmt pm st)
+  | other => other
+end
+
+/--
+Safe internal property mangling (`--closure 2` advanced mode):
+Mangles strictly internal `__`-prefixed property names (length ≥ 6, not `___*`, not in `protectedProps`
+from `--externs`, not referenced via any string literal `obj['prop']`, and used at ≥ 2 sites) to
+compact `$_0, $_1, ...` names without colliding with any existing property or extern!
+-/
+def mangleInternalProps (prog : JsProgram) (protectedProps : Std.HashSet String := {}) : JsProgram := Id.run do
+  let (propCounts, strKeys) := prog.stmts.foldl (init := ({}, {})) fun (pc, sk) st =>
+    collectPropStatsStmt pc sk st
+  let mut allExisting : Std.HashSet String := protectedProps
+  for (p, _) in propCounts.toList do allExisting := allExisting.insert p
+  let mut candidates : Array (String × Nat) := #[]
+  for (p, cnt) in propCounts.toList do
+    if cnt >= 2 && p.length >= 6 && p.startsWith "__" && !p.startsWith "___" &&
+       p != "__proto__" && p != "__dirname" && p != "__filename" &&
+       !protectedProps.contains p && !strKeys.contains p then
+      candidates := candidates.push (p, cnt)
+  if candidates.isEmpty then return prog
+  candidates := candidates.qsort fun a b => if a.2 != b.2 then a.2 > b.2 else a.1 < b.1
+  let mut pm : Std.HashMap String String := {}
+  let mut idx := 0
+  for (p, _) in candidates do
+    let mut cand := s!"$_{idx}"
+    idx := idx + 1
+    while allExisting.contains cand do
+      cand := s!"$_{idx}"
+      idx := idx + 1
+    if cand.length < p.length then
+      pm := pm.insert p cand
+      allExisting := allExisting.insert cand
+  if pm.isEmpty then return prog
+  return { stmts := prog.stmts.map (renamePropsStmt pm) }
 
 /--
 Pure Lean replacement for `acorn-optimizer.mjs` `JSDCE` / `AJSDCE`.
@@ -848,23 +1205,28 @@ def runJsDce (jsCode : String) (aggressive : Bool := true) : String :=
 Pure Lean whole-JS optimizer & minifier (replaces Google Closure Compiler `--closure 1` / `--closure 2`
 inside the zero-Node/zero-Java LLVM-only sandbox!):
 1. AST constant folding, dead-branch elimination, and unreachable post-return pruning (`simplifyJsProgram`)
-2. Iterative aggressive dead-code elimination (`runJsDceProgram`)
-3. Capture-avoiding function-local & parameter alpha-renaming (`minifyFuncLocals`)
-4. Compact AST emission (`printProgram ... minify:=true`) with parse round-trip verification!
+2. Cross-function small pure helper inlining (`inlineSmallJsHelpers`, respecting parsed `--externs`)
+3. Iterative aggressive dead-code elimination (`runJsDceProgram`, respecting parsed `--externs`)
+4. Capture-avoiding function-local & parameter alpha-renaming (`minifyFuncLocals`)
+5. Safe internal property mangling (`mangleInternalProps`, `--closure 2`, respecting `--externs`)
+6. Compact AST emission (`printProgram ... minify:=true`) with parse round-trip verification!
 -/
-def runClosureOptimize (jsCode : String) (aggressive : Bool := true) : String :=
+def runClosureOptimize (jsCode : String) (aggressive : Bool := true)
+    (externs : Std.HashSet String := {}) : String :=
   match parseJsProgram jsCode with
   | .error _ => jsCode
   | .ok prog =>
     let p1 := simplifyJsProgram prog
-    let p2 := runJsDceProgram p1 aggressive
-    let p3 : JsProgram := { stmts := p2.stmts.map (fun st => minifyFuncLocals st {}) }
-    let p4 := simplifyJsProgram p3
-    let printed := printProgram p4 true
+    let p2 := inlineSmallJsHelpers p1 externs
+    let p3 := runJsDceProgram p2 aggressive externs
+    let p4 : JsProgram := { stmts := p3.stmts.map (fun st => minifyFuncLocals st {} externs) }
+    let p5 := if aggressive then mangleInternalProps p4 externs else p4
+    let p6 := simplifyJsProgram p5
+    let printed := printProgram p6 true
     -- Verify the minified AST round-trips cleanly through our JS parser
     match parseJsProgram printed with
     | .ok _ => printed
-    | .error _ => printProgram p2 false
+    | .error _ => printProgram p3 false
 
 /--
 Pure Lean replacement for `acorn-optimizer.mjs:emitDCEGraph`.

@@ -13,6 +13,7 @@ import LeanEmscripten.Wasm.Parser
 import LeanEmscripten.Wasm.Encoder
 import LeanEmscripten.Wasm.Metadata
 import LeanEmscripten.Wasm.Finalize
+import LeanEmscripten.Wasm.CtorEval
 import LeanEmscripten.Js.Manipulation
 import LeanEmscripten.Js.Jsifier
 
@@ -463,12 +464,99 @@ def applyStaticCodeHooks (fwd : Js.ForwardedData) (code : String) : String := Id
     out := out.replace s!"<<< {name} >>>" repl
   return out
 
-/-- Generate TypeScript `.d.ts` declarations (`--emit-tsd`). -/
-def createTsd (s : SettingsManager) (md : Wasm.Metadata) : String := Id.run do
+/-- Generate TypeScript `.d.ts` declarations (`--emit-tsd` / `--embind-emit-tsd`) in 100% Pure Lean. -/
+def createTsd (s : SettingsManager) (md : Wasm.Metadata)
+    (wasmMod : Option Wasm.WasmModule := none) : String := Id.run do
+  let embind : Wasm.EmbindTsdInfo := match wasmMod with
+    | some m => Wasm.extractEmbindBindings m
+    | none => {}
+  let resolveTsType (tid : Nat) : String :=
+    match embind.typeNames.get? tid with
+    | some nm => nm
+    | none => "any"
+  let formatParams (argTids : Array Nat) : String :=
+    let ps := (List.range argTids.size).map fun i => s!"_a{i}: {resolveTsType argTids[i]!}"
+    ", ".intercalate ps
+
   let mut lines : Array String := #[
-    "// TypeScript bindings for emscripten-generated code (emitted by lean-emscripten).",
-    "export interface MainModule {"
+    "// TypeScript bindings for emscripten-generated code (emitted by lean-emscripten)."
   ]
+
+  -- Emit ClassHandle base interface if Embind classes are present
+  if !embind.classes.isEmpty then
+    lines := lines ++ #[
+      "export interface ClassHandle {",
+      "  isAliasOf(other: ClassHandle): boolean;",
+      "  delete(): void;",
+      "  deleteLater(): this;",
+      "  isDeleted(): boolean;",
+      "  clone(): this;",
+      "}"
+    ]
+
+  -- Emit Embind enums
+  for en in embind.enums do
+    lines := lines.push s!"export interface {en.name}Value<T extends number> \{"
+    lines := lines.push "  value: T;"
+    lines := lines.push "}"
+    lines := lines.push (s!"export type {en.name} = " ++
+      (if en.values.isEmpty then "number;"
+       else " | ".intercalate (en.values.toList.map fun (_, v) => s!"{en.name}Value<{v}>") ++ ";"))
+    lines := lines.push s!"export interface {en.name}Enum \{"
+    for (vName, vVal) in en.values do
+      lines := lines.push s!"  {vName}: {en.name}Value<{vVal}>;"
+    lines := lines.push "}"
+
+  -- Emit Embind value_objects
+  for vo in embind.valueObjects do
+    lines := lines.push s!"export interface {vo.name} \{"
+    for (fName, fTid) in vo.fields do
+      lines := lines.push s!"  {fName}: {resolveTsType fTid};"
+    lines := lines.push "}"
+
+  -- Emit Embind value_arrays
+  for va in embind.valueArrays do
+    let elems := va.elemTypes.toList.map resolveTsType
+    lines := lines.push s!"export type {va.name} = [{", ".intercalate elems}];"
+
+  -- Emit Embind classes (instance interface + constructor/static interface)
+  for cls in embind.classes do
+    let baseClause :=
+      if cls.baseTypeId != 0 then
+        match embind.typeNames.get? cls.baseTypeId with
+        | some bnm => s!"extends {bnm}"
+        | none => "extends ClassHandle"
+      else "extends ClassHandle"
+    lines := lines.push s!"export interface {cls.name} {baseClause} \{"
+    for prop in cls.properties do
+      let ro := if prop.isReadOnly then "readonly " else ""
+      lines := lines.push s!"  {ro}{prop.name}: {resolveTsType prop.typeId};"
+    for m in cls.methods do
+      let ret := resolveTsType m.retTypeId
+      let retTs := if m.isAsync then s!"Promise<{ret}>" else ret
+      lines := lines.push s!"  {m.name}({formatParams m.argTypeIds}): {retTs};"
+    lines := lines.push "}"
+    lines := lines.push s!"export interface {cls.name}Constructor \{"
+    for ctorArgs in cls.constructors do
+      lines := lines.push s!"  new({formatParams ctorArgs}): {cls.name};"
+    for sm in cls.classMethods do
+      let ret := resolveTsType sm.retTypeId
+      let retTs := if sm.isAsync then s!"Promise<{ret}>" else ret
+      lines := lines.push s!"  {sm.name}({formatParams sm.argTypeIds}): {retTs};"
+    lines := lines.push "}"
+
+  -- Emit MainModule interface combining Embind bindings + Wasm exports + runtime methods
+  lines := lines.push "export interface MainModule {"
+  for fn in embind.functions do
+    let ret := resolveTsType fn.retTypeId
+    let retTs := if fn.isAsync then s!"Promise<{ret}>" else ret
+    lines := lines.push s!"  {fn.name}({formatParams fn.argTypeIds}): {retTs};"
+  for cls in embind.classes do
+    lines := lines.push s!"  {cls.name}: {cls.name}Constructor;"
+  for en in embind.enums do
+    lines := lines.push s!"  {en.name}: {en.name}Enum;"
+  for (cName, cTid) in embind.constants do
+    lines := lines.push s!"  readonly {cName}: {resolveTsType cTid};"
   for (nm, ft) in md.functionExports.toList do
     let mangled := asmjsMangle nm
     if Js.isJsIdentifier mangled then
@@ -515,6 +603,7 @@ def runEmscript (cfg : Config) (cache : Cache) (s : SettingsManager)
   cur := cur.setRaw "EM_JS_SNIPPETS" (.list (emJsFuncs ++ asmConsts.map (·.2)))
 
   let some jsPath := outfileJs | return (cur, md, {})
+  cur := cur.setRaw "TARGET_JS_NAME" (.str (Js.escapeForJsString (pathBasename jsPath.toString)))
 
   -- Run our 100% Pure Lean JS compiler (`Js.runJsify`)!
   let srcDir := cfg.pathFromRoot "src"

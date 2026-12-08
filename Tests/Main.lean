@@ -926,6 +926,23 @@ def testCompanionTools (r : TestRunner) : IO Unit := do
   r.check "runClosureOptimize shortens local variable names" (!strContainsSubstr jsClosOut "intermediateSum")
   r.check "runClosureOptimize output parses cleanly" ((Js.parseJsProgram jsClosOut).isOk)
 
+  -- 7f2. Phase G3: Closure externs parsing, small helper inlining, and --closure 2 internal prop mangling
+  let extNames := Js.parseClosureExterns #["var keepExternFn = function() {}; obj.__externSafeProp = 1;"]
+  r.check "parseClosureExterns extracts top-level extern fn" (extNames.contains "keepExternFn")
+  r.check "parseClosureExterns extracts extern property" (extNames.contains "__externSafeProp")
+  let clos2Src :=
+    "function tinyAdd(x, y) { return x + y; }\n" ++
+    "function keepExternFn() { return 99; }\n" ++
+    "var box = { __secretInternalVal: 10, __externSafeProp: 5 };\n" ++
+    "box.__secretInternalVal = tinyAdd(box.__secretInternalVal, 3);\n" ++
+    "Module['res'] = box.__secretInternalVal + box.__externSafeProp;"
+  let clos2Out := Js.runClosureOptimize clos2Src true extNames
+  r.check "G3 inlineSmallJsHelpers inlines and eliminates tinyAdd" (!strContainsSubstr clos2Out "function tinyAdd")
+  r.check "G3 externs preserve keepExternFn from DCE" (strContainsSubstr clos2Out "keepExternFn")
+  r.check "G3 externs preserve __externSafeProp from mangling" (strContainsSubstr clos2Out "__externSafeProp")
+  r.check "G3 --closure 2 mangles non-extern __secretInternalVal" (!strContainsSubstr clos2Out "__secretInternalVal")
+  r.check "G3 --closure 2 output parses cleanly" ((Js.parseJsProgram clos2Out).isOk)
+
   let dceTopJs := "function initMemory() { return 1; } var init_Reg = () => {}; function unusedDead() { return 2; } init_Reg(); { initMemory(); }"
   let dceGraph := Js.emitDceGraph dceTopJs #[] #[] {}
   let dceRes := Wasm.runMetaDce {} dceGraph

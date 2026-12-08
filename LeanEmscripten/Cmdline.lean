@@ -718,6 +718,10 @@ def parseArguments (cfg : Config) (diag : DiagnosticsState) (fm : FeatureMatrix)
       opts := { opts with emitTsd := v }
       st := st.setRaw "EMIT_TSD" (.bool true)
       i := i + step; continue
+    if let some (v, step) ← matchOptVal "--embind-emit-tsd" then
+      opts := { opts with emitTsd := v }
+      st := st.setRaw "EMIT_TSD" (.bool true)
+      i := i + step; continue
     if let some (v, step) ← matchOptVal "--emit-minification-map" then
       st := st.setRaw "MINIFICATION_MAP" (.str v)
       i := i + step; continue
@@ -735,6 +739,9 @@ def parseArguments (cfg : Config) (diag : DiagnosticsState) (fm : FeatureMatrix)
       match shlexSplit v with
       | .ok toks => opts := { opts with closureArgs := opts.closureArgs ++ toks }
       | .error e => exitWithError s!"Invalid --closure-args: {e}" diag1.toolName diag1.colorEnabled
+      i := i + step; continue
+    if let some (v, step) ← matchOptVal "--closure-externs" then
+      opts := { opts with closureArgs := opts.closureArgs.push s!"--externs={v}" }
       i := i + step; continue
     if let some (v, step) ← matchOptVal "--minify" then
       if v == "0" then opts := { opts with noMinify := true }
