@@ -303,15 +303,23 @@ def phaseLinkerSetup (s : SettingsManager) (fm : FeatureMatrix) (opts : EmccOpti
   if !opts.postJs.isEmpty then
     cur := cur.setRaw "POST_JS_FILES" (.list (dedupPreserveOrder (cur.getList "POST_JS_FILES" ++ opts.postJs)))
 
-  -- Environment flags (`ENVIRONMENT_MAY_BE_*`)
-  let envStr := cur.getStr "ENVIRONMENT"
-  if !envStr.isEmpty then
-    let envs := (envStr.splitOn ",").map strTrim
-    cur := cur.setRaw "ENVIRONMENT_MAY_BE_WEB" (.int (if envs.contains "web" then 1 else 0))
-    cur := cur.setRaw "ENVIRONMENT_MAY_BE_WEBVIEW" (.int (if envs.contains "webview" then 1 else 0))
-    cur := cur.setRaw "ENVIRONMENT_MAY_BE_WORKER" (.int (if envs.contains "worker" then 1 else 0))
-    cur := cur.setRaw "ENVIRONMENT_MAY_BE_NODE" (.int (if envs.contains "node" then 1 else 0))
-    cur := cur.setRaw "ENVIRONMENT_MAY_BE_SHELL" (.int (if envs.contains "shell" then 1 else 0))
+  -- Environment flags (`ENVIRONMENT_MAY_BE_*`, exact match to `tools/link.py:173-191`)
+  let mut envs : Array String := cur.getList "ENVIRONMENT"
+  if envs.isEmpty then
+    let envStr := cur.getStr "ENVIRONMENT"
+    if !envStr.isEmpty then
+      envs := ((envStr.splitOn ",").map strTrim |>.filter (!·.isEmpty)).toArray
+  if cur.getBool "SHARED_MEMORY" && !envs.isEmpty && !envs.contains "worker" then
+    envs := envs.push "worker"
+  if cur.getBool "AUDIO_WORKLET" && !envs.isEmpty && !envs.contains "worklet" then
+    envs := envs.push "worklet"
+  let anyEnv := envs.isEmpty
+  cur := cur.setRaw "ENVIRONMENT_MAY_BE_WEB" (.int (if anyEnv || envs.contains "web" then 1 else 0))
+  cur := cur.setRaw "ENVIRONMENT_MAY_BE_WEBVIEW" (.int (if anyEnv || envs.contains "webview" then 1 else 0))
+  cur := cur.setRaw "ENVIRONMENT_MAY_BE_WORKER" (.int (if anyEnv || envs.contains "worker" then 1 else 0))
+  cur := cur.setRaw "ENVIRONMENT_MAY_BE_NODE" (.int (if anyEnv || envs.contains "node" then 1 else 0))
+  cur := cur.setRaw "ENVIRONMENT_MAY_BE_SHELL" (.int (if anyEnv || envs.contains "shell" then 1 else 0))
+  cur := cur.setRaw "ENVIRONMENT_MAY_BE_AUDIO_WORKLET" (.int (if anyEnv || envs.contains "worklet" then 1 else 0))
 
   -- Target filenames
   cur := cur.setRaw "TARGET_BASENAME" (.str (unsuffixedBasename target.toString))
@@ -411,6 +419,7 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
     (s.getBool "MINIFY_WASM_IMPORTS_AND_EXPORTS" || !minMapFile.isEmpty)
   let doMinifyMods := doMinifyNames && s.getBool "MINIFY_WASM_IMPORTED_MODULES"
 
+  let keepNameForMap := opts.emitSymbolMap || s.getBool "EMIT_NAME_SECTION"
   -- 1. Pure Lean Wasm optimization + instrumentation passes (replaces `wasm-opt`!)
   let needOpt := optLevel >= 1 || shrinkLevel >= 1 ||
     s.getBool "SAFE_HEAP" || s.getInt "ASYNCIFY" == 1 ||
@@ -421,7 +430,7 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
     let optOpts : Wasm.WasmOptOptions := {
       optLevel := optLevel
       shrinkLevel := shrinkLevel
-      stripDebug := debugLevel == 0 && !hasSourceMap && !hasSepDwarf
+      stripDebug := debugLevel == 0 && !hasSourceMap && !hasSepDwarf && !keepNameForMap
       stripDwarf := debugLevel < 3 && !hasSourceMap && !hasSepDwarf
       stripProducers := optLevel >= 2 || shrinkLevel >= 1
       stripTargetFeatures := !s.getBool "MAIN_MODULE" && !s.getBool "SIDE_MODULE" && debugLevel == 0 && (optLevel >= 2 || shrinkLevel >= 1)
@@ -451,7 +460,7 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
   -- 3. Pure Lean `wasm-metadce` + JS heap transforms + import/export minification + `--js-transform`!
   if let some jsPath := jsTarget then
     let mut jsCode ← IO.FS.readFile jsPath
-    if s.getBool "SHARED_MEMORY" && s.getBool "ALLOW_MEMORY_GROWTH" then
+    if s.getBool "SHARED_MEMORY" && s.getBool "ALLOW_MEMORY_GROWTH" && s.getInt "GROWABLE_ARRAYBUFFERS" != 2 then
       jsCode := Js.runHeapTransform jsCode .growableHeap
     if s.getBool "CAN_ADDRESS_2GB" then
       jsCode := Js.runHeapTransform jsCode .unsignPointers
@@ -491,9 +500,8 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
       jsCode := Js.runClosureOptimize jsCode (closureLevel >= 2)
       jsCode := Js.minifyJsWhitespace jsCode
     else if (optLevel >= 2 || shrinkLevel >= 1) && debugLevel == 0 && !opts.noMinify then
+      -- Match upstream Emscripten 7.0.x: compress/simplify AST and strip whitespace without mangling local names unless --closure 1
       jsCode := Js.simplifyJsAst jsCode false
-      if optLevel >= 3 || shrinkLevel >= 1 then
-        jsCode := Js.minifyJsLocals jsCode {} true
       jsCode := Js.minifyJsWhitespace jsCode
     IO.FS.writeFile jsPath jsCode
 
@@ -505,7 +513,7 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
         let tArgs := (parts.extract 1 parts.size).push jsPath.toString
         checkCall cfg prog tArgs
 
-  -- 4. Emit symbol map (`--emit-symbol-map`) from Wasm `name` section
+  -- 4. Emit symbol map (`--emit-symbol-map`) from Wasm `name` section (BEFORE stripping `name`!)
   if opts.emitSymbolMap then
     let nameSec := Wasm.parseNameSection wasmMod
     let mut symLines : Array String := #[]
@@ -517,6 +525,9 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
       | some jp => System.FilePath.mk (jp.toString ++ ".symbols")
       | none => System.FilePath.mk (wasmTarget.toString ++ ".symbols")
     IO.FS.writeFile mapPath ("\n".intercalate symLines.toList ++ (if symLines.isEmpty then "" else "\n"))
+  -- Now strip `name` section if `-g0` and `--profiling-funcs` (`EMIT_NAME_SECTION`) was not requested
+  if debugLevel == 0 && !hasSourceMap && !hasSepDwarf && !s.getBool "EMIT_NAME_SECTION" && opts.emitSymbolMap then
+    wasmMod := Wasm.stripOptSections wasmMod { stripDebug := true }
 
   -- 5. Separate DWARF (`-gseparate-dwarf[=file]`)
   if hasSepDwarf then

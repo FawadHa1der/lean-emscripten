@@ -43,12 +43,17 @@ inductive HeapTransformKind where
 mutual
 partial def transformExprHeap (kind : HeapTransformKind) (e : JsExpr) : JsExpr :=
   match e with
+  | .ident nm =>
+    if kind == .growableHeap && isEmscriptenHeapName nm then
+      .seq #[.call (.ident "growMemViews") #[] false, .ident nm]
+    else
+      .ident nm
   | .index (.ident heapNm) idx opt =>
     let idx' := transformExprHeap kind idx
     if isEmscriptenHeapName heapNm then
       match kind with
       | .unsignPointers => .index (.ident heapNm) (.binary ">>>" idx' (.num 0.0 "0")) opt
-      | .growableHeap => .index (.call (.ident ("GROWABLE_" ++ heapNm)) #[] false) idx' opt
+      | .growableHeap => .index (.seq #[.call (.ident "growMemViews") #[] false, .ident heapNm]) idx' opt
       | .safeHeap =>
         -- Upstream acorn-optimizer.mjs:safeHeap -> HEAP32[SAFE_HEAP_INDEX(HEAP32, idx, "loading")]
         .index (.ident heapNm) (.call (.ident "SAFE_HEAP_INDEX") #[(false, .ident heapNm), (false, idx'), (false, .str "loading")] false) opt
@@ -68,7 +73,7 @@ partial def transformExprHeap (kind : HeapTransformKind) (e : JsExpr) : JsExpr :
     if isEmscriptenHeapName heapNm then
       match kind with
       | .unsignPointers => .assign op (.index (.ident heapNm) (.binary ">>>" idx' (.num 0.0 "0")) opt) rhs'
-      | .growableHeap => .assign op (.index (.call (.ident ("GROWABLE_" ++ heapNm)) #[] false) idx' opt) rhs'
+      | .growableHeap => .assign op (.index (.seq #[.call (.ident "growMemViews") #[] false, .ident heapNm]) idx' opt) rhs'
       | .safeHeap =>
         .assign op (.index (.ident heapNm) (.call (.ident "SAFE_HEAP_INDEX") #[(false, .ident heapNm), (false, idx'), (false, .str "storing")] false) opt) rhs'
       | .asanify =>
@@ -83,6 +88,10 @@ partial def transformExprHeap (kind : HeapTransformKind) (e : JsExpr) : JsExpr :
           .assign op (.index (.ident heapNm) idx' opt) rhs'
     else
       .assign op (.index (.ident heapNm) idx' opt) rhs'
+  | .assign op (.ident lhsNm) rhs =>
+    -- Do not transform `HEAPxx = ...` assignment targets under growableHeap (matches acorn-optimizer.mjs:1208)
+    let rhs' := transformExprHeap kind rhs
+    .assign op (.ident lhsNm) rhs'
   | .call (.member (.ident "Atomics") prop false) args opt =>
     let args' := args.map fun (sp, a) => (sp, transformExprHeap kind a)
     if kind == .littleEndianHeap then
@@ -117,14 +126,17 @@ partial def transformStmtHeap (kind : HeapTransformKind) (s : JsStmt) : JsStmt :
   | .block ss => .block (ss.map (transformStmtHeap kind))
   | .varDecl k ds =>
     .varDecl k (ds.map fun (lv, init) =>
-      let skipInit := kind == .littleEndianHeap && match lv with
-        | .ident nm => nm.startsWith "LE_ATOMICS_"
-        | _ => false
+      let skipInit :=
+        (kind == .littleEndianHeap && match lv with | .ident nm => nm.startsWith "LE_ATOMICS_" | _ => false) ||
+        (kind == .growableHeap && match lv with
+          | .ident nm => nm == "growMemViews" || nm == "updateMemoryViews" || nm == "LE_HEAP_UPDATE"
+          | _ => false)
       if skipInit then (lv, init)
       else (lv, init.map (transformExprHeap kind)))
   | .funcDecl nm ps body ia raw =>
     -- Do not instrument runtime helper functions themselves (matching acorn-optimizer.mjs)
     let skipFn :=
+      (kind == .growableHeap && (nm == "growMemViews" || nm == "updateMemoryViews" || nm == "LE_HEAP_UPDATE")) ||
       (kind == .asanify && (nm == "establishStackSpace" || nm == "_asan_js_check_index")) ||
       (kind == .safeHeap && nm == "SAFE_HEAP_INDEX") ||
       (kind == .littleEndianHeap && (nm.startsWith "LE_HEAP" || nm.startsWith "LE_ATOMICS_"))
@@ -144,7 +156,7 @@ partial def transformStmtHeap (kind : HeapTransformKind) (s : JsStmt) : JsStmt :
     .tryCatch (tb.map (transformStmtHeap kind)) cv (cb.map (·.map (transformStmtHeap kind))) (fb.map (·.map (transformStmtHeap kind)))
   | .«switch» d cs => .«switch» (transformExprHeap kind d) (cs.map fun (te, ss) => (te.map (transformExprHeap kind), ss.map (transformStmtHeap kind)))
   | .labeled l st => .labeled l (transformStmtHeap kind st)
-  | .exportDecl st => .exportDecl (transformStmtHeap kind st)
+  | .exportDecl st => if kind == .growableHeap then .exportDecl st else .exportDecl (transformStmtHeap kind st)
   | other => other
 end
 

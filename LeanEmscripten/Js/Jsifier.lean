@@ -212,6 +212,8 @@ def runJsify (s : SettingsManager) (srcDir : System.FilePath) : IO (String × Fo
     if incomingApi.contains "postRun" then toInclude := toInclude.push "$onPostRuns"
     if s.getBool "WASM_BIGINT" then
       toInclude := toInclude ++ #["$HEAP64", "$HEAPU64"]
+    if s.getBool "EXIT_RUNTIME" || s.getBool "PTHREADS" then
+      toInclude := toInclude ++ #["$runtimeKeepalivePush", "$runtimeKeepalivePop"]
   -- Scan PRE_JS_FILES, POST_JS_FILES, and EM_JS_SNIPPETS for implicit runtime helpers (matching jsifier.mjs:683-691)
   let implicitSnippetSet : Std.HashSet String := Std.HashSet.ofList [
     "getDynCaller", "getWasmTableEntry", "makeBigInt", "runtimeKeepalivePush",
@@ -298,6 +300,8 @@ def runJsify (s : SettingsManager) (srcDir : System.FilePath) : IO (String × Fo
             s!"  function {targetName}{strDrop trimmed 8}"
           else if trimmed.startsWith "async function(" || trimmed.startsWith "async function (" then
             s!"  async function {targetName}{strDrop trimmed 14}"
+          else if trimmed.startsWith "class {" || trimmed.startsWith "class{" then
+            s!"  class {targetName} {strDrop trimmed 5}"
           else if trimmed.startsWith (sym ++ "(") || trimmed.startsWith (sym ++ " (") then
             s!"  function {targetName}{strDrop trimmed sym.length}"
           else if trimmed.startsWith ("async " ++ sym ++ "(") || trimmed.startsWith ("async " ++ sym ++ " (") then
@@ -394,6 +398,32 @@ def runJsify (s : SettingsManager) (srcDir : System.FilePath) : IO (String × Fo
                 expectName := false
             i := i + 1
           return none
+        -- Inject conversion lines immediately after opening `{` of a JS function/arrow body, or wrap expression-body arrow (`=> expr`) into block body!
+        let injectBodyPrologue (code : String) (prologue : String) : Option String := Id.run do
+          let toks := lexJs code
+          let n := toks.size
+          let mut i : Nat := 0
+          let mut pDepth : Nat := 0
+          while i < n do
+            let tk := toks[i]!
+            match tk.kind with
+            | .punct "(" => pDepth := pDepth + 1
+            | .punct ")" => if pDepth > 0 then pDepth := pDepth - 1
+            | .punct "{" =>
+              if pDepth == 0 then
+                let afterBrace := tk.endPos
+                return some (String.ofList (code.toList.take afterBrace) ++ "\n" ++ prologue ++ strDrop code afterBrace)
+            | .punct "=>" =>
+              if pDepth == 0 then
+                if let some nxt := toks[i + 1]? then
+                  if nxt.kind != .punct "{" then
+                    let afterArrow := tk.endPos
+                    let rest := strTrim (strDrop code afterArrow)
+                    let bodyExpr := if rest.endsWith ";" then strDropEnd rest 1 else rest
+                    return some (String.ofList (code.toList.take afterArrow) ++ " {\n" ++ prologue ++ "\n    return " ++ bodyExpr ++ ";\n  };")
+            | _ => pure ()
+            i := i + 1
+          return none
         let emitCore (targetName : String) : String × Option (Array String) :=
           -- Apply upstream `jsifier.mjs:445-516` `i53abi` / `MEMORY64` BigInt <-> Number ABI wrapper when needed!
           match entry.sig with
@@ -406,6 +436,33 @@ def runJsify (s : SettingsManager) (srcDir : System.FilePath) : IO (String × Fo
               (!wasmBigInt && entry.isI53Abi && t == 'j') ||
               (canAddr2Gb && t == 'p')
             let needsRetConv := (retTy == 'j' && entry.isI53Abi) || (retTy == 'p' && mem64)
+            let canInlineParamConv :=
+              needsParamConv && !needsRetConv && (wasmBigInt || !entry.isI53Abi)
+            let inlinedOpt : Option (String × Option (Array String)) :=
+              if !isJsOnlySymbol sym && canInlineParamConv then
+                match extractJsParamNames trimmed with
+                | some pNames =>
+                  if pNames.size == paramTys.length then
+                    let convLines := Id.run do
+                      let mut ls : Array String := #[]
+                      for idx in [:pNames.size] do
+                        let p := pNames[idx]!
+                        let t := paramTys[idx]!
+                        if wasmBigInt && ((mem64 && t == 'p') || (entry.isI53Abi && t == 'j')) then
+                          ls := ls.push s!"    {p} = bigintToI53Checked({p});"
+                        else if canAddr2Gb && t == 'p' then
+                          ls := ls.push s!"    {p} >>>= 0;"
+                      return ls
+                    let baseDecl := mkBase targetName
+                    match injectBodyPrologue baseDecl ("\n".intercalate convLines.toList) with
+                    | some inlined => some (inlined, some pNames)
+                    | none => none
+                  else none
+                | none => none
+              else none
+            match inlinedOpt with
+            | some res => res
+            | none =>
             if !isJsOnlySymbol sym && (needsParamConv || needsRetConv) then
               let innerName := targetName ++ "__inner"
               let baseDecl := mkBase innerName

@@ -30,9 +30,43 @@ private def pushLimits (ba : ByteArray) (lim : Limits) : ByteArray :=
   | some m => if lim.hasMax then pushUleb ba2 m else ba2
   | none => ba2
 
+private def pushValType (ba : ByteArray) : ValType → ByteArray
+  | .ref true ht  => pushSleb (ba.push 0x63) ht
+  | .ref false ht => pushSleb (ba.push 0x64) ht
+  | vt            => ba.push vt.toByte
+
+private def pushStorageType (ba : ByteArray) : StorageType → ByteArray
+  | .i8 => ba.push 0x78
+  | .i16 => ba.push 0x77
+  | .val vt => pushValType ba vt
+
+private def pushFieldType (ba : ByteArray) (ft : FieldType) : ByteArray :=
+  (pushStorageType ba ft.storage).push (if ft.mutable then 1 else 0)
+
+private def pushCompositeType (ba : ByteArray) : CompositeType → ByteArray
+  | .func ft => Id.run do
+    let mut p := pushUleb (ba.push 0x60) ft.params.size
+    for pt in ft.params do p := pushValType p pt
+    p := pushUleb p ft.results.size
+    for rt in ft.results do p := pushValType p rt
+    return p
+  | .«struct» fields => Id.run do
+    let mut p := pushUleb (ba.push 0x5f) fields.size
+    for fld in fields do p := pushFieldType p fld
+    return p
+  | .«array» fld => pushFieldType (ba.push 0x5e) fld
+
+private def pushSubType (ba : ByteArray) (st : SubType) : ByteArray := Id.run do
+  let mut p := ba
+  if st.explicitSub || !st.isFinal || !st.supers.isEmpty then
+    p := p.push (if st.isFinal then 0x4f else 0x50)
+    p := pushUleb p st.supers.size
+    for sup in st.supers do p := pushUleb p sup
+  return pushCompositeType p st.comp
+
 private def pushBlockType (ba : ByteArray) : BlockType → ByteArray
   | .empty => ba.push 0x40
-  | .valType vt => ba.push vt.toByte
+  | .valType vt => pushValType ba vt
   | .typeIdx idx => pushSleb ba (idx : Int)
 
 private def pushMemArg (ba : ByteArray) (ma : MemArg) : ByteArray :=
@@ -66,6 +100,8 @@ def encodeInstr (ba : ByteArray) : Instr → ByteArray
   | .callIndirect tidx tbl => pushUleb (pushUleb (ba.push 0x11) tidx) tbl
   | .returnCall idx => pushUleb (ba.push 0x12) idx
   | .returnCallIndirect tidx tbl => pushUleb (pushUleb (ba.push 0x13) tidx) tbl
+  | .callRef tidx => pushUleb (ba.push 0x14) tidx
+  | .returnCallRef tidx => pushUleb (ba.push 0x15) tidx
   | .delegate depth => pushUleb (ba.push 0x18) depth
   | .tryTable bt catches => Id.run do
     let mut o := pushUleb (pushBlockType (ba.push 0x1f) bt) catches.size
@@ -79,7 +115,7 @@ def encodeInstr (ba : ByteArray) : Instr → ByteArray
   | .selectT ts => Id.run do
     let mut o := pushUleb (ba.push 0x1c) ts.size
     for vt in ts do
-      o := o.push vt.toByte
+      o := pushValType o vt
     return o
   | .localGet idx => pushUleb (ba.push 0x20) idx
   | .localSet idx => pushUleb (ba.push 0x21) idx
@@ -97,6 +133,15 @@ def encodeInstr (ba : ByteArray) : Instr → ByteArray
   | .f64Const bits => pushLE64 (ba.push 0x44) bits
   | .refNull ht => pushSleb (ba.push 0xd0) ht
   | .refFunc idx => pushUleb (ba.push 0xd2) idx
+  | .brOnNull lbl => pushUleb (ba.push 0xd5) lbl
+  | .brOnNonNull lbl => pushUleb (ba.push 0xd6) lbl
+  | .gcNoImm sub => pushUleb (ba.push 0xfb) sub
+  | .gcTypeImm sub tidx => pushUleb (pushUleb (ba.push 0xfb) sub) tidx
+  | .gcTypeFieldImm sub tidx fidx => pushUleb (pushUleb (pushUleb (ba.push 0xfb) sub) tidx) fidx
+  | .gcTypeSegImm sub tidx sidx => pushUleb (pushUleb (pushUleb (ba.push 0xfb) sub) tidx) sidx
+  | .gcHeapTypeImm sub ht => pushSleb (pushUleb (ba.push 0xfb) sub) ht
+  | .gcBrOnCast sub flags lbl ht1 ht2 =>
+    pushSleb (pushSleb (pushUleb ((pushUleb (ba.push 0xfb) sub).push flags) lbl) ht1) ht2
   | .fcNoImm sub => pushUleb (ba.push 0xfc) sub
   | .memoryInit dIdx mIdx => pushUleb (pushUleb (pushUleb (ba.push 0xfc) 8) dIdx) mIdx
   | .dataDrop dIdx => pushUleb (pushUleb (ba.push 0xfc) 9) dIdx
@@ -139,8 +184,8 @@ def encodeSourceMappingURLSection (url : String) : ByteArray :=
 def encodeExternalDebugInfoSection (url : String) : ByteArray :=
   encodeCustomSection "external_debug_info" (pushString ByteArray.empty url)
 
-/-- Encode a `name` custom section from a `NameSection` struct. -/
-def encodeNameSection (ns : NameSection) : ByteArray := Id.run do
+/-- Encode the inner payload bytes of a `name` custom section from a `NameSection` struct. -/
+def encodeNameSectionPayload (ns : NameSection) : ByteArray := Id.run do
   let mut payload := ByteArray.empty
   if let some modName := ns.moduleName then
     let sub := pushString ByteArray.empty modName
@@ -167,7 +212,11 @@ def encodeNameSection (ns : NameSection) : ByteArray := Id.run do
       sub := pushString (pushUleb sub idx) nm
     payload := payload.push 9
     payload := pushUleb payload sub.size ++ sub
-  return encodeCustomSection "name" payload
+  return payload
+
+/-- Encode a `name` custom section from a `NameSection` struct. -/
+def encodeNameSection (ns : NameSection) : ByteArray :=
+  encodeCustomSection "name" (encodeNameSectionPayload ns)
 
 /-- Encode a complete `WasmModule` back into a valid WebAssembly binary (standard section order). -/
 def encodeModule (m : WasmModule) : ByteArray := Id.run do
@@ -178,15 +227,20 @@ def encodeModule (m : WasmModule) : ByteArray := Id.run do
     if cs.name == "dylink" || cs.name == "dylink.0" then
       out := out ++ encodeCustomSection cs.name cs.payload
 
-  -- 1. Type section
-  if !m.types.isEmpty then
+  -- 1. Type section (supports both MVP `0x60` func types and WasmGC `rec`/`sub`/`struct`/`array`)
+  if !m.gcTypeGroups.isEmpty then
+    let mut p := pushUleb ByteArray.empty m.gcTypeGroups.size
+    for grp in m.gcTypeGroups do
+      if grp.explicitRec || grp.subtypes.size != 1 then
+        p := pushUleb (p.push 0x4e) grp.subtypes.size
+        for st in grp.subtypes do p := pushSubType p st
+      else
+        p := pushSubType p grp.subtypes[0]!
+    out := out ++ encodeSection .type p
+  else if !m.types.isEmpty then
     let mut p := pushUleb ByteArray.empty m.types.size
     for ft in m.types do
-      p := p.push 0x60
-      p := pushUleb p ft.params.size
-      for pt in ft.params do p := p.push pt.toByte
-      p := pushUleb p ft.results.size
-      for rt in ft.results do p := p.push rt.toByte
+      p := pushCompositeType p (.func ft)
     out := out ++ encodeSection .type p
 
   -- 2. Import section
@@ -201,14 +255,14 @@ def encodeModule (m : WasmModule) : ByteArray := Id.run do
         p := pushUleb p tidx
       | .table tt =>
         p := p.push 1
-        p := p.push tt.elemType.toByte
+        p := pushValType p tt.elemType
         p := pushLimits p tt.limits
       | .memory lim =>
         p := p.push 2
         p := pushLimits p lim
       | .global vt mutFlag =>
         p := p.push 3
-        p := p.push vt.toByte
+        p := pushValType p vt
         p := p.push (if mutFlag then 1 else 0)
       | .tag tt =>
         p := p.push 4
@@ -227,7 +281,7 @@ def encodeModule (m : WasmModule) : ByteArray := Id.run do
   if !m.tables.isEmpty then
     let mut p := pushUleb ByteArray.empty m.tables.size
     for tt in m.tables do
-      p := p.push tt.elemType.toByte
+      p := pushValType p tt.elemType
       p := pushLimits p tt.limits
     out := out ++ encodeSection .table p
 
@@ -250,7 +304,7 @@ def encodeModule (m : WasmModule) : ByteArray := Id.run do
   if !m.globals.isEmpty then
     let mut p := pushUleb ByteArray.empty m.globals.size
     for g in m.globals do
-      p := p.push g.valType.toByte
+      p := pushValType p g.valType
       p := p.push (if g.mutable then 1 else 0)
       p := encodeInstrs p g.init
     out := out ++ encodeSection .global p
@@ -296,7 +350,7 @@ def encodeModule (m : WasmModule) : ByteArray := Id.run do
       let mut bp := pushUleb ByteArray.empty body.locals.size
       for loc in body.locals do
         bp := pushUleb bp loc.count
-        bp := bp.push loc.valType.toByte
+        bp := pushValType bp loc.valType
       bp := encodeInstrs bp body.instrs
       p := pushUleb p bp.size
       p := p ++ bp

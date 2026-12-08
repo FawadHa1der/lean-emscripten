@@ -85,7 +85,7 @@ private def handleEarlyExit (cfg : Config) (cache : Cache) (s : SettingsManager)
     let rc ← execProcess cfg (cfg.clangTool isCxx) clangArgs
     return some rc
   if rawArgs.size == 1 && rawArgs[0]! == "-v" then
-    printVersion toolName
+    IO.eprintln s!"{toolName} (Lean 4 Emscripten toolchain) {emscriptenVersion} (lean-emscripten)"
     let rc ← execProcess cfg (cfg.clangTool isCxx) #["-v"]
     return some rc
   return none
@@ -127,7 +127,7 @@ def runEmcc (cfg0 : Config) (rawArgs : Array String) (isCxx : Bool := false) : I
   let opts := parsed.options
   let fm := parsed.fm
   let mut s := parsed.settings
-  if isCxx then
+  if isCxx || (s.getBool "DEFAULT_TO_CXX" && !opts.nostdlibxx) then
     s := s.setRaw "LINK_AS_CXX" (.int 1)
   -- Normalize SUPPORT_LONGJMP=true/1 -> 'wasm' (if WASM_EXCEPTIONS) or 'emscripten' (emcc.py:514-521)
   let rawSjlj := s.getStr "SUPPORT_LONGJMP"

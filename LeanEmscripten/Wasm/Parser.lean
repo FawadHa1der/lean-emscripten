@@ -79,7 +79,65 @@ private def readString : DecodeM String := do
 
 private def readValType : DecodeM ValType := do
   let b ← readByte
-  return ValType.fromByte b
+  if b == 0x63 then
+    let ht ← readSleb
+    return .ref true ht
+  else if b == 0x64 then
+    let ht ← readSleb
+    return .ref false ht
+  else
+    return ValType.fromByte b
+
+private def readStorageType : DecodeM StorageType := do
+  let r ← get
+  if r.pos >= r.limit then throw s!"EOF reading storagetype at {r.pos}"
+  let b := r.bytes[r.pos]!
+  if b == 0x78 then
+    let _ ← readByte
+    return .i8
+  else if b == 0x77 then
+    let _ ← readByte
+    return .i16
+  else
+    return .val (← readValType)
+
+private def readFieldType : DecodeM FieldType := do
+  let st ← readStorageType
+  let mutB ← readByte
+  return { storage := st, mutable := (mutB != 0) }
+
+private def readCompositeType (form : UInt8) : DecodeM CompositeType := do
+  match form with
+  | 0x60 =>
+    let nParams ← readUleb
+    let mut params : Array ValType := Array.mkEmpty nParams
+    for _ in [:nParams] do params := params.push (← readValType)
+    let nRes ← readUleb
+    let mut results : Array ValType := Array.mkEmpty nRes
+    for _ in [:nRes] do results := results.push (← readValType)
+    return .func { params := params, results := results }
+  | 0x5f =>
+    let nFields ← readUleb
+    let mut fields : Array FieldType := Array.mkEmpty nFields
+    for _ in [:nFields] do fields := fields.push (← readFieldType)
+    return .«struct» fields
+  | 0x5e =>
+    return .«array» (← readFieldType)
+  | _ =>
+    throw s!"unsupported type form 0x{Nat.toDigits 16 form.toNat |> String.ofList}"
+
+private def readSubType : DecodeM SubType := do
+  let form ← readByte
+  if form == 0x50 || form == 0x4f then
+    let nSup ← readUleb
+    let mut supers : Array Nat := Array.mkEmpty nSup
+    for _ in [:nSup] do supers := supers.push (← readUleb)
+    let compForm ← readByte
+    let comp ← readCompositeType compForm
+    return { isFinal := (form == 0x4f), explicitSub := true, supers := supers, comp := comp }
+  else
+    let comp ← readCompositeType form
+    return { isFinal := true, explicitSub := false, supers := #[], comp := comp }
 
 private def readLimits : DecodeM Limits := do
   let flags ← readByte
@@ -98,7 +156,10 @@ private def readBlockType : DecodeM BlockType := do
   if b == 0x40 then
     let _ ← readByte
     return .empty
-  else if b == 0x7f || b == 0x7e || b == 0x7d || b == 0x7c || b == 0x7b || b == 0x70 || b == 0x6f || b == 0x69 then
+  else if b == 0x63 || b == 0x64 then
+    return .valType (← readValType)
+  else if b == 0x7f || b == 0x7e || b == 0x7d || b == 0x7c || b == 0x7b ||
+          (b >= 0x69 && b <= 0x74) then
     let _ ← readByte
     return .valType (ValType.fromByte b)
   else
@@ -115,7 +176,7 @@ private def readMemArg : DecodeM MemArg := do
     let offset ← readUleb
     return { align := alignRaw, offset := offset, memIdx := none }
 
-/-- Decode a single Wasm instruction (handling all prefixes `0xfc`, `0xfd`, `0xfe`). -/
+/-- Decode a single Wasm instruction (handling all prefixes `0xfb`, `0xfc`, `0xfd`, `0xfe`). -/
 private def readInstr : DecodeM Instr := do
   let op ← readByte
   match op with
@@ -146,6 +207,8 @@ private def readInstr : DecodeM Instr := do
     let tidx ← readUleb
     let tbl ← readUleb
     return .returnCallIndirect tidx tbl
+  | 0x14 => return .callRef (← readUleb)
+  | 0x15 => return .returnCallRef (← readUleb)
   | 0x18 => return .delegate (← readUleb)
   | 0x1f =>
     let bt ← readBlockType
@@ -190,6 +253,33 @@ private def readInstr : DecodeM Instr := do
   -- Reference ops
   | 0xd0 => return .refNull (← readSleb)
   | 0xd2 => return .refFunc (← readUleb)
+  | 0xd5 => return .brOnNull (← readUleb)
+  | 0xd6 => return .brOnNonNull (← readUleb)
+  -- 0xfb WasmGC prefix
+  | 0xfb =>
+    let sub ← readUleb
+    match sub with
+    | 0 | 1 | 6 | 7 | 11 | 12 | 13 | 14 | 16 =>
+      return .gcTypeImm sub (← readUleb)
+    | 2 | 3 | 4 | 5 | 8 | 17 =>
+      let t ← readUleb
+      let f ← readUleb
+      return .gcTypeFieldImm sub t f
+    | 9 | 10 | 18 | 19 =>
+      let t ← readUleb
+      let s ← readUleb
+      return .gcTypeSegImm sub t s
+    | 15 | 26 | 27 | 28 | 29 | 30 =>
+      return .gcNoImm sub
+    | 20 | 21 | 22 | 23 =>
+      return .gcHeapTypeImm sub (← readSleb)
+    | 24 | 25 =>
+      let flags ← readByte
+      let lbl ← readUleb
+      let ht1 ← readSleb
+      let ht2 ← readSleb
+      return .gcBrOnCast sub flags lbl ht1 ht2
+    | _ => throw s!"unknown 0xfb WasmGC subopcode {sub}"
   -- 0xfc misc / saturating trunc / bulk memory / table ops
   | 0xfc =>
     let sub ← readUleb
@@ -229,7 +319,7 @@ private def readInstr : DecodeM Instr := do
       return .atomicFence
     else
       return .atomicMem sub (← readMemArg)
-  -- All other single-byte instructions (0-immediate: unreachable, nop, else, end, return, drop, select, catch_all, throw_ref, numeric 0x45..0xc4, ref.is_null 0xd1)
+  -- All other single-byte instructions (0-immediate: unreachable, nop, else, end, return, drop, select, catch_all, throw_ref, numeric 0x45..0xc4, ref.is_null 0xd1, ref.eq 0xd3, ref.as_non_null 0xd4)
   | _ => return .simple op
 
 /-- Read instructions until the closing `0x0b` (`end`) at depth 0 (includes the final `end`). -/
@@ -316,22 +406,37 @@ def parseModule (bytes : ByteArray) : Except String WasmModule :=
       | .type =>
         let cnt ← readUleb
         let mut types : Array FuncType := Array.mkEmpty cnt
+        let mut gcGroups : Array RecGroup := Array.mkEmpty cnt
+        let mut hasGcType := false
         for _ in [:cnt] do
-          let form ← readByte
-          if form != 0x60 then
-            throw s!"unsupported type form 0x{Nat.toDigits 16 form.toNat |> String.ofList}"
-          let nParams ← readUleb
-          let mut params : Array ValType := Array.mkEmpty nParams
-          for _ in [:nParams] do
-            params := params.push (← readValType)
-          let nRes ← readUleb
-          let mut results : Array ValType := Array.mkEmpty nRes
-          for _ in [:nRes] do
-            results := results.push (← readValType)
-          types := types.push { params := params, results := results }
+          let r ← get
+          if r.pos >= r.limit then throw s!"EOF reading type section at {r.pos}"
+          let b := r.bytes[r.pos]!
+          if b == 0x4e then
+            let _ ← readByte
+            hasGcType := true
+            let nSub ← readUleb
+            let mut subs : Array SubType := Array.mkEmpty nSub
+            for _ in [:nSub] do
+              let st ← readSubType
+              subs := subs.push st
+              match st.comp with
+              | .func ft => types := types.push ft
+              | _ => types := types.push { params := #[], results := #[] }
+            gcGroups := gcGroups.push { explicitRec := true, subtypes := subs }
+          else
+            let st ← readSubType
+            if st.explicitSub then hasGcType := true
+            match st.comp with
+            | .func ft => types := types.push ft
+            | _ =>
+              hasGcType := true
+              types := types.push { params := #[], results := #[] }
+            gcGroups := gcGroups.push { explicitRec := false, subtypes := #[st] }
         m := {
           m with
           types := types
+          gcTypeGroups := if hasGcType then gcGroups else #[]
           sectionIndex := m.sectionIndex.push { secType := .type, offset := secStart, size := secSize }
         }
       | .«import» =>

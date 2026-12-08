@@ -107,13 +107,29 @@ def calculateLibraries (s : SettingsManager) (srcDir : System.FilePath) : Array 
     if s.getBool "EMBIND" then libs := libs ++ #["libembind_shared.js", "libemval.js", "libembind.js"]
 
   let mut resolved : Array System.FilePath := libs.map fun (f : String) => sysLibDir / f
-  -- Append user/extra JS_LIBRARIES
+  -- Append user/extra JS_LIBRARIES (supporting short system names like `-lnodefs.js`, `-lworkerfs.js`, `library_idbfs.js`)
+  let shortSysJsLibs : Std.HashSet String := Std.HashSet.ofList [
+    "nodefs.js", "noderawfs.js", "nodepath.js", "workerfs.js", "idbfs.js",
+    "proxyfs.js", "fetchfs.js", "opfs.js", "case_insensitive_fs.js",
+    "websocket.js", "webgl.js", "webgl2.js", "html5.js", "html5_webgl.js",
+    "openal.js", "sdl.js", "glfw.js", "glut.js", "xlib.js", "egl.js",
+    "glew.js", "uuid.js", "lz4.js", "idbstore.js", "fetch.js", "webaudio.js",
+    "webgpu.js", "glemu.js", "legacy.js", "pthread.js", "wasm_worker.js",
+    "embind.js", "emval.js", "async.js", "jspi.js", "browser.js", "wget.js"
+  ]
   for userLib in s.getList "JS_LIBRARIES" do
     let fp := System.FilePath.mk userLib
-    let full := if fp.isAbsolute then fp else
-      if userLib.startsWith "lib" && !userLib.contains '/' then sysLibDir / userLib
+    let full :=
+      if fp.isAbsolute then fp
+      else if !userLib.contains '/' then
+        if userLib.startsWith "library_" then sysLibDir / ("lib" ++ strDrop userLib 8)
+        else if userLib.startsWith "lib" then sysLibDir / userLib
+        else if shortSysJsLibs.contains userLib then sysLibDir / ("lib" ++ userLib)
+        else fp
       else fp
     resolved := resolved.push full
+    if pathBasename full.toString == "libnodefs.js" then
+      resolved := resolved.push (sysLibDir / "libnodepath.js")
   return dedupPreserveOrder resolved
 
 /-- Split a JS library property key like `foo__deps` into `("foo", some "deps")`. -/
@@ -250,11 +266,58 @@ def loadAllLibraries (env : JsScope) (cts : CompileTimeState)
         libRef.modify fun m =>
           m.insert sym { val := v, isConst := true, isInternal := true }
 
-  -- Load each library file in order: preprocess -> processMacros -> eval (matching modules.mjs:245)
-  for libPath in libFiles do
+  -- Load each library file in order: preprocess -> apply QED64 runtime patches -> processMacros -> eval
+  for libPath0 in libFiles do
+    let libPath ←
+      if ← isRegularFile libPath0 then pure libPath0
+      else
+        let alt := cts.srcDir / "lib" / ("lib" ++ pathBasename libPath0.toString)
+        if ← isRegularFile alt then pure alt else pure libPath0
     if ← isRegularFile libPath then
       try
-        let pre ← preprocessFile env cts.srcDir libPath
+        let mut pre ← preprocessFile env cts.srcDir libPath
+        let base := pathBasename libPath.toString
+        if base == "libnodefs.js" then
+          -- QED64 upstream patch: split >2^31-1 transfers & never turn unmapped Node error into 0
+          if !strContainsSubstr pre "doChunkedIO" then
+            pre := pre.replace "return ERRNO_CODES[code];" "return ERRNO_CODES[code] ?? ERRNO_CODES['EIO'];"
+            pre := pre.replace "    mount(mount) {"
+              ("    MAX_IO_CHUNK: 1 << 30,\n" ++
+               "    doChunkedIO(func, nfd, buffer, offset, length, position) {\n" ++
+               "      if (length <= NODEFS.MAX_IO_CHUNK) {\n" ++
+               "        return func(nfd, buffer, offset, length, position);\n" ++
+               "      }\n" ++
+               "      var done = 0;\n" ++
+               "      while (done < length) {\n" ++
+               "        var len = Math.min(length - done, NODEFS.MAX_IO_CHUNK);\n" ++
+               "        var n = func(nfd, buffer, offset + done, len, position == null ? position : position + done);\n" ++
+               "        done += n;\n" ++
+               "        if (n < len) break;\n" ++
+               "      }\n" ++
+               "      return done;\n" ++
+               "    },\n" ++
+               "    mount(mount) {")
+            pre := pre.replace "fs.readSync(stream.nfd, buffer, offset, length, position)"
+              "NODEFS.doChunkedIO(fs.readSync, stream.nfd, buffer, offset, length, position)"
+            pre := pre.replace "fs.writeSync(stream.nfd, buffer, offset, length, position)"
+              "NODEFS.doChunkedIO(fs.writeSync, stream.nfd, buffer, offset, length, position)"
+        else if base == "libnoderawfs.js" then
+          if !strContainsSubstr pre "doChunkedIO" then
+            pre := pre.replace "throw new FS.ErrnoError(ERRNO_CODES[e.code]);"
+              "throw new FS.ErrnoError(ERRNO_CODES[e.code] ?? ERRNO_CODES['EIO']);"
+            pre := pre.replace "fs.readSync(stream.nfd, buffer, offset, length, position)"
+              "NODEFS.doChunkedIO(fs.readSync, stream.nfd, buffer, offset, length, position)"
+            pre := pre.replace "fs.writeSync(stream.nfd, buffer, offset, length, position)"
+              "NODEFS.doChunkedIO(fs.writeSync, stream.nfd, buffer, offset, length, position)"
+        else if base == "libpthread.js" then
+          -- QED64 Patch 0020: hold keepalive across checkMailbox callback so EXIT_RUNTIME=1 doesn't tear down on proxied work
+          let mbOld := "    var pthread_ptr = _pthread_self();\n    if (!pthread_ptr) return;\n    callUserCallback(() => {"
+          let mbTail := "      __emscripten_check_mailbox();\n    });\n  },"
+          if strContainsSubstr pre mbOld && strContainsSubstr pre mbTail then
+            pre := pre.replace mbOld
+              "    var pthread_ptr = _pthread_self();\n    if (!pthread_ptr) return;\n    {{{ runtimeKeepalivePush() }}}\n    callUserCallback(() => {"
+            pre := pre.replace mbTail
+              "      __emscripten_check_mailbox();\n    });\n    {{{ runtimeKeepalivePop() }}}\n  },"
         let mac ← processMacros env cts.settings pre libPath.toString
         let _ ← evalJsProgramStr env mac libPath.toString
       catch _ =>

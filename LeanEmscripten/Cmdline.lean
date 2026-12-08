@@ -227,12 +227,13 @@ def parseStringList (text : String) : Except String (Array String) := Id.run do
     items := items.push last
   return .ok items
 
-/-- Parse a line-oriented `@symbol_list` file (stripping `#` comment lines). -/
+/-- Parse a line-oriented `@symbol_list` file (stripping full-line and inline `#` comments). -/
 def parseSymbolListFile (content : String) : Array String := Id.run do
   let mut out : Array String := #[]
   for line in content.splitOn "\n" do
-    let t := strTrim line
-    if !t.isEmpty && !t.startsWith "#" then
+    let noComment := (line.splitOn "#").headD ""
+    let t := strTrim noComment
+    if !t.isEmpty then
       out := out.push t
   return out
 

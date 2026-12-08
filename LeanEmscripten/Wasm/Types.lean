@@ -67,7 +67,7 @@ def SecType.fromByte? : UInt8 → Option SecType
   | 13 => some .tag
   | _  => none
 
-/-- WebAssembly value types (including reference & SIMD & exception types). -/
+/-- WebAssembly value types (including reference, SIMD, exception, and concrete GC ref types). -/
 inductive ValType where
   | i32
   | i64
@@ -78,20 +78,23 @@ inductive ValType where
   | externref
   | exnref
   | void
+  | ref (nullable : Bool) (heapType : Int)
   | raw (byte : UInt8)
   deriving BEq, Hashable, Repr, Inhabited
 
 def ValType.toByte : ValType → UInt8
-  | .i32       => 0x7f
-  | .i64       => 0x7e
-  | .f32       => 0x7d
-  | .f64       => 0x7c
-  | .v128      => 0x7b
-  | .funcref   => 0x70
-  | .externref => 0x6f
-  | .exnref    => 0x69
-  | .void      => 0x40
-  | .raw b     => b
+  | .i32        => 0x7f
+  | .i64        => 0x7e
+  | .f32        => 0x7d
+  | .f64        => 0x7c
+  | .v128       => 0x7b
+  | .funcref    => 0x70
+  | .externref  => 0x6f
+  | .exnref     => 0x69
+  | .void       => 0x40
+  | .ref true _ => 0x63
+  | .ref false _ => 0x64
+  | .raw b      => b
 
 def ValType.fromByte (b : UInt8) : ValType :=
   match b with
@@ -113,6 +116,7 @@ def ValType.toSigChar : ValType → Char
   | .f32       => 'f'
   | .f64       => 'd'
   | .externref => 'e'
+  | .ref _ _   => 'e'
   | .void      => 'v'
   | _          => 'i'
 
@@ -152,6 +156,40 @@ def FuncType.toEmscriptenSig (ft : FuncType) : String :=
     | some t => t.toSigChar
     | none   => 'v'
   String.ofList (retChar :: ft.params.toList.map ValType.toSigChar)
+
+/-- WasmGC field storage type (`valType`, packed `i8` 0x78, or packed `i16` 0x77). -/
+inductive StorageType where
+  | val (t : ValType)
+  | i8
+  | i16
+  deriving BEq, Repr, Inhabited
+
+/-- WasmGC struct/array field type `(storage, mutable)`. -/
+structure FieldType where
+  storage : StorageType
+  mutable : Bool
+  deriving BEq, Repr, Inhabited
+
+/-- WasmGC composite type (`0x60` func, `0x5f` struct, `0x5e` array). -/
+inductive CompositeType where
+  | func   (ft : FuncType)
+  | «struct» (fields : Array FieldType)
+  | «array»  (field : FieldType)
+  deriving BEq, Repr, Inhabited
+
+/-- WasmGC subtype entry (`bare`, `0x50` sub, or `0x4f` sub_final). -/
+structure SubType where
+  isFinal : Bool := true
+  explicitSub : Bool := false
+  supers  : Array Nat := #[]
+  comp    : CompositeType
+  deriving BEq, Repr, Inhabited
+
+/-- WasmGC type section entry (`0x4e` rec group or bare single subtype). -/
+structure RecGroup where
+  explicitRec : Bool := false
+  subtypes    : Array SubType
+  deriving BEq, Repr, Inhabited
 
 /-- Memory or Table limits (`flags`, `initial`, optional `maximum`). -/
 structure Limits where
@@ -228,8 +266,9 @@ inductive TryTableCatch where
 
 /--
 Full structured WebAssembly instruction IR covering 100% of MVP, Sign-Ext,
-Bulk-Memory, Non-Trapping FP-to-Int, Reference Types, Tail Calls, Legacy & Exnref EH,
-Threads/Atomics (`0xfe`), SIMD128 & Relaxed SIMD (`0xfd`), and Memory64.
+Bulk-Memory, Non-Trapping FP-to-Int, Reference Types, Typed Function Refs, WasmGC (`0xfb`),
+Tail Calls, Legacy & Exnref EH, Threads/Atomics (`0xfe`), SIMD128 & Relaxed SIMD (`0xfd`),
+Multi-Memory, and Memory64.
 -/
 inductive Instr where
   -- Control & EH
@@ -246,6 +285,8 @@ inductive Instr where
   | callIndirect   (typeIdx : Nat) (tableIdx : Nat)
   | returnCall     (funcIdx : Nat)
   | returnCallIndirect (typeIdx : Nat) (tableIdx : Nat)
+  | callRef        (typeIdx : Nat)                                     -- 0x14 typed func ref
+  | returnCallRef  (typeIdx : Nat)                                     -- 0x15 typed func ref
   | catchLegacy    (tagIdx : Nat)
   | throw          (tagIdx : Nat)
   | rethrow        (depth : Nat)
@@ -271,6 +312,15 @@ inductive Instr where
   -- Reference ops
   | refNull        (heapType : Int)
   | refFunc        (funcIdx : Nat)
+  | brOnNull       (labelIdx : Nat)                                    -- 0xd5
+  | brOnNonNull    (labelIdx : Nat)                                    -- 0xd6
+  -- 0xfb WasmGC prefix
+  | gcNoImm        (subop : Nat)                                       -- array.len(15), any/extern(26..27), i31(28..30)
+  | gcTypeImm      (subop : Nat) (typeIdx : Nat)                       -- struct.new/default(0,1), array.new/default/get/set/fill(6,7,11..14,16)
+  | gcTypeFieldImm (subop : Nat) (typeIdx : Nat) (idx2 : Nat)          -- struct.get/set(2..5), array.new_fixed(8), array.copy(17)
+  | gcTypeSegImm   (subop : Nat) (typeIdx : Nat) (segIdx : Nat)        -- array.new_data/elem(9,10), array.init_data/elem(18,19)
+  | gcHeapTypeImm  (subop : Nat) (heapType : Int)                      -- ref.test/cast(20..23)
+  | gcBrOnCast     (subop : Nat) (flags : UInt8) (labelIdx : Nat) (ht1 ht2 : Int) -- br_on_cast/fail(24,25)
   -- 0xfc misc / bulk memory / table prefix
   | fcNoImm        (subop : Nat)                                       -- 0..7 saturating trunc
   | memoryInit     (dataIdx : Nat) (memIdx : Nat)                      -- 0xfc 8
@@ -283,7 +333,7 @@ inductive Instr where
   | tableGrow      (tableIdx : Nat)                                    -- 0xfc 15
   | tableSize      (tableIdx : Nat)                                    -- 0xfc 16
   | tableFill      (tableIdx : Nat)                                    -- 0xfc 17
-  -- 0xfd SIMD prefix
+  -- 0xfd SIMD128 & Relaxed SIMD prefix
   | simdNoImm      (subop : Nat)
   | simdMem        (subop : Nat) (arg : MemArg)
   | simdMemLane    (subop : Nat) (arg : MemArg) (lane : UInt8)
@@ -382,6 +432,8 @@ structure SectionIndex where
 /-- Complete in-memory WebAssembly module representation supporting lossless decode -> transform -> encode. -/
 structure WasmModule where
   types          : Array FuncType := #[]
+  /-- Non-empty when the module uses WasmGC `rec`/`sub`/`struct`/`array` type definitions (index-aligned with `types`). -/
+  gcTypeGroups   : Array RecGroup := #[]
   imports        : Array Import := #[]
   funcTypes      : Array Nat := #[]          -- type indices for defined functions
   tables         : Array TableType := #[]
@@ -415,6 +467,15 @@ def numImportedTables (m : WasmModule) : Nat :=
 
 def numImportedTags (m : WasmModule) : Nat :=
   m.imports.foldl (init := 0) fun acc imp => if imp.desc.kind == .tag then acc + 1 else acc
+
+/-- Resolve `Limits` for memory index `memIdx` across imported and defined memories (multi-memory safe). -/
+def getMemoryLimits? (m : WasmModule) (memIdx : Nat) : Option Limits := Id.run do
+  let mut idx := 0
+  for imp in m.imports do
+    if let .memory lim := imp.desc then
+      if idx == memIdx then return some lim
+      idx := idx + 1
+  return m.memories[memIdx - idx]?
 
 def getFuncImports (m : WasmModule) : Array (Import × Nat) :=
   m.imports.filterMap fun imp =>
@@ -451,11 +512,15 @@ def getCodeSectionOffset (m : WasmModule) : Nat :=
 def getExport? (m : WasmModule) (name : String) : Option Export :=
   m.exports.find? fun e => e.name == name
 
-/-- Find existing identical `FuncType` index, or append a new one. -/
+/-- Find existing identical `FuncType` index, or append a new one (keeping `gcTypeGroups` synced if present). -/
 def internFuncType (m : WasmModule) (ft : FuncType) : WasmModule × Nat :=
   match m.types.findIdx? (· == ft) with
   | some idx => (m, idx)
-  | none => ({ m with types := m.types.push ft }, m.types.size)
+  | none =>
+    let gc' :=
+      if m.gcTypeGroups.isEmpty then m.gcTypeGroups
+      else m.gcTypeGroups.push { explicitRec := false, subtypes := #[{ comp := .func ft }] }
+    ({ m with types := m.types.push ft, gcTypeGroups := gc' }, m.types.size)
 
 end WasmModule
 

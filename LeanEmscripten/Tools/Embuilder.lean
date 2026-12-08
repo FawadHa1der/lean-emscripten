@@ -116,13 +116,61 @@ def runEmbuilder (cfg0 : Config) (args : Array String) : IO UInt32 := do
           | some libP => IO.eprintln s!"embuilder:INFO: built port {depSpec.name} -> {libP}"
           | none => IO.eprintln s!"embuilder:INFO: installed port headers for {depSpec.name}"
     else
-      -- Try matching by resolved filename (e.g. `libc-mt-debug` or `libdlmalloc`)
-      match usable.toList.find? (fun p => unsuffixed p.2.fileName == tgt || p.2.fileName == tgt) with
+      -- Parse Emscripten library variant suffixes (e.g. `libc++-mt-legacyexcept`, `libc-mt-debug`, `libmimalloc-mt`, `libemcc-legacysjlj-mt`)
+      let stem := if tgt.endsWith ".a" || tgt.endsWith ".o" then strDropEnd tgt 2 else tgt
+      let parts := stem.splitOn "-"
+      let mut sVar := s
+      if stem.startsWith "libemmalloc" then
+        let mKind :=
+          if parts.contains "memvalidate" && parts.contains "verbose" then "emmalloc-memvalidate-verbose"
+          else if parts.contains "memvalidate" then "emmalloc-memvalidate"
+          else if parts.contains "verbose" then "emmalloc-verbose"
+          else "emmalloc"
+        sVar := sVar.setRaw "MALLOC" (.str mKind)
+      else if stem.startsWith "libdlmalloc" then
+        sVar := sVar.setRaw "MALLOC" (.str "dlmalloc")
+      else if stem.startsWith "libmimalloc" then
+        sVar := sVar.setRaw "MALLOC" (.str "mimalloc")
+      if parts.contains "mt" then
+        sVar := sVar.setRaw "PTHREADS" (.int 1) |>.setRaw "SHARED_MEMORY" (.int 1)
+      else if parts.contains "ww" then
+        sVar := sVar.setRaw "PTHREADS" (.int 0) |>.setRaw "SHARED_MEMORY" (.int 1)
+      else
+        sVar := sVar.setRaw "PTHREADS" (.int 0) |>.setRaw "SHARED_MEMORY" (.int 0)
+      sVar := sVar.setRaw "ASSERTIONS" (.int (if parts.contains "debug" then 1 else 0))
+      sVar := sVar.setRaw "EXCEPTION_STACK_TRACES" (.int 0)
+      if parts.contains "legacyexcept" then
+        sVar := sVar.setRaw "WASM_EXCEPTIONS" (.int 1) |>.setRaw "WASM_LEGACY_EXCEPTIONS" (.int 1)
+      else if parts.contains "wasmexcept" then
+        sVar := sVar.setRaw "WASM_EXCEPTIONS" (.int 1) |>.setRaw "WASM_LEGACY_EXCEPTIONS" (.int 0)
+      else if parts.contains "noexcept" then
+        sVar := sVar.setRaw "WASM_EXCEPTIONS" (.int 0) |>.setRaw "DISABLE_EXCEPTION_CATCHING" (.int 1)
+      else if stem.startsWith "libc++" then
+        sVar := sVar.setRaw "WASM_EXCEPTIONS" (.int 0) |>.setRaw "DISABLE_EXCEPTION_CATCHING" (.int 0)
+      if parts.contains "legacysjlj" then
+        sVar := sVar.setRaw "SUPPORT_LONGJMP" (.str "wasm") |>.setRaw "WASM_LEGACY_EXCEPTIONS" (.int 1)
+      else if parts.contains "wasmsjlj" then
+        sVar := sVar.setRaw "SUPPORT_LONGJMP" (.str "wasm") |>.setRaw "WASM_LEGACY_EXCEPTIONS" (.int 0)
+      sVar := sVar.setRaw "USE_ASAN" (.int (if parts.contains "asan" then 1 else 0))
+      sVar := sVar.setRaw "USE_RTTI" (.int (if parts.contains "rtti" then 1 else 0))
+      sVar := sVar.setRaw "EMSCRIPTEN_TRACING" (.int (if parts.contains "tracing" then 1 else 0))
+      sVar := sVar.setRaw "CASE_INSENSITIVE_FS" (.int (if parts.contains "icase" then 1 else 0))
+      sVar := sVar.setRaw "LEGACY_GL_EMULATION" (.int (if parts.contains "emu" then 1 else 0))
+      sVar := sVar.setRaw "MAX_WEBGL_VERSION" (.int (if parts.contains "webgl2" then 2 else 1))
+      sVar := sVar.setRaw "OFFSCREEN_FRAMEBUFFER" (.int (if parts.contains "ofb" then 1 else 0))
+      sVar := sVar.setRaw "FULL_ES3" (.int (if parts.contains "full_es3" then 1 else 0))
+      sVar := sVar.setRaw "GL_ENABLE_GET_PROC_ADDRESS" (.int (if parts.contains "getprocaddr" then 1 else 0))
+      sVar := sVar.setRaw "ALLOW_MEMORY_GROWTH" (.int (if parts.contains "memgrow" then 1 else 0))
+      sVar := sVar.setRaw "PURE_WASI" (.int (if parts.contains "pure" then 1 else 0))
+      if parts.contains "nocatch" then
+        sVar := sVar.setRaw "DISABLE_EXCEPTION_CATCHING" (.int 1)
+      let varUsable := getUsableSystemLibraries sVar
+      match varUsable.toList.find? (fun p => unsuffixed p.2.fileName == stem || p.2.fileName == tgt) with
       | some (_, spec) =>
-        let libPath := cache.getLibName s opts spec.fileName
+        let libPath := cache.getLibName sVar opts spec.fileName
         if op == "clear" || op == "rebuild" then removeRecursive libPath
         if op == "build" || op == "rebuild" then
-          let outP ← buildSystemLib cfg cache s opts spec (force || op == "rebuild")
+          let outP ← buildSystemLib cfg cache sVar opts spec (force || op == "rebuild")
           IO.eprintln s!"embuilder:INFO: built {tgt} -> {outP}"
       | none =>
         IO.eprintln s!"embuilder: error: unknown target '{tgt}'"

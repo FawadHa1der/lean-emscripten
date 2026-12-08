@@ -242,10 +242,7 @@ partial def parseObjectLiteral : ParseM JsExpr := do
         let body ← parseBlockStmts
         let rawSrc ← getSlice propStart (← lastEndPos)
         let fnVal := JsExpr.funcExpr (match key with | .inl s => some s | .inr _ => none) params body isAsync rawSrc
-        if !isGetterOrSetter then
-          props := props.push (.prop key fnVal (isMethod := true) (isAsync := isAsync))
-        else
-          props := props.push (.prop key fnVal (isMethod := true) (isAsync := isAsync))
+        props := props.push (.prop key fnVal (isMethod := true) (isAsync := isAsync))
       else if ← matchPunct ":" then
         let val ← parseAssignExpr
         props := props.push (.prop key val)

@@ -353,10 +353,46 @@ def getUsableSystemLibraries (s : SettingsManager) : Std.HashMap String SysLibSp
         (if strContainsSubstr mallocName "verbose" then #["-DEMMALLOC_VERBOSE"] else #[]) ++
         (if isDebug && (mallocName == "emmalloc" || mallocName.startsWith "emmalloc-") then #["-DEMMALLOC_DEBUG"] else #[]) ++
         mtFlags ++ dbgFlags },
-    -- 20. libmimalloc
+    -- 20. libmimalloc (exact upstream tools/system_libs.py:1881-1950)
     { name := "libmimalloc", fileName := s!"libmimalloc{mtSuf}.a",
-      forceObjectFiles := true, srcDirs := #["system/lib/mimalloc/src"],
-      includes := #["system/lib/mimalloc/include"], extraCflags := mtFlags },
+      forceObjectFiles := true,
+      includes := #["system/lib/mimalloc/include", "system/lib/libc"],
+      srcDirs := #[
+        "system/lib/mimalloc/src/alloc",
+        "system/lib/mimalloc/src/arena",
+        "system/lib/mimalloc/src/heap",
+        "system/lib/mimalloc/src/profile",
+        "system/lib/mimalloc/src/util"
+      ],
+      excludes := #["alloc-override.c", "free.c"],
+      srcFiles := #[
+        "system/lib/mimalloc/src/prim/os.c",
+        "system/lib/mimalloc/src/prim/prim.c",
+        "system/lib/mimalloc/src/prim/prim-tls.c",
+        "system/lib/emmalloc.c",
+        "system/lib/libc/sbrk.c"
+      ],
+      extraCflags := #[
+        "-fno-builtin",
+        "-Wno-unused-function",
+        "-Wno-unused-but-set-variable",
+        "-Wno-unused-variable",
+        "-Wno-deprecated-pragma",
+        "-DEMMALLOC_NO_STD_EXPORTS",
+        "-DMI_ENABLE_LARGE_PAGES=0",
+        "-DMI_ARENA_SLICE_SHIFT=(12+MI_SIZE_SHIFT)",
+        "-DMI_MAX_ALIGN_SIZE=8",
+        "-DMI_DEFAULT_ARENA_RESERVE=65536",
+        "-DMI_MALLOC_OVERRIDE",
+        "-DMI_DEBUG=0",
+        "-DNDEBUG",
+        "-DMI_LIBC_MUSL",
+        "-DMI_USE_BUILTIN_THREAD_POINTER",
+        "-DMI_FREE_USE_PAGEMAP=1",
+        "-DMI_NO_GETENV",
+        "-DMI_PROFILE=0",
+        "-DMI_STATS=0"
+      ] ++ mtFlags },
     -- 21. libal
     { name := "libal", fileName := "libal.a", srcFiles := #["system/lib/al.c"] },
     -- 22. libGL
@@ -572,7 +608,7 @@ def buildSystemLib (cfg : Config) (cache : Cache) (s : SettingsManager) (opts : 
     if let some lto := opts.lto then
       if !spec.forceObjectFiles then
         baseFlags := baseFlags.push ("-flto=" ++ lto)
-    if s.getBool "MAIN_MODULE" || s.getBool "SIDE_MODULE" then
+    if s.getBool "MAIN_MODULE" || s.getBool "SIDE_MODULE" || s.getBool "RELOCATABLE" then
       baseFlags := baseFlags ++ #["-fPIC", "-fvisibility=default", "-DEMSCRIPTEN_DYNAMIC_LINKING"]
     for inc in spec.includes do
       baseFlags := baseFlags.push ("-I" ++ (cfg.pathFromRoot inc).toString)
@@ -593,8 +629,28 @@ def buildSystemLib (cfg : Config) (cache : Cache) (s : SettingsManager) (opts : 
           let compiler := cfg.clangTool useCxx
           let stem := unsuffixedBasename src.toString
           let objPath := tmpDir / s!"{stem}_{idx}.o"
+          -- Apply upstream emscripten#28402 / QED64 Patch 0049 NULL-block & NULL-mailbox guards on a temp copy
+          let mut actualSrc := src
+          let mut perFileFlags : Array String := #[]
+          if pathBasename src.toString == "pthread_create.c" then
+            let rawTxt ← IO.FS.readFile src
+            let mut patched := rawTxt
+            let blockAnchor := "  unsigned char* block = emscripten_builtin_malloc(size);\n  memset(block, 0, zero_size);"
+            if strContainsSubstr patched blockAnchor then
+              patched := patched.replace blockAnchor
+                "  unsigned char* block = emscripten_builtin_malloc(size);\n  if (!block) {\n    return EAGAIN;\n  }\n  memset(block, 0, zero_size);"
+            let mboxAnchor := "  _emscripten_thread_mailbox_init(new);\n"
+            if strContainsSubstr patched mboxAnchor && !strContainsSubstr patched "if (!new->mailbox)" then
+              patched := patched.replace mboxAnchor
+                "  _emscripten_thread_mailbox_init(new);\n  if (!new->mailbox) {\n    emscripten_builtin_free(block);\n    return EAGAIN;\n  }\n"
+            if patched != rawTxt then
+              let patchedFile := tmpDir / "pthread_create_patched.c"
+              IO.FS.writeFile patchedFile patched
+              actualSrc := patchedFile
+              if let some origDir := src.parent then
+                perFileFlags := #["-I" ++ origDir.toString]
           idx := idx + 1
-          checkCall cfg compiler (baseFlags ++ #["-c", src.toString, "-o", objPath.toString]) none cleanBuildEnv
+          checkCall cfg compiler (baseFlags ++ perFileFlags ++ #["-c", actualSrc.toString, "-o", objPath.toString]) none cleanBuildEnv
           objs := objs.push objPath.toString
         -- Sort object files with `vmlock` first (matching upstream `objectfile_sort_key`!)
         let sortedObjs := objs.qsort fun a b =>

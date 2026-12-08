@@ -250,7 +250,7 @@ def updateSettingsGlue (s : SettingsManager) (md : Wasm.Metadata)
   let mut defInc := cur.getList "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE"
   if hasMain && !cur.getBool "MINIMAL_RUNTIME" then
     defInc := defInc ++ #["$exitJS", "$handleException"]
-  let mainReadsParams := md.mainReadsParams || cur.getBool "MAIN_MODULE"
+  let mainReadsParams := md.mainReadsParams || cur.getBool "MAIN_MODULE" || cur.getBool "PROXY_TO_PTHREAD"
   cur := cur.setRaw "MAIN_READS_PARAMS" (.bool mainReadsParams)
   if mainReadsParams && !cur.getBool "STANDALONE_WASM" then
     defInc := defInc.push "$stringToUTF8OnStack"
@@ -542,6 +542,33 @@ def runEmscript (cfg : Config) (cache : Cache) (s : SettingsManager)
   if !emJsFuncs.isEmpty then
     pre := pre ++ "\n".intercalate emJsFuncs.toList ++ "\n"
 
+  -- Emit upstream-format warnings + abort stubs for unresolved Wasm imports (e.g. under `-sERROR_ON_UNDEFINED_SYMBOLS=0`)
+  let libSymSet := Std.HashSet.ofList fwd.librarySymbols.toList
+  let builtinSpecials : Std.HashSet String := Std.HashSet.ofList [
+    "__cpp_exception", "__c_longjmp", "__memory_base", "__table_base",
+    "__stack_pointer", "__indirect_function_table", "memory"
+  ]
+  let mut undefStubs : Array String := #[]
+  let mut seenUndef : Std.HashSet String := {}
+  for imp in md.imports do
+    if seenUndef.contains imp || md.emJsFuncs.contains imp || imp.startsWith "invoke_" || builtinSpecials.contains imp then
+      continue
+    let mangled := asmjsMangle imp
+    let isDefined :=
+      libSymSet.contains mangled || libSymSet.contains imp ||
+      fwd.nativeAliases.contains mangled ||
+      strContainsSubstr pre s!"function {mangled}(" || strContainsSubstr pre s!"var {mangled} " ||
+      strContainsSubstr pre s!"var {mangled}=" || strContainsSubstr pre s!"var {mangled};" ||
+      strContainsSubstr post s!"function {mangled}(" || strContainsSubstr post s!"var {mangled} " ||
+      strContainsSubstr post s!"var {mangled}="
+    if !isDefined then
+      seenUndef := seenUndef.insert imp
+      if cur.getBool "WARN_ON_UNDEFINED_SYMBOLS" || !cur.getBool "ERROR_ON_UNDEFINED_SYMBOLS" then
+        IO.eprintln s!"warning: undefined symbol: {imp} (referenced by root reference (e.g. compiled C/C++ code))"
+      undefStubs := undefStubs.push s!"var {mangled} = () => \{ abort(\"missing function: {imp}\"); };"
+  if !undefStubs.isEmpty then
+    pre := pre ++ "\n".intercalate undefStubs.toList ++ "\n"
+
   -- Assemble create_module (receiving + sending + invoke wrappers)
   let mut modParts : Array String := #[]
   let receiving := createReceiving cur md fwd.librarySymbols fwd.extraExports fwd.nativeAliases
@@ -571,7 +598,7 @@ def runEmscript (cfg : Config) (cache : Cache) (s : SettingsManager)
       ("emscripten_stack_alloc", "pp"), ("emscripten_stack_get_base", "p"),
       ("emscripten_stack_get_end", "p"), ("emscripten_stack_get_free", "p"),
       ("stackSave", "p"), ("stackRestore", "_p"), ("stackAlloc", "pp"),
-      ("__main_argc_argv", "__p"), ("main", "__p"),
+      ("__main_argc_argv", "__p"), ("main", "__p"), ("_emscripten_proxy_main", "__p"),
       ("_emscripten_stack_restore", "_p"), ("_emscripten_stack_alloc", "pp"),
       ("asyncify_start_unwind", "_p"), ("asyncify_start_rewind", "_p"),
       ("__set_stack_limits", "_pp"), ("__asan_loadN", "_pp"), ("__asan_storeN", "_pp")

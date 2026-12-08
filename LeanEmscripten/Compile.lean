@@ -211,6 +211,15 @@ def compileSourceFile (cfg : Config) (cache : Cache) (s : SettingsManager) (opts
     let extra := (envCflags.splitOn " ").filter (!·.isEmpty) |>.toArray
     cmdArgs := cmdArgs ++ extra
 
-  checkCall cfg compiler cmdArgs
+  -- Respect `EM_COMPILER_WRAPPER` (e.g. `ccache` / `sccache`) if configured
+  match cfg.compilerWrapper with
+  | some w =>
+    let wParts := (w.splitOn " ").filter (!·.isEmpty) |>.toArray
+    if h : wParts.size > 0 then
+      checkCall cfg wParts[0] ((wParts.extract 1 wParts.size).push compiler ++ cmdArgs)
+    else
+      checkCall cfg compiler cmdArgs
+  | none =>
+    checkCall cfg compiler cmdArgs
 
 end LeanEmscripten

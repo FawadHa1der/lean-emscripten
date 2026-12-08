@@ -562,12 +562,13 @@ def installParseTools (env : JsScope) (cts : CompileTimeState) : IO Unit := do
     return .str (if (args.getD 0 .undef).isTruthy then "async " else "")
   let _ ← env.defineNative "awaitIf" fun _ _ args =>
     return .str (if (args.getD 0 .undef).isTruthy then "await " else "")
+  let useKeepalive := !s.getBool "MINIMAL_RUNTIME" && (s.getBool "EXIT_RUNTIME" || s.getBool "PTHREADS")
   let _ ← env.defineNative "useRuntimeKeepaliveStack" fun _ _ _ =>
-    return .bool (!s.getBool "MINIMAL_RUNTIME")
+    return .bool useKeepalive
   let _ ← env.defineNative "runtimeKeepalivePush" fun _ _ _ =>
-    return .str (if s.getBool "EXIT_RUNTIME" then "runtimeKeepaliveCounter += 1;" else "")
+    return .str (if useKeepalive then "runtimeKeepalivePush();" else "")
   let _ ← env.defineNative "runtimeKeepalivePop" fun _ _ _ =>
-    return .str (if s.getBool "EXIT_RUNTIME" then "runtimeKeepaliveCounter -= 1;" else "")
+    return .str (if useKeepalive then "runtimeKeepalivePop();" else "")
 
   let envWorkerExpr : String :=
     let parts := (if pthreads then ["ENVIRONMENT_IS_PTHREAD"] else []) ++

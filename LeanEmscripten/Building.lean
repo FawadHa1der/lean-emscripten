@@ -168,6 +168,8 @@ def buildWasmLdFlags (cfg : Config) (cache : Cache) (s : SettingsManager) (opts 
     else
       flags := flags.push "--no-entry"
       flags := flags.push "--export-if-defined=_initialize"
+  else if s.getBool "PROXY_TO_PTHREAD" && !s.getBool "SIDE_MODULE" then
+    flags := flags.push "--entry=_emscripten_proxy_main"
   else
     flags := flags.push "--no-entry"
 
@@ -255,12 +257,13 @@ def buildWasmLdFlags (cfg : Config) (cache : Cache) (s : SettingsManager) (opts 
     if !flags.contains "--unresolved-symbols=import-dynamic" then
       flags := flags.push "--allow-undefined"
 
-  -- Debug info stripping when -g0
+  -- Debug info stripping when -g0 (keep `name` section if `--emit-symbol-map` or `--profiling-funcs`!)
   let debugLv := s.getInt "DEBUG_LEVEL"
   let hasSourceMap := s.getBool "GENERATE_SOURCE_MAP"
   let sepDwarfRaw := s.getStr "SEPARATE_DWARF"
   let hasSepDwarf := !sepDwarfRaw.isEmpty && sepDwarfRaw != "0" && sepDwarfRaw != "false"
-  if debugLv == 0 && !hasSourceMap && !hasSepDwarf then
+  let keepNameSec := opts.emitSymbolMap || s.getBool "EMIT_NAME_SECTION"
+  if debugLv == 0 && !hasSourceMap && !hasSepDwarf && !keepNameSec then
     flags := flags.push "--strip-debug"
 
   -- Relocatable / `-r`

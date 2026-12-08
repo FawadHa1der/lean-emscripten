@@ -3,6 +3,7 @@ import Std.Data.HashSet
 import LeanEmscripten.Utils
 import LeanEmscripten.Wasm.Types
 import LeanEmscripten.Wasm.Parser
+import LeanEmscripten.Wasm.Encoder
 import LeanEmscripten.Wasm.Asyncify
 
 namespace LeanEmscripten.Wasm
@@ -178,8 +179,49 @@ def optimizeInstrs (instrs : Array Instr) : Array Instr := Id.run do
             continue
           | _, _ => pure ()
 
-      -- Peephole 2c: double-negation before `if`: `i32.eqz; i32.eqz; if bt` -> `if bt`
+      -- Peephole 2c: constant-condition `if` CFG folding & double-negation before `if`
       if let .«if» bt := ins then
+        -- Constant `if`: `i32.const c; if bt <then> [else <else>] end` -> `block bt <branch> end` (or dropped)
+        if out.size >= 1 then
+          if let .i32Const c := out[out.size - 1]! then
+            -- Scan forward to find matching `else` (if any) and `end` at relative depth 0
+            let mut scan := i + 1
+            let mut relD : Nat := 0
+            let mut elsePos : Option Nat := none
+            let mut endPos : Option Nat := none
+            while scan < instrs.size && endPos.isNone do
+              match instrs[scan]! with
+              | .block _ | .loop _ | .«if» _ | .tryLegacy _ | .tryTable _ _ => relD := relD + 1
+              | .delegate _ =>
+                if relD > 0 then relD := relD - 1
+              | .simple 0x05 =>
+                if relD == 0 && elsePos.isNone then elsePos := some scan
+              | .simple 0x0b =>
+                if relD == 0 then endPos := some scan
+                else relD := relD - 1
+              | _ => pure ()
+              scan := scan + 1
+            if let some ep := endPos then
+              out := out.pop -- drop constant condition
+              let takeThen := Int32.ofInt c != 0
+              let branchSlice : Array Instr :=
+                if takeThen then
+                  instrs.extract (i + 1) (elsePos.getD ep)
+                else
+                  match elsePos with
+                  | some elp => instrs.extract (elp + 1) ep
+                  | none => #[]
+              -- Depth was incremented above for `.«if»`; adjust back since we emit a complete `block..end` or nothing
+              if depth > 0 then depth := depth - 1
+              if branchSlice.isEmpty && bt == .empty then
+                i := ep + 1
+                continue
+              else
+                out := out.push (.block bt)
+                for bi in branchSlice do out := out.push bi
+                out := out.push (.simple 0x0b)
+                i := ep + 1
+                continue
         if out.size >= 2 then
           match out[out.size - 2]!, out[out.size - 1]! with
           | .simple 0x45, .simple 0x45 =>
@@ -188,7 +230,30 @@ def optimizeInstrs (instrs : Array Instr) : Array Instr := Id.run do
             continue
           | _, _ => pure ()
 
-      -- Peephole 3: constant folding for all pure `i32` and `i64` binary ops on top of `out`
+      -- Peephole 2d: same-local algebraic identities (`local.get x; local.get x; op`)
+      if out.size >= 2 then
+        match out[out.size - 2]!, out[out.size - 1]!, ins with
+        | .localGet x, .localGet y, .simple op =>
+          if x == y then
+            match op with
+            | 0x6b | 0x73 | 0x47 => -- i32.sub | i32.xor | i32.ne -> 0
+              out := out.pop.pop.push (.i32Const 0); i := i + 1; continue
+            | 0x46 => -- i32.eq -> 1
+              out := out.pop.pop.push (.i32Const 1); i := i + 1; continue
+            | 0x71 | 0x72 => -- i32.and | i32.or -> local.get x
+              out := out.pop; i := i + 1; continue
+            | 0x7d | 0x85 => -- i64.sub | i64.xor -> 0i64
+              out := out.pop.pop.push (.i64Const 0); i := i + 1; continue
+            | 0x51 => -- i64.eq -> 1
+              out := out.pop.pop.push (.i32Const 1); i := i + 1; continue
+            | 0x52 => -- i64.ne -> 0
+              out := out.pop.pop.push (.i32Const 0); i := i + 1; continue
+            | 0x83 | 0x84 => -- i64.and | i64.or -> local.get x
+              out := out.pop; i := i + 1; continue
+            | _ => pure ()
+        | _, _, _ => pure ()
+
+      -- Peephole 3: constant folding for all pure `i32`, `i64`, and `f64` binary ops on top of `out`
       if out.size >= 2 then
         match out[out.size - 2]!, out[out.size - 1]!, ins with
         | .i32Const a, .i32Const b, .simple op =>
@@ -221,6 +286,12 @@ def optimizeInstrs (instrs : Array Instr) : Array Instr := Id.run do
             | 0x74 => some (au <<< sh).toInt32.toInt
             | 0x75 => some (a32 >>> sh.toInt32).toInt
             | 0x76 => some (au >>> sh).toInt32.toInt
+            | 0x77 => -- i32.rotl
+              let r := if sh == 0 then au else (au <<< sh) ||| (au >>> (32 - sh))
+              some r.toInt32.toInt
+            | 0x78 => -- i32.rotr
+              let r := if sh == 0 then au else (au >>> sh) ||| (au <<< (32 - sh))
+              some r.toInt32.toInt
             | _ => none
           if let some res := folded then
             out := out.pop.pop.push (.i32Const res)
@@ -246,6 +317,18 @@ def optimizeInstrs (instrs : Array Instr) : Array Instr := Id.run do
           | 0x7c => out := out.pop.pop.push (.i64Const (a64 + b64).toInt); i := i + 1; continue
           | 0x7d => out := out.pop.pop.push (.i64Const (a64 - b64).toInt); i := i + 1; continue
           | 0x7e => out := out.pop.pop.push (.i64Const (a64 * b64).toInt); i := i + 1; continue
+          | 0x7f =>
+            if bu != 0 && !(au == 0x8000000000000000 && bu == 0xffffffffffffffff) then
+              out := out.pop.pop.push (.i64Const (a64 / b64).toInt); i := i + 1; continue
+          | 0x80 =>
+            if bu != 0 then
+              out := out.pop.pop.push (.i64Const (au / bu).toInt64.toInt); i := i + 1; continue
+          | 0x81 =>
+            if bu != 0 then
+              out := out.pop.pop.push (.i64Const (a64 % b64).toInt); i := i + 1; continue
+          | 0x82 =>
+            if bu != 0 then
+              out := out.pop.pop.push (.i64Const (au % bu).toInt64.toInt); i := i + 1; continue
           | 0x83 => out := out.pop.pop.push (.i64Const (au &&& bu).toInt64.toInt); i := i + 1; continue
           | 0x84 => out := out.pop.pop.push (.i64Const (au ||| bu).toInt64.toInt); i := i + 1; continue
           | 0x85 => out := out.pop.pop.push (.i64Const (au ^^^ bu).toInt64.toInt); i := i + 1; continue
@@ -253,6 +336,16 @@ def optimizeInstrs (instrs : Array Instr) : Array Instr := Id.run do
           | 0x87 => out := out.pop.pop.push (.i64Const (a64 >>> sh.toInt64).toInt); i := i + 1; continue
           | 0x88 => out := out.pop.pop.push (.i64Const (au >>> sh).toInt64.toInt); i := i + 1; continue
           | _ => pure ()
+        | .f64Const abits, .f64Const bbits, .simple op =>
+          let fa := Float.ofBits abits
+          let fb := Float.ofBits bbits
+          if !fa.isNaN && !fb.isNaN then
+            match op with
+            | 0xa0 => out := out.pop.pop.push (.f64Const (fa + fb).toBits); i := i + 1; continue
+            | 0xa1 => out := out.pop.pop.push (.f64Const (fa - fb).toBits); i := i + 1; continue
+            | 0xa2 => out := out.pop.pop.push (.f64Const (fa * fb).toBits); i := i + 1; continue
+            | 0xa3 => out := out.pop.pop.push (.f64Const (fa / fb).toBits); i := i + 1; continue
+            | _ => pure ()
         | _, _, _ => pure ()
 
       -- Peephole 3b: `select` with pure operands and constant condition
@@ -275,17 +368,43 @@ def optimizeInstrs (instrs : Array Instr) : Array Instr := Id.run do
         | .i32Const a, .simple 0x45 => -- i32.eqz
           out := out.pop.push (.i32Const (if Int32.ofInt a == 0 then 1 else 0))
           i := i + 1; continue
+        | .i32Const a, .simple 0xc0 => -- i32.extend8_s
+          let b8 : Int8 := Int8.ofInt a
+          out := out.pop.push (.i32Const b8.toInt)
+          i := i + 1; continue
+        | .i32Const a, .simple 0xc1 => -- i32.extend16_s
+          let b16 : Int16 := Int16.ofInt a
+          out := out.pop.push (.i32Const b16.toInt)
+          i := i + 1; continue
         | .i64Const a, .simple 0x50 => -- i64.eqz
           out := out.pop.push (.i32Const (if Int64.ofInt a == 0 then 1 else 0))
           i := i + 1; continue
         | .i64Const a, .simple 0xa7 => -- i32.wrap_i64
           out := out.pop.push (.i32Const (Int64.ofInt a).toUInt64.toUInt32.toInt32.toInt)
           i := i + 1; continue
+        | .i64Const a, .simple 0xc2 => -- i64.extend8_s
+          let b8 : Int8 := Int8.ofInt a
+          out := out.pop.push (.i64Const b8.toInt)
+          i := i + 1; continue
+        | .i64Const a, .simple 0xc3 => -- i64.extend16_s
+          let b16 : Int16 := Int16.ofInt a
+          out := out.pop.push (.i64Const b16.toInt)
+          i := i + 1; continue
+        | .i64Const a, .simple 0xc4 => -- i64.extend32_s
+          let b32 : Int32 := Int32.ofInt a
+          out := out.pop.push (.i64Const b32.toInt)
+          i := i + 1; continue
         | .i32Const a, .simple 0xac => -- i64.extend_i32_s
           out := out.pop.push (.i64Const (Int32.ofInt a).toInt)
           i := i + 1; continue
         | .i32Const a, .simple 0xad => -- i64.extend_i32_u
           out := out.pop.push (.i64Const (Int32.ofInt a).toUInt32.toNat)
+          i := i + 1; continue
+        | .f64Const bits, .simple 0x99 => -- f64.abs
+          out := out.pop.push (.f64Const (bits &&& 0x7fffffffffffffff))
+          i := i + 1; continue
+        | .f64Const bits, .simple 0x9a => -- f64.neg
+          out := out.pop.push (.f64Const (bits ^^^ 0x8000000000000000))
           i := i + 1; continue
         | .i32Const 0, .simple 0x46 => -- x == 0 -> i32.eqz
           out := out.pop.push (.simple 0x45)
@@ -324,6 +443,76 @@ def optimizeInstrs (instrs : Array Instr) : Array Instr := Id.run do
       i := i + 1
 
   return out
+
+/--
+Binaryen-style `--simplify-locals` + copy-local elimination:
+1. Converts write-only locals (zero `local.get` reads) from `local.set x` -> `drop` and `local.tee x` -> eliminated.
+2. Eliminates single-write/single-read stack-forwarding pairs (`local.set x; local.get x` -> leave value on stack!).
+3. Eliminates copy locals of immutable parameters (`local.get p; local.set y` where `p` is never written & `y` is written once -> rewrite `local.get y` to `local.get p`!).
+-/
+def simplifyLocalsAndCoalesce (ft : FuncType) (body : FuncBody) : FuncBody := Id.run do
+  let nParams := ft.params.size
+  let instrs := body.instrs
+  let mut reads : Std.HashMap Nat Nat := {}
+  let mut writes : Std.HashMap Nat Nat := {}
+  for ins in instrs do
+    match ins with
+    | .localGet x => reads := reads.insert x (reads.getD x 0 + 1)
+    | .localSet x | .localTee x => writes := writes.insert x (writes.getD x 0 + 1)
+    | _ => pure ()
+
+  -- Detect immutable-param copy locals: non-param `y` with `writes[y] == 1` written by `local.get p; local.set y` where `writes[p] == 0` and `p < nParams`
+  -- (Ensure the copy is at top-level control flow depth 0 before any branch/loop so `y` is guaranteed initialized on every path!)
+  let mut copySrc : Std.HashMap Nat Nat := {}
+  let mut ctrlDepth : Nat := 0
+  let mut seenControl := false
+  for k in [:instrs.size] do
+    let ins := instrs[k]!
+    match ins with
+    | .block _ | .loop _ | .«if» _ | .tryLegacy _ | .tryTable _ _ =>
+      ctrlDepth := ctrlDepth + 1; seenControl := true
+    | .simple 0x0b | .delegate _ =>
+      if ctrlDepth > 0 then ctrlDepth := ctrlDepth - 1
+    | .localGet p =>
+      if !seenControl && ctrlDepth == 0 && p < nParams && writes.getD p 0 == 0 then
+        if let some (.localSet y) := instrs[k + 1]? then
+          if y >= nParams && writes.getD y 0 == 1 then
+            copySrc := copySrc.insert y p
+    | _ => pure ()
+
+  let mut out : Array Instr := Array.mkEmpty instrs.size
+  let mut i : Nat := 0
+  while i < instrs.size do
+    let ins := instrs[i]!
+    match ins with
+    | .localGet p =>
+      if let some (.localSet y) := instrs[i + 1]? then
+        if copySrc.get? y == some p then
+          i := i + 2; continue
+      let target := copySrc.getD p p
+      out := out.push (.localGet target)
+      i := i + 1
+    | .localSet x =>
+      if reads.getD x 0 == 0 then
+        out := out.push (.simple 0x1a) -- drop
+        i := i + 1
+      else if x >= nParams && writes.getD x 0 == 1 && reads.getD x 0 == 1 then
+        if let some (.localGet y) := instrs[i + 1]? then
+          if y == x then
+            -- Single-use local immediately consumed on stack: drop both set & get!
+            i := i + 2; continue
+        out := out.push ins; i := i + 1
+      else
+        out := out.push ins; i := i + 1
+    | .localTee x =>
+      if reads.getD x 0 == 0 then
+        -- Value stays on stack; dead local store eliminated!
+        i := i + 1
+      else
+        out := out.push ins; i := i + 1
+    | other =>
+      out := out.push other; i := i + 1
+  return { body with instrs := out }
 
 /-- Eliminate unreferenced non-parameter locals and compact local indices. -/
 def eliminateUnusedLocals (ft : FuncType) (body : FuncBody) : FuncBody := Id.run do
@@ -392,10 +581,16 @@ def inlineSmallFunctions (m : WasmModule) (maxCalleeInstrs : Nat := 16) : WasmMo
       if let .call c := ins then
         callCount := callCount.insert c (callCount.getD c 0 + 1)
 
+  -- Never inline exported functions (preserves exact export/stack-trace/patch boundaries e.g. lean_apply_*)
+  let mut exportedFuncs : Std.HashSet Nat := {}
+  for ex in m.exports do
+    if ex.kind == .func then exportedFuncs := exportedFuncs.insert ex.index
+
   -- Identify safe straight-line leaf candidates
   let mut inlineable : Std.HashMap Nat (FuncType × FuncBody) := {}
   for ci in [:m.codes.size] do
     let fIdx := nImp + ci
+    if exportedFuncs.contains fIdx then continue
     let body := m.codes[ci]!
     if body.instrs.size == 0 || body.instrs.size > maxCalleeInstrs + 1 then continue
     let some ft := m.getFunctionType? fIdx | continue
@@ -409,7 +604,9 @@ def inlineSmallFunctions (m : WasmModule) (maxCalleeInstrs : Nat := 16) : WasmMo
       | .simple 0x0b => if !isLast then safe := false
       | .block _ | .loop _ | .«if» _ | .tryLegacy _ | .tryTable _ _
       | .br _ | .brIf _ | .brTable _ _ | .simple 0x0f | .simple 0x05
-      | .returnCall _ | .returnCallIndirect _ _ | .throw _ | .rethrow _ | .delegate _ =>
+      | .returnCall _ | .returnCallIndirect _ _ | .callRef _ | .returnCallRef _
+      | .brOnNull _ | .brOnNonNull _ | .gcBrOnCast ..
+      | .throw _ | .rethrow _ | .delegate _ =>
         safe := false
       | .call c => if c == fIdx then safe := false
       | _ => pure ()
@@ -473,6 +670,21 @@ def inlineSmallFunctions (m : WasmModule) (maxCalleeInstrs : Nat := 16) : WasmMo
 
   return { m with codes := newCodes }
 
+/-- Remap function indices inside the `name` custom section (if present) so `--emit-symbol-map` stays 1:1 accurate. -/
+private def remapNameSection (m : WasmModule) (mapFunc : Nat → Option Nat) : Array CustomSection := Id.run do
+  if !m.customSections.any (fun cs => cs.name == "name") then
+    return m.customSections
+  let ns := parseNameSection m
+  let sorted := ns.funcNames.toList.toArray.qsort fun a b => a.1 < b.1
+  let mut newFuncNames : Std.HashMap Nat String := {}
+  for (oldIdx, nm) in sorted do
+    if let some newIdx := mapFunc oldIdx then
+      if !newFuncNames.contains newIdx then
+        newFuncNames := newFuncNames.insert newIdx nm
+  let newPayload := encodeNameSectionPayload { ns with funcNames := newFuncNames }
+  return m.customSections.map fun cs =>
+    if cs.name == "name" then { cs with payload := newPayload } else cs
+
 /-- Reachable defined-function garbage collector (safe when all element segments are structured). -/
 def gcDeadFunctions (m : WasmModule) : WasmModule := Id.run do
   -- Conservatively skip if raw element segments exist (may embed opaque func indices)
@@ -522,6 +734,7 @@ def gcDeadFunctions (m : WasmModule) : WasmModule := Id.run do
   if newCodes.size == m.codes.size then return m
 
   let mapF (f : Nat) : Nat := if f < nImp then f else remap.getD f f
+  let mapFOpt (f : Nat) : Option Nat := if f < nImp then some f else remap.get? f
   let mapInstr (ins : Instr) : Instr := match ins with
     | .call f => .call (mapF f)
     | .returnCall f => .returnCall (mapF f)
@@ -536,6 +749,7 @@ def gcDeadFunctions (m : WasmModule) : WasmModule := Id.run do
     match el with
     | .activeFuncs off fidxs => .activeFuncs (off.map mapInstr) (fidxs.map mapF)
     | other => other
+  let newCustom := remapNameSection m mapFOpt
 
   return {
     m with
@@ -545,6 +759,126 @@ def gcDeadFunctions (m : WasmModule) : WasmModule := Id.run do
     start := newStart
     globals := newGlobals
     elements := newElems
+    customSections := newCustom
+  }
+
+/--
+Binaryen-style `--merge-functions` pass: deduplicates non-exported, non-address-taken defined functions
+with identical type index, local declarations, and encoded instruction stream, compacting function indices
+and remapping the `name` custom section.
+-/
+def mergeDuplicateFunctions (m : WasmModule) : WasmModule := Id.run do
+  if m.elements.any (fun el => match el with | .raw _ _ => true | _ => false) then
+    return m
+  let nImp := m.numImportedFuncs
+
+  -- Never merge address-taken functions (preserves C function-pointer identity) or exported functions
+  let mut pinned : Std.HashSet Nat := {}
+  for ex in m.exports do
+    if ex.kind == .func then pinned := pinned.insert ex.index
+  if let some s := m.start then pinned := pinned.insert s
+  for el in m.elements do
+    if let .activeFuncs _ fidxs := el then
+      for f in fidxs do pinned := pinned.insert f
+  for g in m.globals do
+    for ins in g.init do
+      if let .refFunc f := ins then pinned := pinned.insert f
+  for body in m.codes do
+    for ins in body.instrs do
+      if let .refFunc f := ins then pinned := pinned.insert f
+
+  -- Fast canonical bytes + FNV-1a UInt64 hash per mergeable function (no hex string bloat on large modules)
+  let bodyKeyBytes (tidx : Nat) (b : FuncBody) : ByteArray × UInt64 := Id.run do
+    let mut ba := encodeInstrs ByteArray.empty b.instrs
+    -- Mix typeIdx and locals into hash
+    let mut h : UInt64 := 14695981039346656037
+    h := (h ^^^ tidx.toUInt64) * 1099511628211
+    h := (h ^^^ b.locals.size.toUInt64) * 1099511628211
+    for ld in b.locals do
+      h := (h ^^^ ld.count.toUInt64) * 1099511628211
+      h := (h ^^^ ld.valType.toByte.toUInt64) * 1099511628211
+    h := (h ^^^ ba.size.toUInt64) * 1099511628211
+    for bi in [:ba.size] do
+      h := (h ^^^ ba[bi]!.toUInt64) * 1099511628211
+    return (ba, h)
+
+  let mut buckets : Std.HashMap UInt64 (Array (Nat × Nat × Array LocalDecl × ByteArray)) := {}
+  let mut repOf : Std.HashMap Nat Nat := {}  -- oldFuncIdx -> surviving oldFuncIdx
+  let mut keepMask : Array Bool := Array.mkEmpty m.codes.size
+  let mut anyMerged := false
+
+  for ci in [:m.codes.size] do
+    let oldIdx := nImp + ci
+    if pinned.contains oldIdx then
+      repOf := repOf.insert oldIdx oldIdx
+      keepMask := keepMask.push true
+    else
+      let tidx := m.funcTypes[ci]!
+      let body := m.codes[ci]!
+      let (rawBytes, h) := bodyKeyBytes tidx body
+      let cands := buckets.getD h #[]
+      let mut foundRep : Option Nat := none
+      for (candIdx, candTidx, candLocals, candBytes) in cands do
+        if candTidx == tidx && candLocals == body.locals && candBytes == rawBytes then
+          foundRep := some candIdx
+          break
+      match foundRep with
+      | some repIdx =>
+        repOf := repOf.insert oldIdx repIdx
+        keepMask := keepMask.push false
+        anyMerged := true
+      | none =>
+        buckets := buckets.insert h (cands.push (oldIdx, tidx, body.locals, rawBytes))
+        repOf := repOf.insert oldIdx oldIdx
+        keepMask := keepMask.push true
+
+  if !anyMerged then return m
+
+  -- Compact surviving defined functions
+  let mut compactMap : Std.HashMap Nat Nat := {}
+  let mut newFuncTypes : Array Nat := #[]
+  let mut newCodes : Array FuncBody := #[]
+  for ci in [:m.codes.size] do
+    let oldIdx := nImp + ci
+    if keepMask[ci]! then
+      let newIdx := nImp + newCodes.size
+      compactMap := compactMap.insert oldIdx newIdx
+      newFuncTypes := newFuncTypes.push m.funcTypes[ci]!
+      newCodes := newCodes.push m.codes[ci]!
+
+  let mapF (f : Nat) : Nat :=
+    if f < nImp then f
+    else
+      let rep := repOf.getD f f
+      compactMap.getD rep rep
+  let mapFOpt (f : Nat) : Option Nat :=
+    if f < nImp then some f
+    else compactMap.get? f
+  let mapInstr (ins : Instr) : Instr := match ins with
+    | .call f => .call (mapF f)
+    | .returnCall f => .returnCall (mapF f)
+    | .refFunc f => .refFunc (mapF f)
+    | other => other
+
+  let finalCodes := newCodes.map fun b => { b with instrs := b.instrs.map mapInstr }
+  let newExports := m.exports.map fun ex => if ex.kind == .func then { ex with index := mapF ex.index } else ex
+  let newStart := m.start.map mapF
+  let newGlobals := m.globals.map fun g => { g with init := g.init.map mapInstr }
+  let newElems := m.elements.map fun el =>
+    match el with
+    | .activeFuncs off fidxs => .activeFuncs (off.map mapInstr) (fidxs.map mapF)
+    | other => other
+  let newCustom := remapNameSection m mapFOpt
+
+  return {
+    m with
+    funcTypes := newFuncTypes
+    codes := finalCodes
+    exports := newExports
+    start := newStart
+    globals := newGlobals
+    elements := newElems
+    customSections := newCustom
   }
 
 /-- Trim leading and trailing zero bytes from active data segments (`--zero-filled-memory`). -/
@@ -646,7 +980,8 @@ private def shiftFuncIndices (m : WasmModule) (threshold delta : Nat) : WasmModu
     | .activeFuncs off fns => .activeFuncs (off.map shiftInstr) (fns.map shift)
     | other => other
   let newCodes := m.codes.map fun body => { body with instrs := body.instrs.map shiftInstr }
-  { m with exports := newExports, start := newStart, globals := newGlobals, elements := newElements, codes := newCodes }
+  let newCustom := remapNameSection m (fun idx => some (shift idx))
+  { m with exports := newExports, start := newStart, globals := newGlobals, elements := newElements, codes := newCodes, customSections := newCustom }
 
 /-- Append a function import `(modName, fieldName, ft)` and shift all existing defined function indices by +1. -/
 private def appendFuncImport (m : WasmModule) (modName fieldName : String) (ft : FuncType) : WasmModule × Nat :=
@@ -665,10 +1000,8 @@ alignment via imported `segfault()` and `alignfault()` callbacks (auto-injected 
 def applySafeHeapPass (m : WasmModule) : WasmModule := Id.run do
   let hasMem := !m.memories.isEmpty || m.imports.any fun imp => imp.desc.kind == .memory
   if !hasMem then return m
-  let memIs64 :=
-    (m.memories[0]?.map (·.is64) |>.getD false) ||
-    (m.imports.any fun imp => match imp.desc with | .memory lim => lim.is64 | _ => false)
-  if memIs64 then return m
+  let mem0Is64 := (m.getMemoryLimits? 0).map (·.is64) |>.getD false
+  if mem0Is64 then return m
 
   let findImport (mod : WasmModule) (name : String) : Option Nat := Id.run do
     let mut fi := 0
@@ -724,13 +1057,13 @@ def applySafeHeapPass (m : WasmModule) : WasmModule := Id.run do
     let body := mod1.codes[ci]!
     let ft := mod1.getFunctionType? (nImp + ci) |>.getD { params := #[], results := #[] }
     let hasStore := body.instrs.any fun ins =>
-      match ins with | .memOp op _ => op >= 0x36 && op <= 0x3e | _ => false
+      match ins with | .memOp op ma => ma.memIdx.getD 0 == 0 && op >= 0x36 && op <= 0x3e | _ => false
     if !hasStore then
       let mut out : Array Instr := Array.mkEmpty body.instrs.size
       for ins in body.instrs do
         match ins with
         | .memOp op ma =>
-          if op >= 0x28 && op <= 0x35 then
+          if ma.memIdx.getD 0 == 0 && op >= 0x28 && op <= 0x35 then
             let bytes := memOpAccessBytes op
             let alignBytes := min bytes (1 <<< ma.align)
             let alignMask := if alignBytes > 1 then alignBytes - 1 else 0
@@ -738,7 +1071,7 @@ def applySafeHeapPass (m : WasmModule) : WasmModule := Id.run do
               |>.push (.i32Const (bytes : Int))
               |>.push (.i32Const (alignMask : Int))
               |>.push (.call chkFnIdx)
-              |>.push (.memOp op { align := ma.align, offset := 0 })
+              |>.push (.memOp op { align := ma.align, offset := 0, memIdx := ma.memIdx })
           else
             out := out.push ins
         | _ => out := out.push ins
@@ -754,7 +1087,7 @@ def applySafeHeapPass (m : WasmModule) : WasmModule := Id.run do
       for ins in body.instrs do
         match ins with
         | .memOp op ma =>
-          if op >= 0x28 && op <= 0x35 then
+          if ma.memIdx.getD 0 == 0 && op >= 0x28 && op <= 0x35 then
             let bytes := memOpAccessBytes op
             let alignBytes := min bytes (1 <<< ma.align)
             let alignMask := if alignBytes > 1 then alignBytes - 1 else 0
@@ -762,19 +1095,22 @@ def applySafeHeapPass (m : WasmModule) : WasmModule := Id.run do
               |>.push (.i32Const (bytes : Int))
               |>.push (.i32Const (alignMask : Int))
               |>.push (.call chkFnIdx)
-              |>.push (.memOp op { align := ma.align, offset := 0 })
-          else if let some svt := storeValType? op then
-            let scr := match svt with | .i32 => scrI32 | .i64 => scrI64 | .f32 => scrF32 | _ => scrF64
-            let bytes := memOpAccessBytes op
-            let alignBytes := min bytes (1 <<< ma.align)
-            let alignMask := if alignBytes > 1 then alignBytes - 1 else 0
-            out := out.push (.localSet scr)
-              |>.push (.i32Const (ma.offset : Int))
-              |>.push (.i32Const (bytes : Int))
-              |>.push (.i32Const (alignMask : Int))
-              |>.push (.call chkFnIdx)
-              |>.push (.localGet scr)
-              |>.push (.memOp op { align := ma.align, offset := 0 })
+              |>.push (.memOp op { align := ma.align, offset := 0, memIdx := ma.memIdx })
+          else if ma.memIdx.getD 0 == 0 then
+            if let some svt := storeValType? op then
+              let scr := match svt with | .i32 => scrI32 | .i64 => scrI64 | .f32 => scrF32 | _ => scrF64
+              let bytes := memOpAccessBytes op
+              let alignBytes := min bytes (1 <<< ma.align)
+              let alignMask := if alignBytes > 1 then alignBytes - 1 else 0
+              out := out.push (.localSet scr)
+                |>.push (.i32Const (ma.offset : Int))
+                |>.push (.i32Const (bytes : Int))
+                |>.push (.i32Const (alignMask : Int))
+                |>.push (.call chkFnIdx)
+                |>.push (.localGet scr)
+                |>.push (.memOp op { align := ma.align, offset := 0, memIdx := ma.memIdx })
+            else
+              out := out.push ins
           else
             out := out.push ins
         | _ => out := out.push ins
@@ -956,6 +1292,7 @@ Lowers a `wasm64` binary so it executes on any standard 32-bit WebAssembly engin
    - ALL 64-bit table ops (`call_indirect`, `return_call_indirect`, `table.get`, `table.set`, `table.size`, `table.grow`, `table.fill`, `table.copy`, `table.init`)!
 -/
 def applyMemory64Lowering (m : WasmModule) : WasmModule := Id.run do
+  let isMem64 (idx : Nat) : Bool := (m.getMemoryLimits? idx).map (·.is64) |>.getD false
   let wasMem64 := m.memories.any (·.is64) ||
     m.imports.any fun imp => match imp.desc with | .memory l => l.is64 | _ => false
   let wasTbl64 := m.tables.any (·.limits.is64) ||
@@ -974,10 +1311,10 @@ def applyMemory64Lowering (m : WasmModule) : WasmModule := Id.run do
   let lowerOffsetExpr (expr : Array Instr) : Array Instr :=
     expr.map fun ins => match ins with | .i64Const v => .i32Const v | other => other
   let newDatas := m.datas.map fun seg =>
-    { seg with offsetExpr := seg.offsetExpr.map lowerOffsetExpr }
+    if isMem64 seg.memIdx then { seg with offsetExpr := seg.offsetExpr.map lowerOffsetExpr } else seg
   let newElems := m.elements.map fun el =>
     match el with
-    | .activeFuncs off fidxs => .activeFuncs (lowerOffsetExpr off) fidxs
+    | .activeFuncs off fidxs => .activeFuncs (if wasTbl64 then lowerOffsetExpr off else off) fidxs
     | other => other
 
   -- Inject compact `mem64_wrap(addr : i64) -> i32` helper that traps if upper 32 bits != 0 (`>= 4GB`)!
@@ -1024,10 +1361,10 @@ def applyMemory64Lowering (m : WasmModule) : WasmModule := Id.run do
     for ins in body.instrs do
       match ins with
       | .memorySize idx =>
-        if wasMem64 then out := out.push (.memorySize idx) |>.push (.simple 0xad) -- i64.extend_i32_u
+        if isMem64 idx then out := out.push (.memorySize idx) |>.push (.simple 0xad) -- i64.extend_i32_u
         else out := out.push ins
       | .memoryGrow idx =>
-        if wasMem64 then
+        if isMem64 idx then
           needsScratch := true
           -- If delta >= 65536 pages (>= 4GB), return -1i64 cleanly instead of wrapping!
           out := out.push (.localTee scrI64a) |>.push (.i64Const 65536) |>.push (.simple 0x5a) -- i64.ge_u
@@ -1039,7 +1376,7 @@ def applyMemory64Lowering (m : WasmModule) : WasmModule := Id.run do
             |>.push (.simple 0x0b)
         else out := out.push ins
       | .memOp op ma =>
-        if wasMem64 then
+        if isMem64 (ma.memIdx.getD 0) then
           if op >= 0x28 && op <= 0x35 then
             usedWrapHelper := true
             out := emitCheckedWrap out |>.push (.memOp op ma)
@@ -1051,7 +1388,7 @@ def applyMemory64Lowering (m : WasmModule) : WasmModule := Id.run do
           else out := out.push ins
         else out := out.push ins
       | .simdMem sub ma =>
-        if wasMem64 then
+        if isMem64 (ma.memIdx.getD 0) then
           usedWrapHelper := true
           if sub == 11 then -- v128.store: [i64, v128] -> []
             needsScratch := true
@@ -1061,14 +1398,14 @@ def applyMemory64Lowering (m : WasmModule) : WasmModule := Id.run do
             out := emitCheckedWrap out |>.push (.simdMem sub ma)
         else out := out.push ins
       | .simdMemLane sub ma lane =>
-        if wasMem64 then
+        if isMem64 (ma.memIdx.getD 0) then
           needsScratch := true; usedWrapHelper := true
           -- Both load*_lane and store*_lane take [i64, v128]
           out := out.push (.localSet scrV128)
           out := emitCheckedWrap out |>.push (.localGet scrV128) |>.push (.simdMemLane sub ma lane)
         else out := out.push ins
       | .atomicMem sub ma =>
-        if wasMem64 then
+        if isMem64 (ma.memIdx.getD 0) then
           usedWrapHelper := true
           match sub with
           | 0x00 => -- atomic.notify: [i64, i32] -> [i32]
@@ -1111,16 +1448,29 @@ def applyMemory64Lowering (m : WasmModule) : WasmModule := Id.run do
             else out := out.push ins
         else out := out.push ins
       | .memoryCopy d s =>
-        if wasMem64 then
+        let d64 := isMem64 d
+        let s64 := isMem64 s
+        if d64 && s64 then
           needsScratch := true; usedWrapHelper := true
           out := out.push (.localSet scrI64c) |>.push (.localSet scrI64b) |>.push (.localSet scrI64a)
             |>.push (.localGet scrI64a)
           out := emitCheckedWrap out |>.push (.localGet scrI64b)
           out := emitCheckedWrap out |>.push (.localGet scrI64c)
           out := emitCheckedWrap out |>.push (.memoryCopy d s)
+        else if d64 && !s64 then
+          -- Stack: [dst:i64, src:i32, len:i32]
+          needsScratch := true; usedWrapHelper := true
+          out := out.push (.localSet scrI32b) |>.push (.localSet scrI32a)
+          out := emitCheckedWrap out |>.push (.localGet scrI32a) |>.push (.localGet scrI32b)
+            |>.push (.memoryCopy d s)
+        else if !d64 && s64 then
+          -- Stack: [dst:i32, src:i64, len:i32]
+          needsScratch := true; usedWrapHelper := true
+          out := out.push (.localSet scrI32a)
+          out := emitCheckedWrap out |>.push (.localGet scrI32a) |>.push (.memoryCopy d s)
         else out := out.push ins
       | .memoryFill idx =>
-        if wasMem64 then
+        if isMem64 idx then
           needsScratch := true; usedWrapHelper := true
           out := out.push (.localSet scrI64b) |>.push (.localSet scrI32a) |>.push (.localSet scrI64a)
             |>.push (.localGet scrI64a)
@@ -1128,7 +1478,7 @@ def applyMemory64Lowering (m : WasmModule) : WasmModule := Id.run do
           out := emitCheckedWrap out |>.push (.memoryFill idx)
         else out := out.push ins
       | .memoryInit dIdx mIdx =>
-        if wasMem64 then
+        if isMem64 mIdx then
           needsScratch := true; usedWrapHelper := true
           out := out.push (.localSet scrI32b) |>.push (.localSet scrI32a)
           out := emitCheckedWrap out |>.push (.localGet scrI32a) |>.push (.localGet scrI32b)
@@ -1203,8 +1553,9 @@ def applyMemory64Lowering (m : WasmModule) : WasmModule := Id.run do
 
 /--
 Pure Lean replacement for Binaryen's `wasm-opt`.
-Applies requested instrumentation, optimization (peepholes, constant folding, small-function inlining,
-dead-local & dead-function elimination), zero-memory trimming, stripping, and minification passes.
+Applies requested instrumentation, optimization (peepholes, constant folding, constant `if` folding,
+small-function inlining, local simplification/coalescing, dead-local & dead-function elimination,
+duplicate-function merging), zero-memory trimming, stripping, and minification passes.
 -/
 def optimizeWasmModule (m : WasmModule) (opts : WasmOptOptions) : WasmModule × MinifyMapping := Id.run do
   let mut mod := m
@@ -1226,13 +1577,17 @@ def optimizeWasmModule (m : WasmModule) (opts : WasmOptOptions) : WasmModule × 
       let mut newCodes : Array FuncBody := Array.mkEmpty mod.codes.size
       for ci in [:mod.codes.size] do
         let body := mod.codes[ci]!
-        let optBody := { body with instrs := optimizeInstrs body.instrs }
         let ft := mod.getFunctionType? (nImp + ci) |>.getD { params := #[], results := #[] }
-        let finalBody := if opts.optLevel >= 2 || opts.shrinkLevel >= 1 then eliminateUnusedLocals ft optBody else optBody
+        let b1 := { body with instrs := optimizeInstrs body.instrs }
+        let b2 := if opts.optLevel >= 2 || opts.shrinkLevel >= 1 then simplifyLocalsAndCoalesce ft b1 else b1
+        let b3 := if opts.optLevel >= 2 || opts.shrinkLevel >= 1 then { b2 with instrs := optimizeInstrs b2.instrs } else b2
+        let finalBody := if opts.optLevel >= 2 || opts.shrinkLevel >= 1 then eliminateUnusedLocals ft b3 else b3
         newCodes := newCodes.push finalBody
       mod := { mod with codes := newCodes }
     if (opts.optLevel >= 2 || opts.shrinkLevel >= 1) && !opts.asyncify then
       mod := gcDeadFunctions mod
+      if opts.optLevel >= 2 || opts.shrinkLevel >= 1 then
+        mod := mergeDuplicateFunctions mod
   if opts.zeroFilledMemory then
     mod := trimZeroDataSegments mod
   mod := stripOptSections mod opts

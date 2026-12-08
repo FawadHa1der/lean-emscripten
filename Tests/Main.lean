@@ -273,7 +273,40 @@ def testWasmEngine (r : TestRunner) : IO Unit := do
     let (foldOpt, _) := Wasm.optimizeWasmModule foldMod { optLevel := 2 }
     r.check "i64 fold + unused locals passes wasm-validate" (← validateWasmBytes (Wasm.encodeModule foldOpt))
     r.check "i64 constant folded 10+32=42" (foldOpt.codes[0]!.instrs.any fun ins => match ins with | .i64Const 42 => true | _ => false)
-    r.check "eliminated unused i32 locals" (foldOpt.codes[0]!.locals.size == 1)
+    r.check "eliminated all redundant locals via simplifyLocals + dead-local pass" (foldOpt.codes[0]!.locals.isEmpty)
+
+    -- 8b2. WasmGC rec/struct/array + typed-ref + 0xfb instruction round-trip + mergeDuplicateFunctions + no-inline-export
+    let gcMod : Wasm.WasmModule := {
+      types := #[{ params := #[.i32], results := #[.i32] }, { params := #[], results := #[] }]
+      gcTypeGroups := #[
+        { explicitRec := false, subtypes := #[{ isFinal := true, comp := .func { params := #[.i32], results := #[.i32] } }] },
+        { explicitRec := false, subtypes := #[{ isFinal := true, comp := .«struct» #[{ storage := .val .i32, mutable := true }] }] }
+      ]
+      funcTypes := #[0, 0, 0, 0]
+      exports := #[
+        { name := "main_fn", kind := .func, index := 0 },
+        { name := "kept_export", kind := .func, index := 3 }
+      ]
+      codes := #[
+        -- fn 0 calls dup1 (1), dup2 (2), and exported kept_export (3)
+        { locals := #[], instrs := #[.localGet 0, .call 1, .call 2, .call 3, .simple 0x0b] },
+        -- fn 1 and fn 2 are identical non-exported helpers (should merge into 1!)
+        { locals := #[], instrs := #[.localGet 0, .i32Const 7, .simple 0x6a, .i32Const 3, .simple 0x6c, .i32Const 1, .simple 0x6a, .i32Const 2, .simple 0x6b, .i32Const 5, .simple 0x73, .i32Const 11, .simple 0x6a, .i32Const 4, .simple 0x6c, .i32Const 9, .simple 0x6a, .i32Const 13, .simple 0x73, .i32Const 1, .simple 0x6a, .simple 0x0b] },
+        { locals := #[], instrs := #[.localGet 0, .i32Const 7, .simple 0x6a, .i32Const 3, .simple 0x6c, .i32Const 1, .simple 0x6a, .i32Const 2, .simple 0x6b, .i32Const 5, .simple 0x73, .i32Const 11, .simple 0x6a, .i32Const 4, .simple 0x6c, .i32Const 9, .simple 0x6a, .i32Const 13, .simple 0x73, .i32Const 1, .simple 0x6a, .simple 0x0b] },
+        -- fn 3 is tiny & exported: must NOT be inlined into fn 0!
+        { locals := #[], instrs := #[.localGet 0, .i32Const 1, .simple 0x6a, .simple 0x0b] }
+      ]
+    }
+    let gcBytes := Wasm.encodeModule gcMod
+    match Wasm.parseModule gcBytes with
+    | .ok gcParsed =>
+      r.check "WasmGC struct/func type group round-trip" (gcParsed.gcTypeGroups.size == 2 && gcParsed.types.size == 2)
+    | .error _ => r.check "WasmGC struct/func type group round-trip" false
+    let mNoGc := { gcMod with gcTypeGroups := #[], types := #[{ params := #[.i32], results := #[.i32] }] }
+    let (mergedOpt, _) := Wasm.optimizeWasmModule mNoGc { optLevel := 2 }
+    r.check "mergeDuplicateFunctions merged identical helpers (4 -> 3 funcs)" (mergedOpt.codes.size == 3)
+    r.check "inlineSmallFunctions preserved call to exported kept_export" (mergedOpt.codes[0]!.instrs.any fun ins => match ins with | .call _ => true | _ => false)
+    r.check "merged module passes wasm-validate" (← validateWasmBytes (Wasm.encodeModule mergedOpt))
 
     -- 8c. Stage A: SAFE_HEAP loads + stores with non-zero offsets + alignfault
     let shMod : Wasm.WasmModule := {
@@ -451,7 +484,7 @@ def testJsCompilerAndOptimizer (r : TestRunner) : IO Unit := do
   let unsOut := Js.runHeapTransform heapIn .unsignPointers
   r.check "unsignPointers rewrote HEAP32[p]" (strContainsSubstr unsOut ">>>")
   let growOut := Js.runHeapTransform heapIn .growableHeap
-  r.check "growableHeap rewrote HEAP32[p]" (strContainsSubstr growOut "GROWABLE_HEAP32()")
+  r.check "growableHeap rewrote HEAP32[p] via growMemViews()" (strContainsSubstr growOut "growMemViews()")
   let shJsOut := Js.runHeapTransform heapIn .safeHeap
   r.check "safeHeap rewrote load & store with SAFE_HEAP_INDEX" (strContainsSubstr shJsOut "SAFE_HEAP_INDEX" && strContainsSubstr shJsOut "loading" && strContainsSubstr shJsOut "storing")
   let asanOut := Js.runHeapTransform heapIn .asanify
