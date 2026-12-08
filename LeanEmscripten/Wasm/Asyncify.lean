@@ -24,6 +24,14 @@ Complete Pure Lean 4 replacement for Binaryen's `--asyncify` pass:
    `asyncify_start_rewind`, `asyncify_stop_rewind`, `asyncify_get_state`).
 -/
 
+/-- Catch clause inside a lowered `try_table` statement. -/
+private structure ASTryTableCatch where
+  kind         : UInt8 -- 0=catch, 1=catch_ref, 2=catch_all, 3=catch_all_ref
+  tagIdx?      : Option Nat
+  targetFid    : Nat
+  targetLocals : Array (Nat × ValType)
+  deriving Inhabited
+
 /-- Structured statement IR with explicit `frameId`s and empty operand stack between statements. -/
 private inductive ASStmt where
   | atomic      (instrs : Array Instr)
@@ -31,11 +39,31 @@ private inductive ASStmt where
   | block       (fid : Nat) (body : Array ASStmt)
   | loop        (fid : Nat) (body : Array ASStmt)
   | ifElse      (fid : Nat) (condLocal : Nat) (thenBody : Array ASStmt) (elseBody : Array ASStmt)
+  | tryLegacy   (fid : Nat) (caughtArmLocal : Nat) (body : Array ASStmt)
+                (catches : Array (Option Nat × Array (Nat × ValType) × Array ASStmt))
+                (delegateFid : Option Nat)
+  | tryTable    (fid : Nat) (catches : Array ASTryTableCatch) (body : Array ASStmt)
+  | throwStmt   (tagIdx : Nat) (argLocals : Array (Nat × ValType))
+  | throwRef    (exnLocal : Nat)
+  | rethrow     (targetFid : Nat)
   | br          (targetFid : Nat)
   | brIf        (condLocal : Nat) (targetFid : Nat)
   | brTable     (idxLocal : Nat) (targetFids : Array Nat) (defaultFid : Nat)
   | unreachable
   deriving Inhabited
+
+/-- Look up the parameter types of a Wasm tag (imported or defined). -/
+private def getTagParamTypes (m : WasmModule) (tagIdx : Nat) : Array ValType := Id.run do
+  let mut idx : Nat := 0
+  for imp in m.imports do
+    if let .tag tt := imp.desc then
+      if idx == tagIdx then
+        return (m.types[tt.typeIdx]?.map (·.params)).getD #[]
+      idx := idx + 1
+  let defIdx := tagIdx - idx
+  if let some tt := m.tags[defIdx]? then
+    return (m.types[tt.typeIdx]?.map (·.params)).getD #[]
+  return #[]
 
 /-- Compute exact `(popTypes, pushTypes)` for non-control Wasm instructions. -/
 private def instrStackSig (_m : WasmModule) (localTypes : Array ValType) (globalTypes : Array ValType)
@@ -149,11 +177,11 @@ private def instrStackSig (_m : WasmModule) (localTypes : Array ValType) (global
       some (#[.v128], #[.i32])
     | 107 | 108 | 109 | 139 | 140 | 141 | 171 | 172 | 173 | 203 | 204 | 205 =>
       some (#[.v128, .i32], #[.v128])
-    | 77 | 96 | 97 | 98 | 101 | 102 | 103 | 104 | 105 | 106
-    | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 133 | 134 | 135 | 136 | 137 | 138
-    | 160 | 161 | 162 | 165 | 166 | 167 | 168 | 169 | 170
-    | 192 | 193 | 194 | 197 | 198 | 199 | 200 | 201 | 202
-    | 224 | 225 | 226 | 227 | 236 | 237 | 238 | 239
+    | 77 | 94 | 95 | 96 | 97 | 98 | 103 | 104 | 105 | 106
+    | 116 | 117 | 122 | 124 | 125 | 126 | 127 | 128 | 129 | 135 | 136 | 137 | 138
+    | 148 | 160 | 161 | 167 | 168 | 169 | 170
+    | 192 | 193 | 199 | 200 | 201 | 202
+    | 224 | 225 | 227 | 236 | 237 | 239
     | 248 | 249 | 250 | 251 | 252 | 253 | 254 | 255
     | 257 | 258 | 259 | 260 =>
       some (#[.v128], #[.v128])
@@ -235,17 +263,24 @@ private def blockParamsResults (m : WasmModule) (bt : BlockType) : Array ValType
     | none => (#[], #[])
 
 private structure CtrlFrame where
-  fid          : Nat
-  kind         : Nat            -- 0=func, 1=block, 2=loop, 3=if
-  paramLocals  : Array (Nat × ValType)
-  resultLocals : Array (Nat × ValType)
-  entryStack   : Array (Nat × ValType)
-  condLocal    : Nat := 0       -- for `if`
-  inElse       : Bool := false
-  thenStmts    : Array ASStmt := #[]
-  curStmts     : Array ASStmt := #[]
-  unreachable  : Bool := false
-  skipDepth    : Nat := 0
+  fid             : Nat
+  kind            : Nat            -- 0=func, 1=block, 2=loop, 3=if, 4=tryLegacy, 5=tryTable
+  paramLocals     : Array (Nat × ValType)
+  resultLocals    : Array (Nat × ValType)
+  entryStack      : Array (Nat × ValType)
+  condLocal       : Nat := 0       -- for `if`
+  inElse          : Bool := false
+  thenStmts       : Array ASStmt := #[]
+  inCatch         : Bool := false
+  caughtArmLocal  : Nat := 0
+  tryBodyStmts    : Array ASStmt := #[]
+  curCatchTag     : Option Nat := none
+  curCatchLocals  : Array (Nat × ValType) := #[]
+  tryCatches      : Array (Option Nat × Array (Nat × ValType) × Array ASStmt) := #[]
+  tryTableCatches : Array ASTryTableCatch := #[]
+  curStmts        : Array ASStmt := #[]
+  unreachable     : Bool := false
+  skipDepth       : Nat := 0
   deriving Inhabited
 
 private def CtrlFrame.labelLocals (f : CtrlFrame) : Array (Nat × ValType) :=
@@ -302,20 +337,13 @@ private def emitCopyLocals (srcs dsts : Array (Nat × ValType)) : Array Instr :=
 
 /--
 Flatten a linear Wasm function body into `(bodyStmts, funcRetLocals, finalLocalTypes, totalAsyncCalls)`.
-Returns `none` if the function uses unsupported EH instructions (`try`/`try_table`) or non-storable ref locals.
+Supports full structured control flow, Wasm EH (`try`/`catch`/`catch_all`/`delegate`/`try_table`/`throw`/`throw_ref`/`rethrow`),
+and reference-typed locals.
 -/
 private def flattenToASStmt (m : WasmModule) (ft : FuncType) (body : FuncBody)
     (globalTypes : Array ValType) (memIs64 : Bool) (tbl64 : Nat → Bool) (tblElem : Nat → ValType)
     (asyncFuncs : Std.HashSet Nat) (ignoreIndirect : Bool)
     : Option (Array ASStmt × Array (Nat × ValType) × Array ValType × Nat) := Id.run do
-  -- Bail out if function contains EH instructions
-  for ins in body.instrs do
-    match ins with
-    | .tryLegacy _ | .tryTable _ _ | .catchLegacy _ | .throw _ | .rethrow _ | .delegate _
-    | .simple 0x0a | .simple 0x19 =>
-      return none
-    | _ => pure ()
-
   let mut initLocals : Array ValType := ft.params
   for ld in body.locals do
     for _ in [:ld.count] do
@@ -351,10 +379,10 @@ private def flattenToASStmt (m : WasmModule) (ft : FuncType) (body : FuncBody)
     if frames.isEmpty then return none
     let top := frames.back!
 
-    -- Skip dead polymorphic instructions after unreachable/br/return/br_table
+    -- Skip dead polymorphic instructions after unreachable/br/return/br_table/throw/rethrow
     if top.unreachable then
       match ins with
-      | .block _ | .loop _ | .«if» _ =>
+      | .block _ | .loop _ | .«if» _ | .tryLegacy _ | .tryTable _ _ =>
         frames := frames.set! (frames.size - 1) { top with skipDepth := top.skipDepth + 1 }
         continue
       | .simple 0x05 => -- else
@@ -368,7 +396,6 @@ private def flattenToASStmt (m : WasmModule) (ft : FuncType) (body : FuncBody)
           }
           frames := frames.set! (frames.size - 1) top'
           opStack := top.entryStack
-          -- Restore block params if any
           if !top.paramLocals.isEmpty then
             let mut ps : Array (Nat × ValType) := #[]
             for p in top.paramLocals do
@@ -378,6 +405,17 @@ private def flattenToASStmt (m : WasmModule) (ft : FuncType) (body : FuncBody)
               opStack := opStack.push (sl, p.2)
             frames := pushAtomic frames (emitCopyLocals top.paramLocals ps)
         continue
+      | .catchLegacy _ | .simple 0x19 => -- catch / catch_all inside unreachable tryLegacy
+        if top.skipDepth == 0 then
+          if top.kind != 4 then return none
+          -- Fall through to normal catch handling below!
+        else
+          continue
+      | .delegate _ => -- delegate ends a `try` frame (popping skipDepth if nested)
+        if top.skipDepth > 0 then
+          frames := frames.set! (frames.size - 1) { top with skipDepth := top.skipDepth - 1 }
+          continue
+        -- Fall through to normal `delegate` handling below!
       | .simple 0x0b => -- end
         if top.skipDepth > 0 then
           frames := frames.set! (frames.size - 1) { top with skipDepth := top.skipDepth - 1 }
@@ -497,6 +535,205 @@ private def flattenToASStmt (m : WasmModule) (ft : FuncType) (body : FuncBody)
           opStack := opStack.push (sl, p.2)
         frames := pushAtomic frames (emitCopyLocals top.paramLocals initPush)
 
+    | .tryLegacy bt =>
+      let (pTypes, rTypes) := blockParamsResults m bt
+      if opStack.size < pTypes.size then return none
+      let pStart := opStack.size - pTypes.size
+      let poppedParams := opStack.extract pStart opStack.size
+      opStack := opStack.extract 0 pStart
+      let entryStk := opStack
+      let cDepth := frames.size
+      let mut pLocals : Array (Nat × ValType) := #[]
+      for pi in [:pTypes.size] do
+        let (lst', lIdx) := lst.getFrameParamLocal cDepth pi pTypes[pi]!
+        lst := lst'
+        pLocals := pLocals.push (lIdx, pTypes[pi]!)
+      if !pLocals.isEmpty then
+        frames := pushAtomic frames (emitCopyLocals poppedParams pLocals)
+      let mut rLocals : Array (Nat × ValType) := #[]
+      for ri in [:rTypes.size] do
+        let (lst', lIdx) := lst.getFrameResLocal cDepth ri rTypes[ri]!
+        lst := lst'
+        rLocals := rLocals.push (lIdx, rTypes[ri]!)
+      let (lst', caughtArmLoc) := lst.allocLocal .i32
+      lst := lst'
+      let fid := lst.nextFid
+      lst := { lst with nextFid := fid + 1 }
+      frames := frames.push {
+        fid := fid
+        kind := 4
+        paramLocals := pLocals
+        resultLocals := rLocals
+        entryStack := entryStk
+        caughtArmLocal := caughtArmLoc
+      }
+      if !pLocals.isEmpty then
+        let mut initPush : Array (Nat × ValType) := #[]
+        for p in pLocals do
+          let (lst', sl) := lst.getSlotLocal opStack.size p.2
+          lst := lst'
+          initPush := initPush.push (sl, p.2)
+          opStack := opStack.push (sl, p.2)
+        frames := pushAtomic frames (emitCopyLocals pLocals initPush)
+
+    | .tryTable bt catches =>
+      let (pTypes, rTypes) := blockParamsResults m bt
+      if opStack.size < pTypes.size then return none
+      let pStart := opStack.size - pTypes.size
+      let poppedParams := opStack.extract pStart opStack.size
+      opStack := opStack.extract 0 pStart
+      let entryStk := opStack
+      let cDepth := frames.size
+      let mut pLocals : Array (Nat × ValType) := #[]
+      for pi in [:pTypes.size] do
+        let (lst', lIdx) := lst.getFrameParamLocal cDepth pi pTypes[pi]!
+        lst := lst'
+        pLocals := pLocals.push (lIdx, pTypes[pi]!)
+      if !pLocals.isEmpty then
+        frames := pushAtomic frames (emitCopyLocals poppedParams pLocals)
+      let mut rLocals : Array (Nat × ValType) := #[]
+      for ri in [:rTypes.size] do
+        let (lst', lIdx) := lst.getFrameResLocal cDepth ri rTypes[ri]!
+        lst := lst'
+        rLocals := rLocals.push (lIdx, rTypes[ri]!)
+      -- Resolve catch clauses against enclosing `frames` (before pushing the try_table frame)
+      let mut resolvedCatches : Array ASTryTableCatch := Array.mkEmpty catches.size
+      for c in catches do
+        let (kindByte, tagOpt, depth) : UInt8 × Option Nat × Nat :=
+          match c with
+          | .catch t l       => (0, some t, l)
+          | .catchRef t l    => (1, some t, l)
+          | .catchAll l      => (2, none, l)
+          | .catchAllRef l   => (3, none, l)
+        if depth >= frames.size then return none
+        let target := frames[frames.size - 1 - depth]!
+        resolvedCatches := resolvedCatches.push {
+          kind := kindByte
+          tagIdx? := tagOpt
+          targetFid := target.fid
+          targetLocals := target.labelLocals
+        }
+      let fid := lst.nextFid
+      lst := { lst with nextFid := fid + 1 }
+      frames := frames.push {
+        fid := fid
+        kind := 5
+        paramLocals := pLocals
+        resultLocals := rLocals
+        entryStack := entryStk
+        tryTableCatches := resolvedCatches
+      }
+      if !pLocals.isEmpty then
+        let mut initPush : Array (Nat × ValType) := #[]
+        for p in pLocals do
+          let (lst', sl) := lst.getSlotLocal opStack.size p.2
+          lst := lst'
+          initPush := initPush.push (sl, p.2)
+          opStack := opStack.push (sl, p.2)
+        frames := pushAtomic frames (emitCopyLocals pLocals initPush)
+
+    | .catchLegacy tagIdx =>
+      if top.kind != 4 then return none
+      if !top.unreachable && !top.resultLocals.isEmpty then
+        if opStack.size < top.resultLocals.size then return none
+        let rStart := opStack.size - top.resultLocals.size
+        let vals := opStack.extract rStart opStack.size
+        frames := pushAtomic frames (emitCopyLocals vals top.resultLocals)
+      let tNow := frames.back!
+      let (newTryBody, newCatches) :=
+        if !tNow.inCatch then (tNow.curStmts, tNow.tryCatches)
+        else (tNow.tryBodyStmts, tNow.tryCatches.push (tNow.curCatchTag, tNow.curCatchLocals, tNow.curStmts))
+      opStack := top.entryStack
+      let tagTypes := getTagParamTypes m tagIdx
+      let mut catchLocs : Array (Nat × ValType) := #[]
+      for pt in tagTypes do
+        let (lst', cl) := lst.allocLocal pt
+        lst := lst'
+        catchLocs := catchLocs.push (cl, pt)
+        opStack := opStack.push (cl, pt)
+      frames := frames.set! (frames.size - 1) {
+        tNow with
+        inCatch := true
+        tryBodyStmts := newTryBody
+        curCatchTag := some tagIdx
+        curCatchLocals := catchLocs
+        tryCatches := newCatches
+        curStmts := #[]
+        unreachable := false
+        skipDepth := 0
+      }
+
+    | .simple 0x19 => -- catch_all
+      if top.kind != 4 then return none
+      if !top.unreachable && !top.resultLocals.isEmpty then
+        if opStack.size < top.resultLocals.size then return none
+        let rStart := opStack.size - top.resultLocals.size
+        let vals := opStack.extract rStart opStack.size
+        frames := pushAtomic frames (emitCopyLocals vals top.resultLocals)
+      let tNow := frames.back!
+      let (newTryBody, newCatches) :=
+        if !tNow.inCatch then (tNow.curStmts, tNow.tryCatches)
+        else (tNow.tryBodyStmts, tNow.tryCatches.push (tNow.curCatchTag, tNow.curCatchLocals, tNow.curStmts))
+      opStack := top.entryStack
+      frames := frames.set! (frames.size - 1) {
+        tNow with
+        inCatch := true
+        tryBodyStmts := newTryBody
+        curCatchTag := none
+        curCatchLocals := #[]
+        tryCatches := newCatches
+        curStmts := #[]
+        unreachable := false
+        skipDepth := 0
+      }
+
+    | .delegate depth =>
+      if top.kind != 4 || top.inCatch then return none
+      if !top.unreachable && !top.resultLocals.isEmpty then
+        if opStack.size < top.resultLocals.size then return none
+        let rStart := opStack.size - top.resultLocals.size
+        let vals := opStack.extract rStart opStack.size
+        frames := pushAtomic frames (emitCopyLocals vals top.resultLocals)
+      let finished := frames.back!
+      frames := frames.pop
+      if depth >= frames.size then return none
+      let targetFid := frames[frames.size - 1 - depth]!.fid
+      let stmt : ASStmt := .tryLegacy finished.fid finished.caughtArmLocal finished.curStmts #[] (some targetFid)
+      frames := pushStmt frames stmt
+      opStack := finished.entryStack
+      if !finished.resultLocals.isEmpty then
+        let mut dstSlots : Array (Nat × ValType) := #[]
+        for r in finished.resultLocals do
+          let (lst', sl) := lst.getSlotLocal opStack.size r.2
+          lst := lst'
+          dstSlots := dstSlots.push (sl, r.2)
+          opStack := opStack.push (sl, r.2)
+        frames := pushAtomic frames (emitCopyLocals finished.resultLocals dstSlots)
+
+    | .throw tagIdx =>
+      let pTypes := getTagParamTypes m tagIdx
+      if opStack.size < pTypes.size then return none
+      let pStart := opStack.size - pTypes.size
+      let argLocals := opStack.extract pStart opStack.size
+      opStack := opStack.extract 0 pStart
+      frames := pushStmt frames (.throwStmt tagIdx argLocals)
+      let t := frames.back!
+      frames := frames.set! (frames.size - 1) { t with unreachable := true, skipDepth := 0 }
+
+    | .simple 0x0a => -- throw_ref
+      let some (exnLocal, _) := opStack.back? | return none
+      opStack := opStack.pop
+      frames := pushStmt frames (.throwRef exnLocal)
+      let t := frames.back!
+      frames := frames.set! (frames.size - 1) { t with unreachable := true, skipDepth := 0 }
+
+    | .rethrow depth =>
+      if depth >= frames.size then return none
+      let targetFid := frames[frames.size - 1 - depth]!.fid
+      frames := pushStmt frames (.rethrow targetFid)
+      let t := frames.back!
+      frames := frames.set! (frames.size - 1) { t with unreachable := true, skipDepth := 0 }
+
     | .simple 0x0b => -- end
       if !top.unreachable && !top.resultLocals.isEmpty then
         if opStack.size < top.resultLocals.size then return none
@@ -506,15 +743,21 @@ private def flattenToASStmt (m : WasmModule) (ft : FuncType) (body : FuncBody)
       let finished := frames.back!
       frames := frames.pop
       if finished.kind == 0 then
-        -- Function end! Verify all locals are storable in linear memory
-        for vt in lst.localTypes do
-          if (valTypeByteSize vt).isNone then return none
+        -- Function end! Reference-type locals (exnref/funcref/externref) are preserved as Wasm locals
+        -- and skipped during linear-memory frame save/restore.
         return some (finished.curStmts, funcRetLocals, lst.localTypes, lst.nextCallId - 1)
       else
         let stmt : ASStmt :=
           match finished.kind with
           | 1 => .block finished.fid finished.curStmts
           | 2 => .loop finished.fid finished.curStmts
+          | 4 =>
+            if finished.inCatch then
+              let allCatches := finished.tryCatches.push (finished.curCatchTag, finished.curCatchLocals, finished.curStmts)
+              .tryLegacy finished.fid finished.caughtArmLocal finished.tryBodyStmts allCatches none
+            else
+              .tryLegacy finished.fid finished.caughtArmLocal finished.curStmts #[] none
+          | 5 => .tryTable finished.fid finished.tryTableCatches finished.curStmts
           | _ =>
             if finished.inElse then
               .ifElse finished.fid finished.condLocal finished.thenStmts finished.curStmts
@@ -708,10 +951,62 @@ private partial def stmtCallIds : ASStmt → Array Nat
   | .ifElse _ _ t e =>
     let ts := t.foldl (init := #[]) fun acc s => acc ++ stmtCallIds s
     e.foldl (init := ts) fun acc s => acc ++ stmtCallIds s
+  | .tryLegacy _ _ body catches _ =>
+    let bs := body.foldl (init := #[]) fun acc s => acc ++ stmtCallIds s
+    catches.foldl (init := bs) fun acc (_, _, cBody) =>
+      cBody.foldl (init := acc) fun a s => a ++ stmtCallIds s
+  | .tryTable _ _ body => body.foldl (init := #[]) fun acc s => acc ++ stmtCallIds s
+  | .throwStmt _ _ | .throwRef _ | .rethrow _ => #[]
   | .br _ | .brIf _ _ | .brTable _ _ _ | .unreachable => #[]
 
 private def stmtsCallIds (ss : Array ASStmt) : Array Nat :=
   ss.foldl (init := #[]) fun acc s => acc ++ stmtCallIds s
+
+/-- Collect multi-value result signatures needed for `try_table` trampoline blocks. -/
+private partial def collectMultiResultSigs (s : ASStmt) (acc : Array (Array ValType)) : Array (Array ValType) :=
+  match s with
+  | .block _ body | .loop _ body =>
+    body.foldl (init := acc) fun a st => collectMultiResultSigs st a
+  | .ifElse _ _ t e =>
+    let a1 := t.foldl (init := acc) fun a st => collectMultiResultSigs st a
+    e.foldl (init := a1) fun a st => collectMultiResultSigs st a
+  | .tryLegacy _ _ body catches _ =>
+    let a1 := body.foldl (init := acc) fun a st => collectMultiResultSigs st a
+    catches.foldl (init := a1) fun a (_, _, cb) =>
+      cb.foldl (init := a) fun a2 st => collectMultiResultSigs st a2
+  | .tryTable _ catches body =>
+    let a1 := catches.foldl (init := acc) fun a c =>
+      if c.targetLocals.size >= 2 then a.push (c.targetLocals.map (·.2)) else a
+    body.foldl (init := a1) fun a st => collectMultiResultSigs st a
+  | _ => acc
+
+/-- Check whether any statement in `ss` contains a `rethrow` targeting `fid`. -/
+private partial def stmtsHasRethrow (fid : Nat) (ss : Array ASStmt) : Bool :=
+  ss.any fun s =>
+    match s with
+    | .rethrow tfid => tfid == fid
+    | .block _ b | .loop _ b | .tryTable _ _ b => stmtsHasRethrow fid b
+    | .ifElse _ _ t e => stmtsHasRethrow fid t || stmtsHasRethrow fid e
+    | .tryLegacy _ _ b cs _ =>
+      stmtsHasRethrow fid b || cs.any (fun (_, _, cb) => stmtsHasRethrow fid cb)
+    | _ => false
+
+/-- Rewrite `.rethrow fid` inside a hoisted typed `catch $tag` arm into `.throwStmt tag cLocs`. -/
+private partial def rewriteRethrow (fid tagIdx : Nat) (cLocs : Array (Nat × ValType))
+    (ss : Array ASStmt) : Array ASStmt :=
+  ss.map fun s =>
+    match s with
+    | .rethrow tfid => if tfid == fid then .throwStmt tagIdx cLocs else s
+    | .block f b => .block f (rewriteRethrow fid tagIdx cLocs b)
+    | .loop f b => .loop f (rewriteRethrow fid tagIdx cLocs b)
+    | .ifElse f c t e =>
+      .ifElse f c (rewriteRethrow fid tagIdx cLocs t) (rewriteRethrow fid tagIdx cLocs e)
+    | .tryTable f cs b => .tryTable f cs (rewriteRethrow fid tagIdx cLocs b)
+    | .tryLegacy f cal b cs d =>
+      let b' := rewriteRethrow fid tagIdx cLocs b
+      let cs' := cs.map fun (tOpt, ls, cb) => (tOpt, ls, rewriteRethrow fid tagIdx cLocs cb)
+      .tryLegacy f cal b' cs' d
+    | _ => s
 
 /-- Resolve an explicit `targetFid` to its current Wasm de Bruijn label depth. -/
 private def resolveFrameDepth (emittedFrames : Array (Option Nat)) (targetFid : Nat) : Nat := Id.run do
@@ -751,27 +1046,112 @@ private def emitInCallIdSet (callIdxLocal : Nat) (ids : Array Nat) : Array Instr
           |>.push (.simple 0x72)
     return out
 
+/-- Emit a `try_table` with typed trampoline blocks for non-empty catch payloads. -/
+private def emitTryTableCore (blockTypeFor : Array ValType → BlockType)
+    (emittedFrames : Array (Option Nat)) (fid : Nat) (catches : Array ASTryTableCatch)
+    (emitBody : Array (Option Nat) → Array Instr) : Array Instr := Id.run do
+  let trampCatches := catches.filter fun c => !c.targetLocals.isEmpty
+  let k := trampCatches.size
+  if k == 0 then
+    let mut ttCatches : Array TryTableCatch := Array.mkEmpty catches.size
+    for c in catches do
+      let lbl := resolveFrameDepth emittedFrames c.targetFid
+      let tc : TryTableCatch := match c.kind with
+        | 0 => .catch (c.tagIdx?.getD 0) lbl
+        | 1 => .catchRef (c.tagIdx?.getD 0) lbl
+        | 2 => .catchAll lbl
+        | _ => .catchAllRef lbl
+      ttCatches := ttCatches.push tc
+    let efBody := emittedFrames.push (some fid)
+    return #[.tryTable .empty ttCatches] ++ emitBody efBody ++ #[.simple 0x0b]
+  else
+    let mut out : Array Instr := #[.block .empty] -- $done
+    let mut ef := emittedFrames.push none
+    -- Emit trampolines outermost (k-1) down to innermost (0)
+    for step in [:k] do
+      let ti := k - 1 - step
+      let c := trampCatches[ti]!
+      let bt := blockTypeFor (c.targetLocals.map (·.2))
+      out := out.push (.block bt)
+      ef := ef.push none
+    -- Map catch clauses to trampoline labels (0..k-1) or direct labels
+    let mut ttCatches : Array TryTableCatch := Array.mkEmpty catches.size
+    let mut trampIdx : Nat := 0
+    for c in catches do
+      let mut lbl : Nat := 0
+      if !c.targetLocals.isEmpty then
+        lbl := trampIdx
+        trampIdx := trampIdx + 1
+      else
+        lbl := resolveFrameDepth ef c.targetFid
+      let tc : TryTableCatch := match c.kind with
+        | 0 => .catch (c.tagIdx?.getD 0) lbl
+        | 1 => .catchRef (c.tagIdx?.getD 0) lbl
+        | 2 => .catchAll lbl
+        | _ => .catchAllRef lbl
+      ttCatches := ttCatches.push tc
+    out := out.push (.tryTable .empty ttCatches)
+    out := out ++ emitBody (ef.push (some fid))
+    out := out.push (.simple 0x0b) -- end try_table
+    out := out.push (.br k)        -- normal exit skips all trampolines -> $done
+    -- Close trampolines innermost (0) up to outermost (k-1)
+    for ti in [:k] do
+      let c := trampCatches[ti]!
+      out := out.push (.simple 0x0b) -- end trampoline ti; stack has catch payload
+      ef := ef.pop
+      for ri in (List.range c.targetLocals.size).reverse do
+        out := out.push (.localSet c.targetLocals[ri]!.1)
+      out := out.push (.br (resolveFrameDepth ef c.targetFid))
+    out := out.push (.simple 0x0b) -- end $done
+    return out
+
 /-- Emit a purely synchronous subtree directly without Asyncify guards (already inside `if (state == 0)`). -/
-private partial def emitSyncStmt (emittedFrames : Array (Option Nat)) (s : ASStmt) : Array Instr :=
+private partial def emitSyncStmt (blockTypeFor : Array ValType → BlockType)
+    (emittedFrames : Array (Option Nat)) (s : ASStmt) : Array Instr :=
   match s with
   | .atomic ins => ins
-  | .asyncCall _ _ _ => #[]
+  | .asyncCall _ callIns retLocs =>
+    let sets := (List.range retLocs.size).reverse.toArray.map fun ri => Instr.localSet retLocs[ri]!.1
+    callIns ++ sets
   | .block fid body =>
     let ef' := emittedFrames.push (some fid)
-    let inner := body.foldl (init := #[]) fun acc st => acc ++ emitSyncStmt ef' st
+    let inner := body.foldl (init := #[]) fun acc st => acc ++ emitSyncStmt blockTypeFor ef' st
     #[.block .empty] ++ inner ++ #[.simple 0x0b]
   | .loop fid body =>
     let ef' := emittedFrames.push (some fid)
-    let inner := body.foldl (init := #[]) fun acc st => acc ++ emitSyncStmt ef' st
+    let inner := body.foldl (init := #[]) fun acc st => acc ++ emitSyncStmt blockTypeFor ef' st
     #[.loop .empty] ++ inner ++ #[.simple 0x0b]
   | .ifElse fid condLoc t e =>
     let ef' := emittedFrames.push (some fid)
-    let tIns := t.foldl (init := #[]) fun acc st => acc ++ emitSyncStmt ef' st
+    let tIns := t.foldl (init := #[]) fun acc st => acc ++ emitSyncStmt blockTypeFor ef' st
     if e.isEmpty then
       #[.localGet condLoc, .«if» .empty] ++ tIns ++ #[.simple 0x0b]
     else
-      let eIns := e.foldl (init := #[]) fun acc st => acc ++ emitSyncStmt ef' st
+      let eIns := e.foldl (init := #[]) fun acc st => acc ++ emitSyncStmt blockTypeFor ef' st
       #[.localGet condLoc, .«if» .empty] ++ tIns ++ #[.simple 0x05] ++ eIns ++ #[.simple 0x0b]
+  | .tryLegacy fid _ body catches delegateFid => Id.run do
+    let efTry := emittedFrames.push (some fid)
+    let bodyIns := body.foldl (init := #[]) fun acc st => acc ++ emitSyncStmt blockTypeFor efTry st
+    match delegateFid with
+    | some dFid =>
+      let dDepth := resolveFrameDepth emittedFrames dFid
+      return #[.tryLegacy .empty] ++ bodyIns ++ #[.delegate dDepth]
+    | none =>
+      let mut out : Array Instr := #[.tryLegacy .empty] ++ bodyIns
+      for (tagOpt, cLocs, cBody) in catches do
+        out := out.push (match tagOpt with | some t => .catchLegacy t | none => .simple 0x19)
+        for ri in (List.range cLocs.size).reverse do
+          out := out.push (.localSet cLocs[ri]!.1)
+        out := out ++ cBody.foldl (init := #[]) fun acc st => acc ++ emitSyncStmt blockTypeFor efTry st
+      return out.push (.simple 0x0b)
+  | .tryTable fid catches body =>
+    emitTryTableCore blockTypeFor emittedFrames fid catches fun efBody =>
+      body.foldl (init := #[]) fun acc st => acc ++ emitSyncStmt blockTypeFor efBody st
+  | .throwStmt tagIdx argLocals =>
+    let args := argLocals.map fun (l, _) => Instr.localGet l
+    args.push (.throw tagIdx)
+  | .throwRef exnLocal => #[.localGet exnLocal, .simple 0x0a]
+  | .rethrow targetFid => #[.rethrow (resolveFrameDepth emittedFrames targetFid)]
   | .br targetFid => #[.br (resolveFrameDepth emittedFrames targetFid)]
   | .brIf condLoc targetFid => #[.localGet condLoc, .brIf (resolveFrameDepth emittedFrames targetFid)]
   | .brTable idxLoc tgts defFid =>
@@ -786,6 +1166,7 @@ private structure EmitCtx where
   callIdxLocal   : Nat
   unwindFid      : Nat
   retTmpFor      : ValType → Nat
+  blockTypeFor   : Array ValType → BlockType
 
 /-- Emit an array of statements, coalescing consecutive non-async statements into a single `if (state == 0)` block! -/
 private partial def emitAsyncStmts (ctx : EmitCtx) (emittedFrames : Array (Option Nat))
@@ -802,7 +1183,7 @@ private partial def emitAsyncStmts (ctx : EmitCtx) (emittedFrames : Array (Optio
       let efGuard := emittedFrames.push none
       let mut inner : Array Instr := #[]
       for s in syncRun do
-        inner := inner ++ emitSyncStmt efGuard s
+        inner := inner ++ emitSyncStmt ctx.blockTypeFor efGuard s
       if !inner.isEmpty then
         out := out ++ #[.globalGet ctx.stateGlobalIdx, .simple 0x45, .«if» .empty] ++ inner ++ #[.simple 0x0b]
     else
@@ -889,6 +1270,88 @@ private partial def emitAsyncStmts (ctx : EmitCtx) (emittedFrames : Array (Optio
           out := out ++ #[.simple 0x05] ++ emitAsyncStmts ctx efIf elseBody
         out := out ++ #[.simple 0x0b, .simple 0x0b]
 
+      | .tryTable fid catches body =>
+        let ids := stmtsCallIds body
+        let efGuard := emittedFrames.push none
+        out := out ++
+          #[.globalGet ctx.stateGlobalIdx, .simple 0x45] ++
+          emitInCallIdSet ctx.callIdxLocal ids ++
+          #[.simple 0x72, .«if» .empty] ++
+          emitTryTableCore ctx.blockTypeFor efGuard fid catches (fun efBody =>
+            emitAsyncStmts ctx efBody body) ++
+          #[.simple 0x0b]
+
+      | .tryLegacy fid caughtArmLocal body catches delegateFid =>
+        let bodyIds := stmtsCallIds body
+        let catchesIds := catches.foldl (init := #[]) fun acc (_, _, cb) => acc ++ stmtsCallIds cb
+        let allIds := bodyIds ++ catchesIds
+        let efGuard := emittedFrames.push none
+        out := out ++
+          #[.globalGet ctx.stateGlobalIdx, .simple 0x45] ++
+          emitInCallIdSet ctx.callIdxLocal allIds ++
+          #[.simple 0x72, .«if» .empty]
+        match delegateFid with
+        | some dFid =>
+          let dDepth := resolveFrameDepth efGuard dFid
+          let efTry := efGuard.push (some fid)
+          out := out ++ #[.tryLegacy .empty] ++ emitAsyncStmts ctx efTry body ++ #[.delegate dDepth, .simple 0x0b]
+        | none =>
+          -- Only untyped `catch_all` arms with `rethrow fid` cannot be rewritten to `throw $tag`
+          let hasUntypedCatchRethrow := catches.any fun (tagOpt, _, cb) =>
+            tagOpt.isNone && stmtsHasRethrow fid cb
+          if catchesIds.isEmpty || hasUntypedCatchRethrow then
+            -- Inline catch arms directly inside `try ... catch ... end`
+            let efTry := efGuard.push (some fid)
+            out := out ++ #[.tryLegacy .empty] ++ emitAsyncStmts ctx efTry body
+            for (tagOpt, cLocs, cBody) in catches do
+              out := out.push (match tagOpt with | some t => .catchLegacy t | none => .simple 0x19)
+              for ri in (List.range cLocs.size).reverse do
+                out := out.push (.localSet cLocs[ri]!.1)
+              out := out ++ cBody.foldl (init := #[]) fun acc st => acc ++ emitSyncStmt ctx.blockTypeFor efTry st
+            out := out ++ #[.simple 0x0b, .simple 0x0b]
+          else
+            -- Hoist catch arms outside `try` using `caughtArmLocal` so Asyncify can unwind/rewind inside catch bodies!
+            -- Any `rethrow fid` inside a typed `catch $tag` arm is rewritten to `throw $tag (cLocs)`.
+            let efOuterBlk := efGuard.push (some fid)
+            out := out.push (.block .empty)
+            -- Run try body when state == 0 || callIdxLocal ∈ bodyIds
+            out := out ++
+              #[.globalGet ctx.stateGlobalIdx, .simple 0x45] ++
+              emitInCallIdSet ctx.callIdxLocal bodyIds ++
+              #[.simple 0x72, .«if» .empty,
+                .globalGet ctx.stateGlobalIdx, .simple 0x45, .«if» .empty,
+                  .i32Const 0, .localSet caughtArmLocal,
+                .simple 0x0b]
+            let efTryIf := efOuterBlk.push none
+            let efTry := efTryIf.push none -- `br fid` inside try breaks outer block `efOuterBlk`
+            out := out ++ #[.tryLegacy .empty] ++ emitAsyncStmts ctx efTry body
+            for ci in [:catches.size] do
+              let (tagOpt, cLocs, _) := catches[ci]!
+              out := out.push (match tagOpt with | some t => .catchLegacy t | none => .simple 0x19)
+              for ri in (List.range cLocs.size).reverse do
+                out := out.push (.localSet cLocs[ri]!.1)
+              out := out ++ #[.i32Const ((ci + 1) : Int), .localSet caughtArmLocal]
+            out := out ++ #[.simple 0x0b, .simple 0x0b] -- end try, end body-guard if
+            -- Dispatch each catch arm outside `try`
+            for ci in [:catches.size] do
+              let (tagOpt, cLocs, cBody0) := catches[ci]!
+              let cBody := match tagOpt with
+                | some t => rewriteRethrow fid t cLocs cBody0
+                | none => cBody0
+              let armIds := stmtsCallIds cBody
+              let condArm : Array Instr :=
+                #[.globalGet ctx.stateGlobalIdx, .simple 0x45,
+                  .localGet caughtArmLocal, .i32Const ((ci + 1) : Int), .simple 0x46,
+                  .simple 0x71] ++
+                (if armIds.isEmpty then #[]
+                 else
+                   #[.globalGet ctx.stateGlobalIdx, .i32Const 2, .simple 0x46] ++
+                   emitInCallIdSet ctx.callIdxLocal armIds ++
+                   #[.simple 0x71, .simple 0x72])
+              let efArmIf := efOuterBlk.push none
+              out := out ++ condArm ++ #[.«if» .empty] ++ emitAsyncStmts ctx efArmIf cBody ++ #[.simple 0x0b]
+            out := out ++ #[.simple 0x0b, .simple 0x0b] -- end outer block, end outer guard if
+
       | _ => pure ()
   return out
 
@@ -898,6 +1361,10 @@ private def emitDummyConst : ValType → Instr
   | .f32 => .f32Const 0
   | .f64 => .f64Const 0
   | .v128 => .simdBytes16 12 (ByteArray.mk (Array.replicate 16 0))
+  | .funcref => .refNull (-16)
+  | .externref => .refNull (-17)
+  | .exnref => .refNull (-23)
+  | .ref _ ht => .refNull ht
   | _ => .i32Const 0
 
 private def emitLoadLocal (savePtrLocal : Nat) (off : Nat) (vt : ValType) (dstLocal : Nat) : Array Instr :=
@@ -938,7 +1405,8 @@ private def packLocalDecls (extraTypes : Array ValType) : Array LocalDecl := Id.
 /--
 Full-CFG Pure Lean `--asyncify` pass (complete Binaryen replacement).
 Supports arbitrary nested `block`/`loop`/`if`-`else`/`br`/`br_if`/`br_table`,
-live operand stack values across async calls, `call_indirect`, recursion, and
+Wasm Exception Handling (`try`/`catch`/`catch_all`/`delegate`/`try_table`/`throw`/`throw_ref`/`rethrow`),
+reference-typed locals, live operand stack values across async calls, `call_indirect`, recursion, and
 `ASYNCIFY_IMPORTS` / `ASYNCIFY_ADD` / `ASYNCIFY_REMOVE` / `ASYNCIFY_ONLY`.
 -/
 def applyFullAsyncifyPass (m : WasmModule)
@@ -1099,6 +1567,21 @@ def applyFullAsyncifyPass (m : WasmModule)
       | continue
     if totalAsyncCalls == 0 then continue
 
+    -- Pre-intern any multi-value `try_table` catch trampoline block types into `mod`
+    let multiSigs := stmts.foldl (init := #[]) fun acc st => collectMultiResultSigs st acc
+    let mut multiSigMap : Std.HashMap (Array ValType) Nat := {}
+    for sig in multiSigs do
+      if !multiSigMap.contains sig then
+        let (mod', tidx) := mod.internFuncType { params := #[], results := sig }
+        mod := mod'
+        multiSigMap := multiSigMap.insert sig tidx
+    let blockTypeFor (ts : Array ValType) : BlockType :=
+      if ts.isEmpty then .empty
+      else if ts.size == 1 then .valType ts[0]!
+      else match multiSigMap.get? ts with
+        | some tidx => .typeIdx tidx
+        | none => .empty
+
     -- Allocate Asyncify bookkeeping locals:
     -- `callIdxLocal` (i32), `savePtrLocal` (ptrT), plus 1 return-scratch local per needed type
     let numSavedLocals := flatLocalTypes.size
@@ -1108,30 +1591,31 @@ def applyFullAsyncifyPass (m : WasmModule)
     let retTmpI64 := numSavedLocals + 3
     let retTmpF32 := numSavedLocals + 4
     let retTmpF64 := numSavedLocals + 5
-    let retTmpV128 := numSavedLocals + 6
-    let hasV128 := flatLocalTypes.any (· == .v128)
     let mut finalLocalTypes := flatLocalTypes
       |>.push .i32 |>.push ptrT
       |>.push .i32 |>.push .i64 |>.push .f32 |>.push .f64
-    if hasV128 then
-      finalLocalTypes := finalLocalTypes.push .v128
+    let mut extraTmpMap : Std.HashMap ValType Nat := {}
+    for extraVt in #[ValType.v128, ValType.funcref, ValType.externref, ValType.exnref] do
+      if flatLocalTypes.any (· == extraVt) then
+        extraTmpMap := extraTmpMap.insert extraVt finalLocalTypes.size
+        finalLocalTypes := finalLocalTypes.push extraVt
 
     let retTmpFor : ValType → Nat
       | .i32 => retTmpI32
       | .i64 => retTmpI64
       | .f32 => retTmpF32
       | .f64 => retTmpF64
-      | .v128 => if hasV128 then retTmpV128 else retTmpI32
-      | _ => retTmpI32
+      | vt => (extraTmpMap.get? vt).getD retTmpI32
 
-    -- Compute compact frame layout: `[callIdxLocal (4B) | local_0 | local_1 | ...]`
+    -- Compute compact frame layout: `[callIdxLocal (4B) | storable locals...]`
+    -- Reference-type locals (exnref/funcref/externref) cannot live in linear memory and are skipped.
     let mut frameSize : Nat := 4
     let mut localOffsets : Array (Nat × ValType × Nat) := Array.mkEmpty numSavedLocals
     for li in [:numSavedLocals] do
       let vt := flatLocalTypes[li]!
-      let sz := (valTypeByteSize vt).getD 4
-      localOffsets := localOffsets.push (li, vt, frameSize)
-      frameSize := frameSize + sz
+      if let some sz := valTypeByteSize vt then
+        localOffsets := localOffsets.push (li, vt, frameSize)
+        frameSize := frameSize + sz
 
     let loadPtrOp : Instr := if memIs64 then .memOp 0x29 { align := 0, offset := 0 } else .memOp 0x28 { align := 0, offset := 0 }
     let loadEndOp : Instr := if memIs64 then .memOp 0x29 { align := 0, offset := 8 } else .memOp 0x28 { align := 0, offset := 4 }
@@ -1141,7 +1625,7 @@ def applyFullAsyncifyPass (m : WasmModule)
     let ptrGtUOp : Instr := if memIs64 then .simple 0x56 else .simple 0x4b
     let frameSizeConst : Instr := if memIs64 then .i64Const (frameSize : Int) else .i32Const (frameSize : Int)
 
-    -- Prologue: if rewinding (`state == 2`), pop & restore `(callIdxLocal, locals[0..numSavedLocals-1])`
+    -- Prologue: if rewinding (`state == 2`), pop & restore `(callIdxLocal, storable locals)`
     let mut prologue : Array Instr := #[
       .globalGet stateGlobalIdx, .i32Const 2, .simple 0x46,
       .«if» .empty,
@@ -1160,6 +1644,7 @@ def applyFullAsyncifyPass (m : WasmModule)
       callIdxLocal := callIdxLocal
       unwindFid := unwindFid
       retTmpFor := retTmpFor
+      blockTypeFor := blockTypeFor
     }
     let initFrames : Array (Option Nat) := #[some unwindFid, some 0]
     let loweredBody := emitAsyncStmts ctx initFrames stmts
@@ -1169,7 +1654,7 @@ def applyFullAsyncifyPass (m : WasmModule)
       normalRet := normalRet.push (.localGet rl)
     normalRet := normalRet.push (.simple 0x0f) -- return
 
-    -- Unwind epilogue: save `(callIdxLocal, locals[0..numSavedLocals-1])`, advance `curPtr`, check `endPtr`, return dummy
+    -- Unwind epilogue: save `(callIdxLocal, storable locals)`, advance `curPtr`, check `endPtr`, return dummy
     let mut epilogue : Array Instr := #[
       .globalGet dataGlobalIdx, loadPtrOp, .localTee savePtrLocal,
       .localGet callIdxLocal, .memOp 0x36 { align := 0, offset := 0 }

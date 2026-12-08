@@ -829,6 +829,67 @@ def testCompanionTools (r : TestRunner) : IO Unit := do
   let w2jStr := Wasm.compileWasm2Js simdW2jMod
   r.check "Wasm2Js emits passive data table" (strContainsSubstr w2jStr "__passiveData")
   r.check "Wasm2Js scalarizes SIMD v128 splat/extract" (strContainsSubstr w2jStr "new Int32Array")
+  r.check "Wasm2Js emits complete SIMD shift/loadLane helpers"
+    (strContainsSubstr w2jStr "__v128Shift" && strContainsSubstr w2jStr "__v128LoadLane")
+
+  -- 7d2. Wasm2Js Memory64 + Wasm EH lowering unit test
+  let w2jEhM64Mod : Wasm.WasmModule := {
+    types := #[{ params := #[.i32], results := #[] }, { params := #[.i64], results := #[.i32] }]
+    memories := #[{ flags := Wasm.limitsIs64, initial := 1 }]
+    tags := #[{ attr := 0, typeIdx := 0 }]
+    funcTypes := #[1]
+    codes := #[{
+      locals := #[]
+      instrs := #[
+        .block (.valType .i32),
+          .tryTable .empty #[.catch 0 0],
+            .localGet 0, .memOp 0x28 { align := 2, offset := 0 }, .throw 0,
+          .simple 0x0b,
+          .i32Const 0,
+        .simple 0x0b,
+        .simple 0x0b
+      ]
+    }]
+    exports := #[{ name := "eh_load64", kind := .func, index := 0 }]
+  }
+  let w2jEhM64Js := Wasm.compileWasm2Js w2jEhM64Mod
+  r.check "Wasm2Js Memory64 coerces BigInt addresses via Number(...)" (strContainsSubstr w2jEhM64Js "Number(")
+  r.check "Wasm2Js try_table lowers to JS try/catch with __wasmTag check"
+    (strContainsSubstr w2jEhM64Js "try {" && strContainsSubstr w2jEhM64Js "__wasmTag === 0")
+
+  -- 7d3. Asyncify Wasm EH (try_table + exnref + tryLegacy) unit test
+  let asyncEhMod : Wasm.WasmModule := {
+    types := #[
+      { params := #[], results := #[] },
+      { params := #[.i32], results := #[] },
+      { params := #[], results := #[.i32] }
+    ]
+    imports := #[{ module := "env", field := "sleep", desc := .func 0 }]
+    memories := #[{ flags := 0, initial := 1 }]
+    tags := #[{ attr := 0, typeIdx := 1 }]
+    funcTypes := #[2]
+    codes := #[{
+      locals := #[]
+      instrs := #[
+        .block (.valType .i32),
+          .tryTable .empty #[.catch 0 0],
+            .call 0,
+            .i32Const 42, .throw 0,
+          .simple 0x0b,
+          .i32Const 0,
+        .simple 0x0b,
+        .simple 0x0b
+      ]
+    }]
+    exports := #[{ name := "run", kind := .func, index := 1 }]
+  }
+  let asyncEhOut := Wasm.applyFullAsyncifyPass asyncEhMod #["env.sleep"] #[] #[] #[] true
+  r.check "Asyncify Wasm EH exports asyncify_start_unwind" ((asyncEhOut.getExport? "asyncify_start_unwind").isSome)
+  let asyncEhBody := asyncEhOut.codes[0]!.instrs
+  r.check "Asyncify preserves try_table inside async function"
+    (asyncEhBody.any fun ins => match ins with | .tryTable .. => true | _ => false)
+  r.check "Asyncify instruments async call inside try_table"
+    (asyncEhBody.size > asyncEhMod.codes[0]!.instrs.size)
 
   -- 7e. All 26 official Emscripten port recipes & reverse-topo dependency ordering
   r.checkEq "allOfficialPorts count is 26" allOfficialPorts.size 26

@@ -1791,6 +1791,126 @@ else
   fail "QED64 wasm64 compile" "$(tail -n 10 "$T11/qed64.log" | tr '\n' ' ')"
 fi
 
+# 11h. Phase G2: Asyncify Wasm EH (modern try_table & legacy try/catch), Wasm2Js (SIMD/EH/Memory64), Live SPLIT_MODULE
+cat > "$T11/g2_async_eh.cpp" <<'EOF'
+#include <cstdio>
+#include <stdexcept>
+#include <emscripten.h>
+__attribute__((noinline)) void sleep_then_throw(int x) {
+  emscripten_sleep(5);
+  if (x > 0) throw std::runtime_error("after-sleep");
+}
+int main() {
+  int stage = 0;
+  try {
+    stage = 1;
+    sleep_then_throw(42);
+    stage = 99;
+  } catch (const std::runtime_error& e) {
+    emscripten_sleep(5);
+    stage = 2;
+    printf("ASYNC_EH=%s,stage=%d\n", e.what(), stage);
+  }
+  return 0;
+}
+EOF
+if "$BIN/em++" -O1 -fwasm-exceptions -sWASM_LEGACY_EXCEPTIONS=0 -sASYNCIFY=1 "$T11/g2_async_eh.cpp" -o "$T11/g2_async_eh_mod.js" >"$T11/g2_aeh_mod.log" 2>&1; then
+  check_eq "G2 ASYNCIFY=1 + modern exnref try_table Wasm EH" "$("$NODE_BIN" "$T11/g2_async_eh_mod.js" 2>&1)" "ASYNC_EH=after-sleep,stage=2"
+else
+  fail "G2 ASYNCIFY=1 + modern Wasm EH compile" "$(tail -n 6 "$T11/g2_aeh_mod.log" | tr '\n' ' ')"
+fi
+if "$BIN/em++" -O1 -fwasm-exceptions -sWASM_LEGACY_EXCEPTIONS=1 -sASYNCIFY=1 "$T11/g2_async_eh.cpp" -o "$T11/g2_async_eh_leg.js" >"$T11/g2_aeh_leg.log" 2>&1; then
+  check_eq "G2 ASYNCIFY=1 + legacy try/catch Wasm EH" "$("$NODE_BIN" "$T11/g2_async_eh_leg.js" 2>&1)" "ASYNC_EH=after-sleep,stage=2"
+else
+  fail "G2 ASYNCIFY=1 + legacy Wasm EH compile" "$(tail -n 6 "$T11/g2_aeh_leg.log" | tr '\n' ' ')"
+fi
+
+cat > "$T11/g2_w2j_simd.c" <<'EOF'
+#include <stdio.h>
+#include <wasm_simd128.h>
+__attribute__((noinline)) int simd_work(int a, int b) {
+  v128_t va = wasm_i32x4_make(a, a+1, a+2, a+3);
+  v128_t vb = wasm_i32x4_make(b, b*2, b*3, b*4);
+  v128_t vc = wasm_i32x4_add(va, vb);
+  v128_t vd = wasm_i32x4_shl(vc, 1);
+  v128_t cmp = wasm_i32x4_gt(vd, wasm_i32x4_splat(10));
+  int bm = wasm_i32x4_bitmask(cmp);
+  v128_t fa = wasm_f32x4_make(1.5f, 2.5f, 3.5f, 4.5f);
+  v128_t fb = wasm_f32x4_mul(fa, wasm_f32x4_splat(2.0f));
+  int fsum = (int)(wasm_f32x4_extract_lane(fb, 0) + wasm_f32x4_extract_lane(fb, 3));
+  return wasm_i32x4_extract_lane(vd, 2) + bm * 100 + fsum * 1000;
+}
+int main(void) { printf("W2J_SIMD=%d\n", simd_work(3, 4)); return 0; }
+EOF
+if "$BIN/emcc" -O1 -msimd128 -sWASM=0 "$T11/g2_w2j_simd.c" -o "$T11/g2_w2j_simd.js" >"$T11/g2_w2j_simd.log" 2>&1; then
+  check_eq "G2 Wasm2Js + SIMD128 (i32x4/shl/gt/bitmask/f32x4)" "$("$NODE_BIN" "$T11/g2_w2j_simd.js" 2>&1)" "W2J_SIMD=13534"
+else
+  fail "G2 Wasm2Js + SIMD128 compile" "$(tail -n 6 "$T11/g2_w2j_simd.log" | tr '\n' ' ')"
+fi
+
+cat > "$T11/g2_w2j_eh.cpp" <<'EOF'
+#include <cstdio>
+#include <stdexcept>
+__attribute__((noinline)) void boom(int x) { if (x == 7) throw std::runtime_error("w2j-boom"); }
+int main() {
+  try { boom(7); } catch (const std::runtime_error& e) { printf("W2J_EH=%s\n", e.what()); }
+  return 0;
+}
+EOF
+if "$BIN/em++" -O1 -fwasm-exceptions -sWASM_LEGACY_EXCEPTIONS=0 -sWASM=0 "$T11/g2_w2j_eh.cpp" -o "$T11/g2_w2j_eh.js" >"$T11/g2_w2j_eh.log" 2>&1; then
+  check_eq "G2 Wasm2Js + modern try_table Wasm EH" "$("$NODE_BIN" "$T11/g2_w2j_eh.js" 2>&1)" "W2J_EH=w2j-boom"
+else
+  fail "G2 Wasm2Js + modern Wasm EH compile" "$(tail -n 6 "$T11/g2_w2j_eh.log" | tr '\n' ' ')"
+fi
+if "$BIN/em++" -O1 -fwasm-exceptions -sWASM_LEGACY_EXCEPTIONS=1 -sWASM=0 "$T11/g2_w2j_eh.cpp" -o "$T11/g2_w2j_eh_leg.js" >"$T11/g2_w2j_eh_leg.log" 2>&1; then
+  check_eq "G2 Wasm2Js + legacy try/catch Wasm EH" "$("$NODE_BIN" "$T11/g2_w2j_eh_leg.js" 2>&1)" "W2J_EH=w2j-boom"
+else
+  fail "G2 Wasm2Js + legacy Wasm EH compile" "$(tail -n 6 "$T11/g2_w2j_eh_leg.log" | tr '\n' ' ')"
+fi
+
+cat > "$T11/g2_w2j_m64.c" <<'EOF'
+#include <stdio.h>
+#include <stdlib.h>
+int main(void) {
+  int *p = (int*)malloc(4 * sizeof(int));
+  for (int i = 0; i < 4; i++) p[i] = (i + 1) * 10;
+  printf("W2J_M64=bits:%zu,sum:%d\n", sizeof(void*) * 8, p[0]+p[1]+p[2]+p[3]);
+  free(p);
+  return 0;
+}
+EOF
+if "$BIN/emcc" -O1 -sMEMORY64=1 -sWASM=0 "$T11/g2_w2j_m64.c" -o "$T11/g2_w2j_m64.js" >"$T11/g2_w2j_m64.log" 2>&1; then
+  check_eq "G2 Wasm2Js + MEMORY64=1 BigInt pointers" "$("$NODE_BIN" "$T11/g2_w2j_m64.js" 2>&1)" "W2J_M64=bits:64,sum:100"
+else
+  fail "G2 Wasm2Js + MEMORY64=1 compile" "$(tail -n 6 "$T11/g2_w2j_m64.log" | tr '\n' ' ')"
+fi
+
+cat > "$T11/g2_split.c" <<'EOF'
+#include <emscripten.h>
+static int g_factor = 7;
+EMSCRIPTEN_KEEPALIVE int deferred_compute(int x) { return x * g_factor + 3; }
+EMSCRIPTEN_KEEPALIVE int entry_call(int x) { return deferred_compute(x) + 1; }
+EOF
+if "$BIN/emcc" -O1 -g "$T11/g2_split.c" --no-entry -sSTANDALONE_WASM=1 -sEXPORTED_FUNCTIONS=_entry_call,_deferred_compute -o "$T11/g2_split.wasm" >"$T11/g2_split.log" 2>&1 \
+    && echo '{"deferred_chunk": ["deferred_compute"]}' > "$T11/g2_manifest.json" \
+    && "$BIN/empath-split" "$T11/g2_split.wasm" "$T11/g2_manifest.json" -o "$T11/g2_primary.wasm" >>"$T11/g2_split.log" 2>&1; then
+  run_check "G2 SPLIT_MODULE primary passes wasm-validate" "$WASM_VALIDATE" "$T11/g2_primary.wasm"
+  run_check "G2 SPLIT_MODULE deferred chunk passes wasm-validate" "$WASM_VALIDATE" "$T11/deferred_chunk.wasm"
+  SPLIT_OUT="$("$NODE_BIN" -e "
+    const fs = require('fs');
+    (async () => {
+      const { instance: prim } = await WebAssembly.instantiate(fs.readFileSync('$T11/g2_primary.wasm'), {
+        wasi_snapshot_preview1: { proc_exit(){}, fd_write(){return 0;}, fd_close(){return 0;}, fd_seek(){return 0;} }
+      });
+      const { instance: sec } = await WebAssembly.instantiate(fs.readFileSync('$T11/deferred_chunk.wasm'), { primary: prim.exports });
+      console.log('SPLIT_LIVE=' + prim.exports.entry_call(5) + ',direct=' + sec.exports.deferred_compute(5));
+    })();
+  " 2>&1)"
+  check_eq "G2 SPLIT_MODULE deferred chunk hot-patches primary table at runtime" "$SPLIT_OUT" "SPLIT_LIVE=39,direct=38"
+else
+  fail "G2 SPLIT_MODULE / empath-split" "$(tail -n 6 "$T11/g2_split.log" | tr '\n' ' ')"
+fi
+
 echo ""
 echo "=================================================================="
 echo "E2E SUMMARY: $PASS passed, $FAIL failed"

@@ -211,10 +211,11 @@ def phaseLinkerSetup (s : SettingsManager) (fm : FeatureMatrix) (opts : EmccOpti
   -- Auto-enable features from browser/Node minimum version matrix
   cur := fm.autoEnableFeatures cur
 
-  -- WASM=0 (Wasm2Js) sets WASM2JS=1 and disables WASM_BIGINT
+  -- WASM=0 (Wasm2Js) sets WASM2JS=1 and disables WASM_BIGINT (except MEMORY64=1 which requires BigInt pointers)
   if !cur.getBool "WASM" then
     cur := cur.setRaw "WASM2JS" (.int 1)
-    cur := cur.setRaw "WASM_BIGINT" (.int 0)
+    if cur.getInt "MEMORY64" != 1 then
+      cur := cur.setRaw "WASM_BIGINT" (.int 0)
     cur := cur.setRaw "IMPORTED_MEMORY" (.int 0)
 
   -- SUPPORT_BIG_ENDIAN pulls in liblittle_endian_heap.js helpers (`tools/link.py:1348-1380`)

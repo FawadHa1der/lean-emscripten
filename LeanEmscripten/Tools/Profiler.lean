@@ -103,23 +103,28 @@ def runEmpathSplit (cfg : Config) (args : Array String) : IO UInt32 := do
   let nameSec := Wasm.parseNameSection m
   let numImp := m.numImportedFuncs
 
-  -- Map each defined function to its source file via DWARF offset overlap
+  -- Map each defined function to its source file via DWARF offset overlap, plus collect all function/export names
   let mut funcSource : Std.HashMap String String := {}
+  let mut allDefNames : Array String := #[]
   for idx in [:m.codes.size] do
     let body := m.codes[idx]!
-    let fnName := nameSec.funcNames.getD (numImp + idx) s!"func_{numImp + idx}"
+    let fIdx := numImp + idx
+    let fnName := nameSec.funcNames.getD fIdx
+      ((m.exports.find? fun e => e.kind == .func && e.index == fIdx).map (·.name) |>.getD s!"func_{fIdx}")
+    allDefNames := allDefNames.push fnName
     if let some ent := entries.find? fun e => e.address >= body.rawOffset && e.address < body.rawOffset + body.rawSize then
       funcSource := funcSource.insert fnName ent.file
 
-  -- Build split groups from manifest JSON `{ "module_name": ["path_prefix", ...] }`
+  -- Build split groups from manifest JSON `{ "module_name": ["path_or_fn_pattern", ...] }`
   let mut groups : Array (String × Array String) := #[]
   if let .obj kvs := manJson then
     for (modName, val) in kvs.toList do
       if let .arr patterns := val then
         let pats := patterns.filterMap fun p => match p with | .str s => some s | _ => none
         let mut fns : Array String := #[]
-        for (fnName, srcFile) in funcSource.toList do
-          if pats.any (fun p => strContainsSubstr srcFile p) then
+        for fnName in allDefNames do
+          let srcFile := funcSource.getD fnName ""
+          if pats.any (fun p => (!srcFile.isEmpty && strContainsSubstr srcFile p) || fnName == p) then
             fns := fns.push fnName
         groups := groups.push (modName, fns)
 
