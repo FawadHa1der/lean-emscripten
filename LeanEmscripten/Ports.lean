@@ -398,10 +398,74 @@ def allOfficialPorts : Array PortSpec := #[
     pkgConfigName := "sqlite3", pkgConfigVersion := "3.39.0", pkgConfigFlags := "-sUSE_SQLITE3" },
 
   { name := "cocos2d", description := "Cocos2d-x game engine",
-    deps := #["libpng", "libjpeg", "zlib", "freetype"], libName := "libcocos2d.a" },
+    url := "https://github.com/emscripten-ports/Cocos2d/archive/version_3_5.zip",
+    sha512 := "78d2a4e3c5ce3c2b22ddfb81d935e2cb07c213e341eb3b38831a9ebc97b299bdc70941812f8dc71f29de0fedea47b1077cb637961db9a4614b49703b7e30f79f",
+    subdir := "Cocos2d-version_3_5",
+    deps := #["libpng", "zlib"], libName := "libcocos2d.a", cflags := #["-sUSE_COCOS2D=3"],
+    headerSrcSubdir := "cocos2dx/include", headerInstallTarget := "cocos2d",
+    srcSubdir := "cocos2dx",
+    extraIncludeSubdirs := #[
+      "cocos2dx", "cocos2dx/include", "cocos2dx/kazmath/include",
+      "cocos2dx/platform/emscripten", "cocos2dx/platform/third_party/emscripten",
+      "external/chipmunk/include/chipmunk"
+    ],
+    sysrootIncludeDirs := #["cocos2d"],
+    excludeDirs := #["proj.android", "proj.ios", "proj.linux", "proj.mac", "proj.win32", "proj.marmalade", "proj.blackberry", "proj.tizen"],
+    buildFlags := #[
+      "-w", "-D__CC_PLATFORM_FILEUTILS_CPP__", "-DCC_ENABLE_CHIPMUNK_INTEGRATION",
+      "-DCC_KEYBOARD_SUPPORT", "-DGL_ES=1", "-DNDEBUG", "-DCP_USE_DOUBLES=0", "-std=c++14"
+    ] },
 
   { name := "emdawnwebgpu", description := "Dawn WebGPU C/C++ implementation",
-    libName := "libemdawnwebgpu.a" }
+    url := "https://github.com/google/dawn/releases/download/v20261105.214757/emdawnwebgpu_pkg-v20261105.214757.zip",
+    sha512 := "ad5cfd55ee87d4b878360a180295e368eca53677c97029e7ab40f6a1b655b41d40579f3290edc9d4ba4d48246367860c893dd475bb0a71dd78c491a0e69a364c",
+    subdir := "emdawnwebgpu_pkg",
+    optionKeys := #["cpp_bindings"],
+    libName := "libemdawnwebgpu.a", hasMtVariant := true,
+    headerSrcSubdir := "webgpu/include", headerInstallTarget := "",
+    srcSubdir := "webgpu/src",
+    extraIncludeSubdirs := #["webgpu/include", "webgpu_cpp/include"],
+    buildFlags := #["-std=c++17"] },
+
+  { name := "contrib.lua", description := "Lua embeddable scripting language (contrib)",
+    url := "https://www.lua.org/ftp/lua-5.5.0.tar.gz",
+    sha512 := "3253d2cdc929da6438095a30d66ef16a1abdbb0ada8fee238705b3b38492f14be9553640fdca6b25661e01155ba5582032e0a2ef064e4c283e85efc0a128cabe",
+    subdir := "lua-5.5.0",
+    libName := "liblua.a", hasMtVariant := true,
+    headerSrcSubdir := "src", headerInstallTarget := "",
+    srcSubdir := "src",
+    explicitSrcs := #[
+      "lapi.c", "lcode.c", "lctype.c", "ldebug.c", "ldo.c", "ldump.c", "lfunc.c", "lgc.c",
+      "llex.c", "lmem.c", "lobject.c", "lopcodes.c", "lparser.c", "lstate.c", "lstring.c",
+      "ltable.c", "ltm.c", "lundump.c", "lvm.c", "lzio.c", "lauxlib.c", "lbaselib.c",
+      "lcorolib.c", "ldblib.c", "liolib.c", "lmathlib.c", "loadlib.c", "loslib.c",
+      "lstrlib.c", "ltablib.c", "lutf8lib.c", "linit.c"
+    ],
+    pkgConfigName := "lua", pkgConfigVersion := "5.5.0", pkgConfigFlags := "--use-port=contrib.lua" },
+
+  { name := "contrib.libwebp", description := "WebP image encoder/decoder library (contrib)",
+    url := "https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-1.6.0.tar.gz",
+    sha512 := "5c159d9760efcb92749092536daada22c0a73c20926c76097a5f0448ddbf874cf761324ca97925ca5f578b30477564b2b072b47667e504673797128b31cafcbf",
+    subdir := "libwebp-1.6.0",
+    libName := "libwebp.a", hasMtVariant := true,
+    headerSrcSubdir := "src/webp", headerInstallTarget := "webp",
+    srcSubdir := "",
+    extraIncludeSubdirs := #[".", "src", "sharpyuv"],
+    excludeDirs := #["cmake", "doc", "examples", "extras", "gradle", "imageio", "infra", "m4", "man", "swig", "tests", "webp_js"],
+    pthreadFlags := #["-DWEBP_USE_THREAD"],
+    pkgConfigName := "libwebp", pkgConfigVersion := "1.6.0", pkgConfigFlags := "--use-port=contrib.libwebp" },
+
+  { name := "contrib.glfw3", description := "Emscripten C++ port of GLFW 3.5 (contrib)",
+    url := "https://github.com/pongasoft/emscripten-glfw/releases/download/v3.5.1.20261109/emscripten-glfw3-3.5.1.20261109.zip",
+    sha512 := "e4b26b5d627476fb14ea900ebc3a4050c124e1f8fd5a600a887850ceed7d9ed8dd617ac16c7d1181839a26c553d8775093996d9c747e322d84a3236a9ca22791",
+    subdir := "",
+    optionKeys := #["disableWarning", "disableJoystick", "disableMultiWindow", "useEmscriptenAsyncify"],
+    libName := "libglfw3.a", hasMtVariant := true,
+    headerSrcSubdir := "include", headerInstallTarget := "",
+    srcSubdir := "src/cpp",
+    extraIncludeSubdirs := #["include", "src/cpp"],
+    buildFlags := #["-std=c++17"],
+    pkgConfigName := "glfw3", pkgConfigVersion := "3.5.1", pkgConfigFlags := "--use-port=contrib.glfw3" }
 ]
 
 def portsByName : Std.HashMap String PortSpec := Id.run do
@@ -477,7 +541,8 @@ def getRequestedPorts (s : SettingsManager) (usePorts : Array String) : Array Po
     ("USE_REGAL", 1, "regal"),
     ("USE_BOOST_HEADERS", 1, "boost_headers"),
     ("USE_ICU", 1, "icu"),
-    ("USE_SQLITE3", 1, "sqlite3")
+    ("USE_SQLITE3", 1, "sqlite3"),
+    ("USE_COCOS2D", 3, "cocos2d")
   ]
   for (sk, expected, pName) in settingPortMap do
     if s.getInt sk == expected then
@@ -494,8 +559,53 @@ def lookupPortSpec (nm : String) (localPorts : Std.HashMap String System.FilePat
       some { name := nm, description := s!"local port ({nm})", libName := s!"lib{nm}.a" }
     else none
 
+/-- Resolve active `formats` option list for `sdl2_image` or `sdl2_mixer` (combining `--use-port` options & settings). -/
+def effectivePortFormats (s : SettingsManager) (specName : String)
+    (reqOpt : Option PortRequest := none) : Array String := Id.run do
+  let mut fmts : Std.HashSet String := {}
+  if let some req := reqOpt then
+    if let some raw := req.options.get? "formats" then
+      for item in raw.splitOn "," do
+        let f := (strTrim item).toLower
+        if !f.isEmpty then fmts := fmts.insert f
+  if specName == "sdl2_image" then
+    for item in s.getList "SDL2_IMAGE_FORMATS" do
+      let f := (strTrim item).toLower
+      if !f.isEmpty then fmts := fmts.insert f
+  else if specName == "sdl2_mixer" then
+    for item in s.getList "SDL2_MIXER_FORMATS" do
+      let f := (strTrim item).toLower
+      if !f.isEmpty then fmts := fmts.insert f
+  return fmts.toList.toArray.qsort (· < ·)
+
+/-- Compute effective dependencies for a port, honoring dynamic `formats=` options when provided. -/
+def effectivePortDeps (sOpt : Option SettingsManager) (spec : PortSpec)
+    (reqOpt : Option PortRequest := none) : Array String :=
+  match sOpt with
+  | none => spec.deps
+  | some s =>
+    if spec.name == "sdl2_image" then
+      let fmts := effectivePortFormats s "sdl2_image" reqOpt
+      if fmts.isEmpty then spec.deps
+      else
+        let d1 := if fmts.contains "png" then #["sdl2", "libpng"] else #["sdl2"]
+        if fmts.contains "jpg" then d1.push "libjpeg" else d1
+    else if spec.name == "sdl2_mixer" then
+      let fmts := effectivePortFormats s "sdl2_mixer" reqOpt
+      if fmts.isEmpty then spec.deps
+      else Id.run do
+        let mut ds := #["sdl2"]
+        if fmts.contains "ogg" then ds := ds.push "vorbis"
+        if fmts.contains "mp3" then ds := ds.push "mpg123"
+        if fmts.contains "mod" then ds := ds.push "libmodplug"
+        return ds
+    else spec.deps
+
 /-- Topologically resolve all transitive port dependencies (dependencies before dependents). -/
-def resolvePortOrder (reqs : Array PortRequest) (localPorts : Std.HashMap String System.FilePath := {}) : Array PortSpec := Id.run do
+def resolvePortOrder (reqs : Array PortRequest) (localPorts : Std.HashMap String System.FilePath := {})
+    (sOpt : Option SettingsManager := none) : Array PortSpec := Id.run do
+  let mut reqByName : Std.HashMap String PortRequest := {}
+  for r in reqs do reqByName := reqByName.insert r.name r
   let mut visited : Std.HashSet String := {}
   let mut out : Array PortSpec := #[]
   let mut stack : Array (String × Bool) := reqs.reverse.map fun r => (r.name, false)
@@ -510,17 +620,59 @@ def resolvePortOrder (reqs : Array PortRequest) (localPorts : Std.HashMap String
       visited := visited.insert nm
       stack := stack.push (nm, true)
       if let some sp := lookupPortSpec nm localPorts then
-        for d in sp.deps.reverse do
+        let deps := effectivePortDeps sOpt sp (reqByName.get? nm)
+        for d in deps.reverse do
           if !visited.contains d then
             stack := stack.push (d, false)
   return out
 
-/-- Compute variant-aware library filename (`libSDL2-mt.a` when `PTHREADS=1`, etc.). -/
-def portEffectiveLibName (s : SettingsManager) (spec : PortSpec) : String :=
-  if spec.hasMtVariant && s.getBool "PTHREADS" && spec.libName.endsWith ".a" then
-    unsuffixed spec.libName ++ "-mt.a"
+/-- Compute variant-aware library filename (`libSDL2_image-jpg-png-mt.a`, `libSDL2_mixer-mp3-ogg.a`, etc.). -/
+def portEffectiveLibName (s : SettingsManager) (spec : PortSpec)
+    (reqOpt : Option PortRequest := none) : String := Id.run do
+  if !spec.libName.endsWith ".a" then return spec.libName
+  let mut stem := unsuffixed spec.libName
+  if spec.name == "sdl2_image" || spec.name == "sdl2_mixer" then
+    let fmts := effectivePortFormats s spec.name reqOpt
+    if !fmts.isEmpty then
+      stem := stem ++ "-" ++ ("-".intercalate fmts.toList)
+  else if spec.name == "emdawnwebgpu" then
+    if let some req := reqOpt then
+      if req.options.get? "cpp_bindings" == some "false" then
+        stem := stem ++ "-nocpp"
+  if spec.hasMtVariant && s.getBool "PTHREADS" then
+    stem := stem ++ "-mt"
+  if spec.name == "sdl2_image" && s.getStr "SUPPORT_LONGJMP" == "wasm" then
+    stem := stem ++ (if s.getBool "WASM_LEGACY_EXCEPTIONS" then "-legacysjlj" else "-wasmsjlj")
+  return stem ++ ".a"
+
+/-- Compute per-port compile flags driven by `--use-port=name:k=v` options and settings. -/
+def portOptionFlags (s : SettingsManager) (spec : PortSpec)
+    (reqOpt : Option PortRequest := none) : Array String := Id.run do
+  if spec.name == "sdl2_image" then
+    let fmts := effectivePortFormats s "sdl2_image" reqOpt
+    if fmts.isEmpty then return spec.buildFlags
+    let mut fs : Array String := #["-Wno-format-security", "-Wno-unsequenced"]
+    for f in fmts do
+      fs := fs.push s!"-DLOAD_{f.toUpper}"
+    return fs
+  else if spec.name == "sdl2_mixer" then
+    let fmts := effectivePortFormats s "sdl2_mixer" reqOpt
+    if fmts.isEmpty then return spec.buildFlags
+    let mut fs : Array String := #["-DMUSIC_WAV", "-Wno-unsequenced"]
+    if fmts.contains "ogg" then fs := fs.push "-DMUSIC_OGG"
+    if fmts.contains "mp3" then fs := fs.push "-DMUSIC_MP3_MPG123"
+    if fmts.contains "mod" then fs := fs.push "-DMUSIC_MOD_MODPLUG"
+    if fmts.contains "mid" then fs := fs.push "-DMUSIC_MID_TIMIDITY"
+    return fs
+  else if spec.name == "contrib.glfw3" then
+    let mut fs := spec.buildFlags
+    if let some req := reqOpt then
+      if req.options.get? "disableWarning" == some "true" then fs := fs.push "-DEMSCRIPTEN_GLFW3_DISABLE_WARNING"
+      if req.options.get? "disableJoystick" == some "true" then fs := fs.push "-DEMSCRIPTEN_GLFW3_DISABLE_JOYSTICK"
+      if req.options.get? "disableMultiWindow" == some "true" then fs := fs.push "-DEMSCRIPTEN_GLFW3_DISABLE_MULTI_WINDOW_SUPPORT"
+    return fs
   else
-    spec.libName
+    return spec.buildFlags
 
 /-- Resolve the unpacked source root directory inside `<cache>/ports/<name>` (respecting `spec.subdir`). -/
 private def resolvePortSourceDir (baseDir : System.FilePath) (spec : PortSpec) : IO System.FilePath := do
@@ -631,20 +783,33 @@ def installPortHeaders (cfg : Config) (cache : Cache) (spec : PortSpec) (sourceD
         if !(← entry.path.isDir) && (nm.endsWith ".h" || nm.endsWith ".hpp") then
           copyFile entry.path (cache.getIncludeDir / nm)
     copyPortHeaders hdrSrc (cache.getIncludeDir / spec.name) true
+  -- Extra per-port header subtrees
+  if spec.name == "contrib.libwebp" then
+    let syuvSrc := sourceDir / "sharpyuv"
+    let syuvDst := cache.getIncludeDir / "webp" / "sharpyuv"
+    safeEnsureDirs syuvDst
+    for hdr in #["sharpyuv.h", "sharpyuv_csp.h"] do
+      if ← isRegularFile (syuvSrc / hdr) then
+        copyFile (syuvSrc / hdr) (syuvDst / hdr)
+  else if spec.name == "emdawnwebgpu" then
+    if ← (sourceDir / "webgpu" / "include" / "webgpu").isDir then
+      copyPortHeaders (sourceDir / "webgpu" / "include" / "webgpu") (cache.getIncludeDir / "webgpu") true
+    if ← (sourceDir / "webgpu_cpp" / "include" / "webgpu").isDir then
+      copyPortHeaders (sourceDir / "webgpu_cpp" / "include" / "webgpu") (cache.getIncludeDir / "webgpu") true
   writePortPkgConfig cache spec
 
 /--
 Build a port's static archive (`lib<port>.a`) from source using ONLY LLVM `clang`/`clang++` + `llvm-ar`
-(100% Pure Lean, zero Python!), following its exact upstream recipe.
+(100% Pure Lean, zero Python!), following its exact upstream recipe and `--use-port` options.
 -/
 def buildPort (cfg : Config) (cache : Cache) (s : SettingsManager) (opts : EmccOptions)
-    (spec : PortSpec) (force : Bool := false) : IO (Option System.FilePath) := do
+    (spec : PortSpec) (force : Bool := false) (reqOpt : Option PortRequest := none) : IO (Option System.FilePath) := do
   let sourceDir ← retrievePort cfg cache spec
   installPortHeaders cfg cache spec sourceDir
   if spec.headerOnly || spec.libName.isEmpty then
     return none
 
-  let effLib := portEffectiveLibName s spec
+  let effLib := portEffectiveLibName s spec reqOpt
   let libPath := cache.getLibName s opts effLib
   if !force && (← isRegularFile libPath) then
     return some libPath
@@ -656,6 +821,7 @@ def buildPort (cfg : Config) (cache : Cache) (s : SettingsManager) (opts : EmccO
     let hasSrc ← (sourceDir / "src").isDir
     let srcRoot :=
       if !spec.srcSubdir.isEmpty then sourceDir / spec.srcSubdir
+      else if spec.name == "contrib.libwebp" then sourceDir
       else if spec.explicitSrcs.isEmpty && hasSrc then sourceDir / "src"
       else sourceDir
 
@@ -694,7 +860,7 @@ def buildPort (cfg : Config) (cache : Cache) (s : SettingsManager) (opts : EmccO
       commonFlags := commonFlags.push ("-I" ++ (sourceDir / sub).toString)
     for sub in spec.sysrootIncludeDirs do
       commonFlags := commonFlags.push ("-I" ++ (cache.getIncludeDir / sub).toString)
-    commonFlags := commonFlags ++ spec.buildFlags
+    commonFlags := commonFlags ++ portOptionFlags s spec reqOpt
     if s.getBool "RELOCATABLE" then
       commonFlags := commonFlags ++ #["-fPIC", "-fvisibility=default"]
     if s.getBool "SHARED_MEMORY" || s.getBool "PTHREADS" then
@@ -747,7 +913,7 @@ def clearPorts (cache : Cache) : IO Unit := do
 /-- Add compile flags for all active ports (`-I<sysroot>/include/<port>`, etc.). -/
 def portsAddCflags (cache : Cache) (s : SettingsManager) (usePorts : Array String) : Array String := Id.run do
   let reqs := getRequestedPorts s usePorts
-  let ordered := resolvePortOrder reqs
+  let ordered := resolvePortOrder reqs {} (some s)
   let mut flags : Array String := #[]
   for p in ordered do
     let incDir := cache.getIncludeDir / p.name
@@ -763,7 +929,7 @@ def portsPrepareHeaders (cfg : Config) (cache : Cache) (s : SettingsManager) (us
   let reqs := getRequestedPorts s usePorts
   if reqs.isEmpty then return #[]
   let localPorts ← parseLocalPortsEnv
-  let ordered := resolvePortOrder reqs localPorts
+  let ordered := resolvePortOrder reqs localPorts (some s)
   let mut flags : Array String := #[]
   for p in ordered do
     let mut pDirOpt : Option System.FilePath := none
@@ -796,25 +962,28 @@ def portsPrepareHeaders (cfg : Config) (cache : Cache) (s : SettingsManager) (us
 def portsGetLibs (cfg : Config) (cache : Cache) (s : SettingsManager) (opts : EmccOptions) (usePorts : Array String) : IO (Array String) := do
   let reqs := getRequestedPorts s usePorts
   if reqs.isEmpty then return #[]
+  let mut reqByName : Std.HashMap String PortRequest := {}
+  for r in reqs do reqByName := reqByName.insert r.name r
   let localPorts ← parseLocalPortsEnv
-  let ordered := resolvePortOrder reqs localPorts
+  let ordered := resolvePortOrder reqs localPorts (some s)
   let mut libs : Array String := #[]
   for p in ordered do
     if !p.headerOnly && !p.libName.isEmpty then
-      let effLib := portEffectiveLibName s p
+      let reqOpt := reqByName.get? p.name
+      let effLib := portEffectiveLibName s p reqOpt
       let libPath := cache.getLibName s opts effLib
       let hasLocal := localPorts.contains p.name
       let hasCachedSrc ← (cache.rootDir / "ports" / p.name).isDir
       if ← isRegularFile libPath then
         if hasLocal then
-          if let some built ← buildPort cfg cache s opts p true then
+          if let some built ← buildPort cfg cache s opts p true reqOpt then
             libs := libs.push built.toString
           else
             libs := libs.push libPath.toString
         else
           libs := libs.push libPath.toString
       else if hasLocal || hasCachedSrc || (!cfg.skipSubprocs && !p.url.isEmpty) then
-        if let some built ← buildPort cfg cache s opts p false then
+        if let some built ← buildPort cfg cache s opts p false reqOpt then
           libs := libs.push built.toString
   -- Reverse so dependents precede their dependencies for GNU/LLD archive resolution (e.g., libpng before libz!)
   return libs.reverse
@@ -822,7 +991,7 @@ def portsGetLibs (cfg : Config) (cache : Cache) (s : SettingsManager) (opts : Em
 /-- Apply port linker setup (`JS_LIBRARIES` additions, etc.) to `SettingsManager`. -/
 def portsLinkerSetup (s : SettingsManager) (usePorts : Array String) : SettingsManager := Id.run do
   let reqs := getRequestedPorts s usePorts
-  let ordered := resolvePortOrder reqs
+  let ordered := resolvePortOrder reqs {} (some s)
   let mut cur := s
   let mut jsLibs := cur.getList "JS_LIBRARIES"
   for p in ordered do

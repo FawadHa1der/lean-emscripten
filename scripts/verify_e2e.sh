@@ -2010,6 +2010,110 @@ else
   fail "G5 WASM_WORKERS=1 compile" "$(tail -n 6 "$T11/g5_ww.log" | tr '\n' ' ')"
 fi
 
+# 11j. Phase G4: All 29 Official + Contrib Ports & Option Wiring (contrib.lua, contrib.libwebp, libjpeg, giflib, boost_headers, sdl2_image:formats=png,jpg)
+cat > "$T11/g4_lua.c" <<'EOF'
+#include <stdio.h>
+#include <lua.h>
+#include <lauxlib.h>
+#include <lualib.h>
+int main(void) {
+  lua_State *L = luaL_newstate();
+  luaL_openlibs(L);
+  luaL_dostring(L, "ans = 6 * 7");
+  lua_getglobal(L, "ans");
+  printf("PORT_LUA=%d\n", (int)lua_tointeger(L, -1));
+  lua_close(L);
+  return 0;
+}
+EOF
+if "$BIN/emcc" -O1 --use-port=contrib.lua "$T11/g4_lua.c" -o "$T11/g4_lua.js" >"$T11/g4_lua.log" 2>&1; then
+  check_eq "G4 contrib.lua (Lua 5.5.0 VM in Wasm)" "$("$NODE_BIN" "$T11/g4_lua.js" 2>&1)" "PORT_LUA=42"
+else
+  fail "G4 contrib.lua compile" "$(tail -n 6 "$T11/g4_lua.log" | tr '\n' ' ')"
+fi
+
+cat > "$T11/g4_webp.c" <<'EOF'
+#include <stdio.h>
+#include <webp/decode.h>
+int main(void) { printf("PORT_WEBP=%x\n", WebPGetDecoderVersion() >> 8); return 0; }
+EOF
+if "$BIN/emcc" -O1 --use-port=contrib.libwebp "$T11/g4_webp.c" -o "$T11/g4_webp.js" >"$T11/g4_webp.log" 2>&1; then
+  check_eq "G4 contrib.libwebp (libwebp 1.6.0 + sharpyuv)" "$("$NODE_BIN" "$T11/g4_webp.js" 2>&1)" "PORT_WEBP=106"
+else
+  fail "G4 contrib.libwebp compile" "$(tail -n 6 "$T11/g4_webp.log" | tr '\n' ' ')"
+fi
+
+cat > "$T11/g4_jpeg.c" <<'EOF'
+#include <stdio.h>
+#include <jpeglib.h>
+int main(void) {
+  struct jpeg_compress_struct cinfo;
+  struct jpeg_error_mgr jerr;
+  cinfo.err = jpeg_std_error(&jerr);
+  jpeg_create_compress(&cinfo);
+  printf("PORT_JPEG=%d\n", JPEG_LIB_VERSION);
+  jpeg_destroy_compress(&cinfo);
+  return 0;
+}
+EOF
+if "$BIN/emcc" -O1 -sUSE_LIBJPEG=1 "$T11/g4_jpeg.c" -o "$T11/g4_jpeg.js" >"$T11/g4_jpeg.log" 2>&1; then
+  check_eq "G4 official port libjpeg" "$("$NODE_BIN" "$T11/g4_jpeg.js" 2>&1)" "PORT_JPEG=90"
+else
+  fail "G4 libjpeg compile" "$(tail -n 6 "$T11/g4_jpeg.log" | tr '\n' ' ')"
+fi
+
+cat > "$T11/g4_gif.c" <<'EOF'
+#include <stdio.h>
+#include <gif_lib.h>
+int main(void) {
+  ColorMapObject *cm = GifMakeMapObject(4, NULL);
+  printf("PORT_GIF=%d\n", cm ? cm->ColorCount : -1);
+  GifFreeMapObject(cm);
+  return 0;
+}
+EOF
+if "$BIN/emcc" -O1 -sUSE_GIFLIB=1 "$T11/g4_gif.c" -o "$T11/g4_gif.js" >"$T11/g4_gif.log" 2>&1; then
+  check_eq "G4 official port giflib" "$("$NODE_BIN" "$T11/g4_gif.js" 2>&1)" "PORT_GIF=4"
+else
+  fail "G4 giflib compile" "$(tail -n 6 "$T11/g4_gif.log" | tr '\n' ' ')"
+fi
+
+cat > "$T11/g4_boost.cpp" <<'EOF'
+#include <cstdio>
+#include <boost/version.hpp>
+#include <boost/algorithm/string.hpp>
+#include <string>
+int main() {
+  std::string s = "lean_emscripten";
+  boost::to_upper(s);
+  printf("PORT_BOOST=%d,%s\n", BOOST_VERSION, s.c_str());
+  return 0;
+}
+EOF
+if "$BIN/em++" -O1 -sUSE_BOOST_HEADERS=1 "$T11/g4_boost.cpp" -o "$T11/g4_boost.js" >"$T11/g4_boost.log" 2>&1; then
+  check_eq "G4 official port boost_headers" "$("$NODE_BIN" "$T11/g4_boost.js" 2>&1)" "PORT_BOOST=108300,LEAN_EMSCRIPTEN"
+else
+  fail "G4 boost_headers compile" "$(tail -n 6 "$T11/g4_boost.log" | tr '\n' ' ')"
+fi
+
+cat > "$T11/g4_sdl2img.c" <<'EOF'
+#include <stdio.h>
+#include <SDL2/SDL.h>
+#include <SDL2/SDL_image.h>
+int main(void) {
+  SDL_version v;
+  SDL_GetVersion(&v);
+  const SDL_version *iv = IMG_Linked_Version();
+  printf("PORT_SDL2=%d.%d.%d,IMG=%d.%d.%d\n", v.major, v.minor, v.patch, iv->major, iv->minor, iv->patch);
+  return 0;
+}
+EOF
+if "$BIN/emcc" -O1 --use-port=sdl2_image:formats=png,jpg "$T11/g4_sdl2img.c" -o "$T11/g4_sdl2img.js" >"$T11/g4_sdl2img.log" 2>&1; then
+  check_eq "G4 sdl2 + sdl2_image:formats=png,jpg option-wired port variant" "$("$NODE_BIN" "$T11/g4_sdl2img.js" 2>&1)" "PORT_SDL2=2.32.10,IMG=2.6.0"
+else
+  fail "G4 sdl2_image:formats=png,jpg compile" "$(tail -n 6 "$T11/g4_sdl2img.log" | tr '\n' ' ')"
+fi
+
 echo ""
 echo "=================================================================="
 echo "E2E SUMMARY: $PASS passed, $FAIL failed"

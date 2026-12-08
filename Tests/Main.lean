@@ -557,11 +557,26 @@ def testSystemLibsPortsAndCompile (r : TestRunner) : IO Unit := do
   let libsAsan := getUsableSystemLibraries smAsan
   r.checkEq "asan libc filename" (libsAsan.get? "libc" |>.map (·.fileName)) (some "libc-asan.a")
 
-  -- 2. Ports: all 26 official ports, option parsing, and topological dependency ordering
-  r.checkEq "26 official ports registered" allOfficialPorts.size 26
+  -- 2. Ports: all 29 official + contrib ports, option parsing, dynamic deps & variant lib names
+  r.checkEq "29 official + contrib ports registered" allOfficialPorts.size 29
   let req := parsePortSpec "sdl2_image:formats=png,jpg"
   r.checkEq "parsePortSpec name" req.name "sdl2_image"
   r.checkEq "parsePortSpec options" (req.options.get? "formats") (some "png,jpg")
+  let sdlImgSpec := (lookupPortSpec "sdl2_image").get!
+  let smMt := sm.setRaw "PTHREADS" (.int 1)
+  r.checkEq "portEffectiveLibName with formats + mt"
+    (portEffectiveLibName smMt sdlImgSpec (some req)) "libSDL2_image-jpg-png-mt.a"
+  let reqBmpOnly := parsePortSpec "sdl2_image:formats=bmp"
+  let bmpDeps := effectivePortDeps (some sm) sdlImgSpec (some reqBmpOnly)
+  r.check "sdl2_image:formats=bmp skips libpng & libjpeg deps"
+    (bmpDeps.contains "sdl2" && !bmpDeps.contains "libpng" && !bmpDeps.contains "libjpeg")
+  let imgFlags := portOptionFlags sm sdlImgSpec (some req)
+  r.check "sdl2_image:formats=png,jpg emits -DLOAD_PNG and -DLOAD_JPG"
+    (imgFlags.contains "-DLOAD_PNG" && imgFlags.contains "-DLOAD_JPG")
+  let dawnSpec := (lookupPortSpec "emdawnwebgpu").get!
+  r.checkEq "emdawnwebgpu:cpp_bindings=false lib variant"
+    (portEffectiveLibName sm dawnSpec (some (parsePortSpec "emdawnwebgpu:cpp_bindings=false")))
+    "libemdawnwebgpu-nocpp.a"
 
   let resolved := resolvePortOrder #[parsePortSpec "sdl2_ttf", parsePortSpec "sdl2_image"]
   let resolvedNames := resolved.map (·.name)
@@ -891,12 +906,14 @@ def testCompanionTools (r : TestRunner) : IO Unit := do
   r.check "Asyncify instruments async call inside try_table"
     (asyncEhBody.size > asyncEhMod.codes[0]!.instrs.size)
 
-  -- 7e. All 26 official Emscripten port recipes & reverse-topo dependency ordering
-  r.checkEq "allOfficialPorts count is 26" allOfficialPorts.size 26
+  -- 7e. All 29 official + contrib Emscripten port recipes & reverse-topo dependency ordering
+  r.checkEq "allOfficialPorts count is 29" allOfficialPorts.size 29
   r.check "allOfficialPorts all have valid libName (or headerOnly) and descriptions"
     (allOfficialPorts.all fun p => !p.name.isEmpty && !p.description.isEmpty && (p.headerOnly || !p.libName.isEmpty))
-  r.check "24 downloadable official ports have archive URLs"
-    ((allOfficialPorts.filter fun p => !p.url.isEmpty).size >= 24)
+  r.check "all 29 official + contrib ports have archive URLs"
+    ((allOfficialPorts.filter fun p => !p.url.isEmpty).size == 29)
+  r.check "contrib.lua, contrib.libwebp, contrib.glfw3 registered"
+    ((lookupPortSpec "contrib.lua").isSome && (lookupPortSpec "contrib.libwebp").isSome && (lookupPortSpec "contrib.glfw3").isSome)
   let vorbisSpec := lookupPortSpec "vorbis"
   r.check "vorbis port depends on ogg"
     ((vorbisSpec.map (·.deps.contains "ogg")).getD false)
