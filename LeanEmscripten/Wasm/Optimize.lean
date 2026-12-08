@@ -3,6 +3,7 @@ import Std.Data.HashSet
 import LeanEmscripten.Utils
 import LeanEmscripten.Wasm.Types
 import LeanEmscripten.Wasm.Parser
+import LeanEmscripten.Wasm.Asyncify
 
 namespace LeanEmscripten.Wasm
 
@@ -23,6 +24,7 @@ structure WasmOptOptions where
   asyncifyRemoveList      : Array String := #[]
   asyncifyOnlyList        : Array String := #[]
   asyncifyIgnoreIndirect  : Bool := false
+  asyncifyExportGlobals   : Bool := false
   memory64Lowering        : Bool := false
   minifyImports           : Bool := false
   minifyExports           : Bool := false
@@ -650,228 +652,13 @@ def applyFpCastEmuPass (m : WasmModule) : WasmModule := Id.run do
   return { mod with elements := newElems, codes := newCodes }
 
 /--
-Pure Lean `--asyncify` transformation pass:
-1. Adds mutable globals `__asyncify_state` (0=normal, 1=unwinding, 2=rewinding) and `__asyncify_data` (i32 ptr).
-2. Exports `asyncify_start_unwind(i32)`, `asyncify_stop_unwind()`, `asyncify_start_rewind(i32)`, `asyncify_stop_rewind()`, `asyncify_get_state()`.
-3. Computes transitive callers of `asyncifyImports` and instruments linear-call sites to save/restore
-   locals and call-site indices in the Asyncify stack buffer at `__asyncify_data` (`[curPtr, endPtr]`).
+Pure Lean `--asyncify` transformation pass (full-CFG ANF + unwind/rewind state machine).
+Delegates to `LeanEmscripten.Wasm.applyFullAsyncifyPass`.
 -/
-def applyAsyncifyPass (m : WasmModule) (opts : WasmOptOptions) : WasmModule := Id.run do
-  if (m.getExport? "asyncify_start_unwind").isSome then return m
-
-  let mut mod := m
-  let stateGlobalIdx := mod.numImportedGlobals + mod.globals.size
-  let dataGlobalIdx := stateGlobalIdx + 1
-  mod := {
-    mod with
-    globals := mod.globals
-      |>.push { valType := .i32, mutable := true, init := #[.i32Const 0, .simple 0x0b] }
-      |>.push { valType := .i32, mutable := true, init := #[.i32Const 0, .simple 0x0b] }
-  }
-
-  let (mod1, i32VoidT) := mod.internFuncType { params := #[.i32], results := #[] }
-  let (mod2, voidVoidT) := mod1.internFuncType { params := #[], results := #[] }
-  let (mod3, voidI32T) := mod2.internFuncType { params := #[], results := #[.i32] }
-  mod := mod3
-
-  let baseFn := mod.numImportedFuncs + mod.funcTypes.size
-  let startUnwindIdx := baseFn
-  let stopUnwindIdx  := baseFn + 1
-  let startRewindIdx := baseFn + 2
-  let stopRewindIdx  := baseFn + 3
-  let getStateIdx    := baseFn + 4
-
-  let startUnwindBody : FuncBody := {
-    locals := #[]
-    instrs := #[.i32Const 1, .globalSet stateGlobalIdx, .localGet 0, .globalSet dataGlobalIdx, .simple 0x0b]
-  }
-  let stopUnwindBody : FuncBody := {
-    locals := #[]
-    instrs := #[.i32Const 0, .globalSet stateGlobalIdx, .simple 0x0b]
-  }
-  let startRewindBody : FuncBody := {
-    locals := #[]
-    instrs := #[.i32Const 2, .globalSet stateGlobalIdx, .localGet 0, .globalSet dataGlobalIdx, .simple 0x0b]
-  }
-  let stopRewindBody : FuncBody := {
-    locals := #[]
-    instrs := #[.i32Const 0, .globalSet stateGlobalIdx, .simple 0x0b]
-  }
-  let getStateBody : FuncBody := {
-    locals := #[]
-    instrs := #[.globalGet stateGlobalIdx, .simple 0x0b]
-  }
-
-  mod := {
-    mod with
-    funcTypes := mod.funcTypes ++ #[i32VoidT, voidVoidT, i32VoidT, voidVoidT, voidI32T]
-    codes := mod.codes ++ #[startUnwindBody, stopUnwindBody, startRewindBody, stopRewindBody, getStateBody]
-    exports := mod.exports ++ #[
-      { name := "asyncify_start_unwind", kind := .func, index := startUnwindIdx },
-      { name := "asyncify_stop_unwind",  kind := .func, index := stopUnwindIdx },
-      { name := "asyncify_start_rewind", kind := .func, index := startRewindIdx },
-      { name := "asyncify_stop_rewind",  kind := .func, index := stopRewindIdx },
-      { name := "asyncify_get_state",    kind := .func, index := getStateIdx }
-    ]
-  }
-
-  let matchAsyncImport (imp : Import) : Bool :=
-    let full := s!"{imp.module}.{imp.field}"
-    opts.asyncifyImports.any fun pat =>
-      globMatch pat full || globMatch pat imp.field ||
-      (pat.startsWith "*." && globMatch (strDrop pat 2) imp.field)
-
-  let mut asyncFuncs : Std.HashSet Nat := {}
-  let mut impFi := 0
-  for imp in m.imports do
-    if imp.desc.kind == .func then
-      if matchAsyncImport imp then
-        asyncFuncs := asyncFuncs.insert impFi
-      impFi := impFi + 1
-
-  let nImp := m.numImportedFuncs
-  let mut changed := true
-  while changed do
-    changed := false
-    for ci in [:m.codes.size] do
-      let fIdx := nImp + ci
-      if !asyncFuncs.contains fIdx then
-        let body := m.codes[ci]!
-        let callsAsync := body.instrs.any fun ins =>
-          match ins with
-          | .call callee => asyncFuncs.contains callee
-          | .callIndirect _ _ => !opts.asyncifyIgnoreIndirect && !asyncFuncs.isEmpty
-          | _ => false
-        if callsAsync then
-          asyncFuncs := asyncFuncs.insert fIdx
-          changed := true
-
-  let ns := parseNameSection m
-  let isExcluded (fIdx : Nat) : Bool :=
-    match ns.funcNames.get? fIdx with
-    | some nm =>
-      opts.asyncifyRemoveList.any (fun p => globMatch p nm) ||
-      (!opts.asyncifyOnlyList.isEmpty && !opts.asyncifyOnlyList.any (fun p => globMatch p nm))
-    | none => false
-
-  let mut newCodes := mod.codes
-  for ci in [:m.codes.size] do
-    let fIdx := nImp + ci
-    if asyncFuncs.contains fIdx && !isExcluded fIdx then
-      if let some ft := m.getFunctionType? fIdx then
-        let body := newCodes[ci]!
-        let hasTopLevelAsyncCall := Id.run do
-          let mut d := 0
-          for ins in body.instrs do
-            match ins with
-            | .block _ | .loop _ | .«if» _ | .tryLegacy _ | .tryTable _ _ => d := d + 1
-            | .simple 0x0b => if d > 0 then d := d - 1
-            | .call c => if d == 0 && asyncFuncs.contains c then return true
-            | _ => pure ()
-          return false
-        if hasTopLevelAsyncCall && ft.results.size <= 1 then
-          let mut localTypes : Array ValType := ft.params
-          for ld in body.locals do
-            for _ in [:ld.count] do
-              localTypes := localTypes.push ld.valType
-          let totalLocals := localTypes.size
-          let savePtrLocal := totalLocals
-          let mut pre : Array Instr := #[]
-          pre := pre.push (.globalGet stateGlobalIdx) |>.push (.i32Const 2) |>.push (.simple 0x46)
-            |>.push (.«if» .empty)
-          if totalLocals > 0 then
-            let mut frameSize : Nat := 0
-            for vt in localTypes do
-              frameSize := frameSize + (if vt == .i64 || vt == .f64 then 8 else 4)
-            pre := pre.push (.globalGet dataGlobalIdx) |>.push (.memOp 0x28 { align := 2, offset := 0 })
-              |>.push (.i32Const (frameSize : Int)) |>.push (.simple 0x6b)
-              |>.push (.localTee savePtrLocal)
-            pre := pre.push (.globalGet dataGlobalIdx) |>.push (.localGet savePtrLocal)
-              |>.push (.memOp 0x36 { align := 2, offset := 0 })
-            let mut off : Nat := 0
-            for li in [:totalLocals] do
-              let vt := localTypes[li]!
-              match vt with
-              | .i32 =>
-                pre := pre.push (.localGet savePtrLocal) |>.push (.memOp 0x28 { align := 2, offset := off })
-                  |>.push (.localSet li)
-                off := off + 4
-              | .i64 =>
-                pre := pre.push (.localGet savePtrLocal) |>.push (.memOp 0x29 { align := 3, offset := off })
-                  |>.push (.localSet li)
-                off := off + 8
-              | .f32 =>
-                pre := pre.push (.localGet savePtrLocal) |>.push (.memOp 0x2a { align := 2, offset := off })
-                  |>.push (.localSet li)
-                off := off + 4
-              | .f64 =>
-                pre := pre.push (.localGet savePtrLocal) |>.push (.memOp 0x2b { align := 3, offset := off })
-                  |>.push (.localSet li)
-                off := off + 8
-              | _ => off := off + 4
-          pre := pre.push (.simple 0x0b)
-
-          let mut instrsOut := pre
-          let mut d := 0
-          for idx in [:body.instrs.size] do
-            let ins := body.instrs[idx]!
-            let isLastEnd := idx + 1 == body.instrs.size
-            match ins with
-            | .block _ | .loop _ | .«if» _ | .tryLegacy _ | .tryTable _ _ => d := d + 1
-            | .simple 0x0b => if d > 0 then d := d - 1
-            | _ => pure ()
-            instrsOut := instrsOut.push ins
-            if !isLastEnd && d == 0 then
-              if let .call c := ins then
-                if asyncFuncs.contains c then
-                  instrsOut := instrsOut.push (.globalGet stateGlobalIdx) |>.push (.i32Const 1) |>.push (.simple 0x46)
-                    |>.push (.«if» .empty)
-                  if totalLocals > 0 then
-                    let mut frameSize : Nat := 0
-                    for vt in localTypes do
-                      frameSize := frameSize + (if vt == .i64 || vt == .f64 then 8 else 4)
-                    instrsOut := instrsOut.push (.globalGet dataGlobalIdx) |>.push (.memOp 0x28 { align := 2, offset := 0 })
-                      |>.push (.localTee savePtrLocal)
-                    let mut off : Nat := 0
-                    for li in [:totalLocals] do
-                      let vt := localTypes[li]!
-                      match vt with
-                      | .i32 =>
-                        instrsOut := instrsOut.push (.localGet savePtrLocal) |>.push (.localGet li)
-                          |>.push (.memOp 0x36 { align := 2, offset := off })
-                        off := off + 4
-                      | .i64 =>
-                        instrsOut := instrsOut.push (.localGet savePtrLocal) |>.push (.localGet li)
-                          |>.push (.memOp 0x37 { align := 3, offset := off })
-                        off := off + 8
-                      | .f32 =>
-                        instrsOut := instrsOut.push (.localGet savePtrLocal) |>.push (.localGet li)
-                          |>.push (.memOp 0x38 { align := 2, offset := off })
-                        off := off + 4
-                      | .f64 =>
-                        instrsOut := instrsOut.push (.localGet savePtrLocal) |>.push (.localGet li)
-                          |>.push (.memOp 0x39 { align := 3, offset := off })
-                        off := off + 8
-                      | _ => off := off + 4
-                    instrsOut := instrsOut.push (.globalGet dataGlobalIdx)
-                      |>.push (.localGet savePtrLocal) |>.push (.i32Const (frameSize : Int)) |>.push (.simple 0x6a)
-                      |>.push (.memOp 0x36 { align := 2, offset := 0 })
-                  match ft.results[0]? with
-                  | some .i32 => instrsOut := instrsOut.push (.i32Const 0)
-                  | some .i64 => instrsOut := instrsOut.push (.i64Const 0)
-                  | some .f32 => instrsOut := instrsOut.push (.f32Const 0)
-                  | some .f64 => instrsOut := instrsOut.push (.f64Const 0)
-                  | _ => pure ()
-                  instrsOut := instrsOut.push (.simple 0x0f)
-                    |>.push (.simple 0x0b)
-
-          newCodes := newCodes.set! ci {
-            body with
-            locals := body.locals.push { count := 1, valType := .i32 }
-            instrs := instrsOut
-          }
-
-  return { mod with codes := newCodes }
+def applyAsyncifyPass (m : WasmModule) (opts : WasmOptOptions) : WasmModule :=
+  applyFullAsyncifyPass m
+    opts.asyncifyImports opts.asyncifyAddList opts.asyncifyRemoveList opts.asyncifyOnlyList
+    opts.asyncifyIgnoreIndirect opts.asyncifyExportGlobals
 
 /--
 Full Pure Lean `--memory64-lowering` + `--table64-lowering` pass (`MEMORY64=2`):

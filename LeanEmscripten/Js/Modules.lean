@@ -17,6 +17,7 @@ structure LibSymbol where
   postset    : Option JsVal := none
   proxy      : Option String := none
   isAsync    : Bool := false
+  asyncMode  : Option String := none
   isInternal : Bool := false
   isExport   : Bool := false
   isConst    : Bool := false
@@ -167,9 +168,12 @@ def loadAllLibraries (env : JsScope) (cts : CompileTimeState)
             let cur := m.getD baseName {}
             m.insert baseName { cur with proxy := some px }
         | some "async" =>
+          let modeOpt : Option String := match v with
+            | .str sv => if sv.isEmpty then none else some sv
+            | _ => if v.isTruthy then some "true" else none
           libRef.modify fun m =>
             let cur := m.getD baseName {}
-            m.insert baseName { cur with isAsync := v.isTruthy }
+            m.insert baseName { cur with isAsync := modeOpt.isSome, asyncMode := modeOpt }
         | some "internal" =>
           libRef.modify fun m =>
             let cur := m.getD baseName {}

@@ -283,7 +283,8 @@ def createSending (s : SettingsManager) (md : Wasm.Metadata) (librarySymbols : A
 private def installDebugWrapper (s : SettingsManager) (sym : String) : Bool :=
   if s.getBool "MINIMAL_RUNTIME" || !s.getBool "ASSERTIONS" then false
   else if sym.startsWith "__asan_" || sym.startsWith "__lsan_" ||
-          sym.startsWith "emscripten_stack_" || sym.startsWith "_emscripten_stack_" then false
+          sym.startsWith "emscripten_stack_" || sym.startsWith "_emscripten_stack_" ||
+          sym.startsWith "asyncify_" then false
   else sym != "__trap" && sym != "emscripten_get_sbrk_ptr" && sym != "pthread_self"
 
 /-- Generate `assignWasmExports(wasmExports)` receiving bindings (`tools/emscripten.py:create_receiving`). -/
@@ -306,6 +307,19 @@ def createReceiving (s : SettingsManager) (md : Wasm.Metadata)
   for (nm, ft) in md.functionExports.toList do
     if nm != wasmCallCtorsStr && (wasmExportsSet.isEmpty || wasmExportsSet.contains nm) then
       funcList := funcList.push (nm, ft)
+  -- Asyncify pass (phasePostLinkOptimize) adds these 5 ABI exports after Emscript!
+  if s.getInt "ASYNCIFY" == 1 then
+    let ptrT : Wasm.ValType := if s.getBool "MEMORY64" then .i64 else .i32
+    let asyncExports : Array (String × Wasm.FuncType) := #[
+      ("asyncify_start_unwind", { params := #[ptrT], results := #[] }),
+      ("asyncify_stop_unwind",  { params := #[], results := #[] }),
+      ("asyncify_start_rewind", { params := #[ptrT], results := #[] }),
+      ("asyncify_stop_rewind",  { params := #[], results := #[] }),
+      ("asyncify_get_state",    { params := #[], results := #[.i32] })
+    ]
+    for (anm, aft) in asyncExports do
+      if !funcList.any (fun p => p.1 == anm) then
+        funcList := funcList.push (anm, aft)
   funcList := funcList.qsort fun a b => a.1 < b.1
 
   let mut otherList : Array (Wasm.Export × Option Wasm.GlobalDef) := #[]
@@ -540,7 +554,8 @@ def runEmscript (cfg : Config) (cache : Cache) (s : SettingsManager)
       ("emscripten_stack_get_end", "p"), ("emscripten_stack_get_free", "p"),
       ("stackSave", "p"), ("stackRestore", "_p"), ("stackAlloc", "pp"),
       ("__main_argc_argv", "__p"), ("main", "__p"),
-      ("_emscripten_stack_restore", "_p"), ("_emscripten_stack_alloc", "pp")
+      ("_emscripten_stack_restore", "_p"), ("_emscripten_stack_alloc", "pp"),
+      ("asyncify_start_unwind", "_p"), ("asyncify_start_rewind", "_p")
     ]
     for sc in cur.getList "SIGNATURE_CONVERSIONS" do
       match sc.splitOn ":" with

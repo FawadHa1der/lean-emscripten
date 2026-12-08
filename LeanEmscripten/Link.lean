@@ -135,6 +135,22 @@ def phaseLinkerSetup (s : SettingsManager) (fm : FeatureMatrix) (opts : EmccOpti
     let dlExps := cur.getList "REQUIRED_EXPORTS" ++ #["__stack_pointer", "__heap_base"]
     cur := cur.setRaw "REQUIRED_EXPORTS" (.list (dedupPreserveOrder dlExps))
 
+  -- ASYNCIFY=1 (Asyncify) & ASYNCIFY=2 (JSPI) setup (exact port of tools/link.py:1722-1740)
+  if cur.getBool "ASYNCIFY" then
+    let mut aDeps := cur.getList "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE" |>.push "$Asyncify"
+    cur := cur.setRaw "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE" (.list (dedupPreserveOrder aDeps))
+    let mut aImps := cur.getList "ASYNCIFY_IMPORTS"
+    if !cur.getBool "ASYNCIFY_IGNORE_INDIRECT" then
+      aImps := aImps.push "invoke_*"
+    aImps := aImps.push "__asyncjs__*"
+    let normImps := dedupPreserveOrder (aImps.map fun x => if x.contains '.' then x else "env." ++ x)
+    cur := cur.setRaw "ASYNCIFY_IMPORTS" (.list normImps)
+    cur := cur.setRaw "ASYNCIFY_IMPORTS_EXCEPT_JS_LIBS" (.list normImps)
+    let aExps := dedupPreserveOrder (cur.getList "ASYNCIFY_EXPORTS" ++ #["main", "__main_argc_argv"])
+    cur := cur.setRaw "ASYNCIFY_EXPORTS" (.list aExps)
+    if cur.getBool "USE_ASAN" && (cur.getList "ASYNCIFY_ONLY").isEmpty then
+      cur := cur.setRaw "ASYNCIFY_REMOVE" (.list (dedupPreserveOrder (cur.getList "ASYNCIFY_REMOVE" |>.push "__asan_*")))
+
   -- Auto-enable features from browser/Node minimum version matrix
   cur := fm.autoEnableFeatures cur
 
@@ -296,6 +312,7 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
       asyncifyRemoveList := s.getList "ASYNCIFY_REMOVE"
       asyncifyOnlyList := s.getList "ASYNCIFY_ONLY"
       asyncifyIgnoreIndirect := s.getBool "ASYNCIFY_IGNORE_INDIRECT"
+      asyncifyExportGlobals := s.getBool "MAIN_MODULE"
       memory64Lowering := s.getInt "MEMORY64" == 2
       minifyImports := false
       minifyExports := false
@@ -577,7 +594,7 @@ def runLink (cfg : Config) (cache : Cache) (tf : TempFiles) (s0 : SettingsManage
     if s.getBool "GENERATE_SOURCE_MAP" then
       some (opts.sourceMapBase ++ pathBasename wasmTarget.toString ++ ".map")
     else none
-  let (sAfter, md, _fwd) ← runEmscript cfg cache s tempWasm wasmTarget jsTarget userRequestedExports true sourceMapUrl
+  let (sAfter, md, fwd) ← runEmscript cfg cache s tempWasm wasmTarget jsTarget userRequestedExports true sourceMapUrl
   s := sAfter
 
   -- Phase 6b: Pure Lean Source Map v3 generation when `-gsource-map` is enabled!
@@ -591,7 +608,8 @@ def runLink (cfg : Config) (cache : Cache) (tf : TempFiles) (s0 : SettingsManage
     IO.FS.writeFile opts.emitTsd (createTsd s md)
 
   -- Phase 8: Pure Lean Wasm/JS post-link optimizations (replaces Binaryen + Acorn!)
-  let _ ← phasePostLinkOptimize cfg s opts wasmTarget jsTarget md symInfo.asyncFuncs
+  let allAsyncFuncs := dedupPreserveOrder (symInfo.asyncFuncs ++ fwd.asyncFuncs)
+  let _ ← phasePostLinkOptimize cfg s opts wasmTarget jsTarget md allAsyncFuncs
 
   -- Phase 9: Final JS & HTML emitting
   phaseFinalEmitting cfg s opts target oformat jsTarget wasmTarget

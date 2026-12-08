@@ -155,7 +155,8 @@ def runJsify (s : SettingsManager) (srcDir : System.FilePath) : IO (String × Fo
     "getDynCaller", "getWasmTableEntry", "makeBigInt", "runtimeKeepalivePush",
     "runtimeKeepalivePop", "UTF8ToString", "getValue", "setValue",
     "HEAP8", "HEAP16", "HEAPU8", "HEAPU16", "HEAP32", "HEAPU32",
-    "HEAPF32", "HEAPF64", "HEAP64", "HEAPU64", "FS", "addRunDependency", "removeRunDependency"
+    "HEAPF32", "HEAPF64", "HEAP64", "HEAPU64", "FS", "addRunDependency", "removeRunDependency",
+    "Asyncify"
   ]
   let mut userSnippets : Array String := s.getList "EM_JS_SNIPPETS"
   for f in (s.getList "PRE_JS_FILES") ++ (s.getList "POST_JS_FILES") do
@@ -211,7 +212,9 @@ def runJsify (s : SettingsManager) (srcDir : System.FilePath) : IO (String × Fo
     if isPost then
       emitted := emitted.insert sym
       let some entry := libMap.get? sym | continue
-      if entry.isAsync then asyncFuncs := asyncFuncs.push sym
+      let asyncifyMode := s.getInt "ASYNCIFY"
+      let symIsAsync := asyncifyMode != 0 && entry.isAsync
+      if symIsAsync then asyncFuncs := asyncFuncs.push sym
       let mangled := mangleCSymbolName sym
       librarySymbols := librarySymbols.push mangled
       if entry.isExport then extraExports := extraExports.push mangled
@@ -219,6 +222,7 @@ def runJsify (s : SettingsManager) (srcDir : System.FilePath) : IO (String × Fo
       let wasmBigInt := s.getBool "WASM_BIGINT"
       let mem64 := s.getBool "MEMORY64"
       let canAddr2Gb := s.getBool "CAN_ADDRESS_2GB"
+      let isMainMod := s.getBool "MAIN_MODULE"
 
       let emitDecl (trimmed : String) : String :=
         -- Compute base declaration (named `targetName`)
@@ -237,55 +241,97 @@ def runJsify (s : SettingsManager) (srcDir : System.FilePath) : IO (String × Fo
             s!"  async function {targetName}{strDrop trimmed (6 + mangled.length)}"
           else
             s!"  var {targetName} = {trimmed};"
-        -- Apply upstream `jsifier.mjs:445-516` `i53abi` / `MEMORY64` BigInt <-> Number ABI wrapper when needed!
-        match entry.sig with
-        | some sigStr =>
-          let sigChars := sigStr.toList
-          let retTy := sigChars.headD 'v'
-          let paramTys := sigChars.tailD []
-          let needsParamConv := paramTys.any fun t =>
-            (wasmBigInt && ((mem64 && t == 'p') || (entry.isI53Abi && t == 'j'))) ||
-            (!wasmBigInt && entry.isI53Abi && t == 'j') ||
-            (canAddr2Gb && t == 'p')
-          let needsRetConv := (retTy == 'j' && entry.isI53Abi) || (retTy == 'p' && mem64)
-          if !isJsOnlySymbol sym && (needsParamConv || needsRetConv) then
-            let innerName := mangled ++ "__inner"
-            let baseDecl := mkBase innerName
-            let (outerParams, callArgs) := Id.run do
-              let mut op : Array String := #[]
-              let mut ca : Array String := #[]
-              let mut idx : Nat := 0
-              for t in paramTys do
-                let nm := s!"_a{idx}"
-                idx := idx + 1
-                if wasmBigInt && ((mem64 && t == 'p') || (entry.isI53Abi && t == 'j')) then
-                  op := op.push nm
-                  ca := ca.push s!"bigintToI53Checked({nm})"
-                else if !wasmBigInt && entry.isI53Abi && t == 'j' then
-                  op := op.push (nm ++ "_lo")
-                  op := op.push (nm ++ "_hi")
-                  ca := ca.push s!"convertI32PairToI53Checked({nm}_lo, {nm}_hi)"
-                else if canAddr2Gb && t == 'p' then
-                  op := op.push nm
-                  ca := ca.push s!"({nm} >>> 0)"
-                else
-                  op := op.push nm
-                  ca := ca.push nm
-              return (op, ca)
-            let asyncPfx := if entry.isAsync then "async " else ""
-            let awaitPfx := if entry.isAsync then "await " else ""
-            let callExpr := s!"{awaitPfx}{innerName}({", ".intercalate callArgs.toList})"
-            let bodyLine :=
-              if retTy == 'v' then s!"    {callExpr};"
-              else if needsRetConv then
-                if wasmBigInt then s!"    return BigInt({callExpr});"
-                else s!"    var _r = {callExpr}; setTempRet0(Math.floor(_r / 4294967296)); return _r | 0;"
-              else s!"    return {callExpr};"
-            baseDecl ++ "\n" ++
-              s!"  {asyncPfx}function {mangled}({", ".intercalate outerParams.toList}) \{\n{bodyLine}\n  }"
+        let addMeta (code : String) : String := Id.run do
+          let mut res := code
+          if isMainMod && !isJsOnlySymbol sym then
+            if let some sigStr := entry.sig then
+              let effSig :=
+                if !wasmBigInt then
+                  match sigStr.toList with
+                  | r :: ps =>
+                    let r' := if r == 'j' then 'i' else r
+                    String.singleton r' ++ String.join (ps.map fun c => if c == 'j' then "ii" else String.singleton c)
+                  | [] => ""
+                else sigStr
+              res := res ++ s!"\n  {mangled}.sig = '{effSig}';"
+          if symIsAsync then
+            res := res ++ s!"\n  {mangled}.isAsync = true;"
+          return res
+        -- Wrap `__async: 'auto'` under `ASYNCIFY == 1` via `Asyncify.handleAsync` (`jsifier.mjs:565-588`)
+        let wrapAutoAsync (targetName : String) (innerCode : String) : String :=
+          if asyncifyMode == 1 && entry.asyncMode == some "auto" && !isJsOnlySymbol sym then
+            let autoInner := targetName ++ "__auto"
+            let innerDecl := innerCode
+            let ret64 := match entry.sig with
+              | some sg => (mem64 && sg.startsWith "p") || sg.startsWith "j"
+              | none => false
+            let callAsync :=
+              if ret64 && wasmBigInt then s!"BigInt(Asyncify.handleAsync(() => {autoInner}(...args)))"
+              else s!"Asyncify.handleAsync(() => {autoInner}(...args))"
+            let proxiedGuard :=
+              if s.getBool "PTHREADS" && entry.proxy == some "sync" then
+                s!"    if (PThread.currentProxiedOperationCallerThread) return {autoInner}(...args);\n"
+              else ""
+            innerDecl ++ "\n" ++
+              s!"  function {targetName}(...args) \{\n{proxiedGuard}    return {callAsync};\n  }"
           else
-            mkBase mangled
-        | none => mkBase mangled
+            innerCode
+        let emitCore (targetName : String) : String :=
+          -- Apply upstream `jsifier.mjs:445-516` `i53abi` / `MEMORY64` BigInt <-> Number ABI wrapper when needed!
+          match entry.sig with
+          | some sigStr =>
+            let sigChars := sigStr.toList
+            let retTy := sigChars.headD 'v'
+            let paramTys := sigChars.tailD []
+            let needsParamConv := paramTys.any fun t =>
+              (wasmBigInt && ((mem64 && t == 'p') || (entry.isI53Abi && t == 'j'))) ||
+              (!wasmBigInt && entry.isI53Abi && t == 'j') ||
+              (canAddr2Gb && t == 'p')
+            let needsRetConv := (retTy == 'j' && entry.isI53Abi) || (retTy == 'p' && mem64)
+            if !isJsOnlySymbol sym && (needsParamConv || needsRetConv) then
+              let innerName := targetName ++ "__inner"
+              let baseDecl := mkBase innerName
+              let (outerParams, callArgs) := Id.run do
+                let mut op : Array String := #[]
+                let mut ca : Array String := #[]
+                let mut idx : Nat := 0
+                for t in paramTys do
+                  let nm := s!"_a{idx}"
+                  idx := idx + 1
+                  if wasmBigInt && ((mem64 && t == 'p') || (entry.isI53Abi && t == 'j')) then
+                    op := op.push nm
+                    ca := ca.push s!"bigintToI53Checked({nm})"
+                  else if !wasmBigInt && entry.isI53Abi && t == 'j' then
+                    op := op.push (nm ++ "_lo")
+                    op := op.push (nm ++ "_hi")
+                    ca := ca.push s!"convertI32PairToI53Checked({nm}_lo, {nm}_hi)"
+                  else if canAddr2Gb && t == 'p' then
+                    op := op.push nm
+                    ca := ca.push s!"({nm} >>> 0)"
+                  else
+                    op := op.push nm
+                    ca := ca.push nm
+                return (op, ca)
+              let asyncPfx := if symIsAsync && asyncifyMode == 2 then "async " else ""
+              let awaitPfx := if symIsAsync && asyncifyMode == 2 then "await " else ""
+              let callExpr := s!"{awaitPfx}{innerName}({", ".intercalate callArgs.toList})"
+              let bodyLine :=
+                if retTy == 'v' then s!"    {callExpr};"
+                else if needsRetConv then
+                  if wasmBigInt then s!"    return BigInt({callExpr});"
+                  else s!"    var _r = {callExpr}; setTempRet0(Math.floor(_r / 4294967296)); return _r | 0;"
+                else s!"    return {callExpr};"
+              baseDecl ++ "\n" ++
+                s!"  {asyncPfx}function {targetName}({", ".intercalate outerParams.toList}) \{\n{bodyLine}\n  }"
+            else
+              mkBase targetName
+          | none => mkBase targetName
+        let finalDecl :=
+          if asyncifyMode == 1 && entry.asyncMode == some "auto" && !isJsOnlySymbol sym then
+            wrapAutoAsync mangled (emitCore (mangled ++ "__auto"))
+          else
+            emitCore mangled
+        addMeta finalDecl
 
       -- Handle string values: alias vs `=expr` vs const string literal vs raw JS snippet
       match entry.val with

@@ -20,6 +20,7 @@ import LeanEmscripten.Wasm.Encoder
 import LeanEmscripten.Wasm.Metadata
 import LeanEmscripten.Wasm.Finalize
 import LeanEmscripten.Wasm.MetaDce
+import LeanEmscripten.Wasm.Asyncify
 import LeanEmscripten.Wasm.Optimize
 import LeanEmscripten.Wasm.CtorEval
 import LeanEmscripten.Wasm.Wasm2Js
