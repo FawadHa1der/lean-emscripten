@@ -471,6 +471,84 @@ private def compileFuncToJs (m : WasmModule) (funcIdx : Nat) (body : FuncBody)
         | 4 | 6 => s!"BigInt(Math.trunc({a}) || 0)"
         | _     => s!"BigInt.asIntN(64, BigInt(Math.max(0, Math.trunc({a}) || 0)))"
       stack := s1.push conv
+    | .memoryInit dIdx _ =>
+      let (len, s1) := pop1 stack
+      let (srcOff, s2) := pop1 s1
+      let (dst, s3) := pop1 s2; stack := s3
+      lines := lines.push s!"  __memInit({dIdx}, ({dst}) >>> 0, ({srcOff}) >>> 0, ({len}) >>> 0);"
+    | .dataDrop dIdx =>
+      lines := lines.push s!"  __passiveData[{dIdx}] = new Uint8Array(0);"
+    | .returnCall callee =>
+      let cName := funcNames[callee]?.getD s!"f{callee}"
+      let cft := m.getFunctionType? callee |>.getD { params := #[], results := #[] }
+      let nArgs := cft.params.size
+      let start := if stack.size >= nArgs then stack.size - nArgs else 0
+      let callArgs := stack.extract start stack.size
+      stack := stack.extract 0 start
+      lines := lines.push s!"  return {cName}({", ".intercalate callArgs.toList});"
+      unreachable := true; skipDepth := 0
+    | .returnCallIndirect tidx _ =>
+      let (fptr, s1) := pop1 stack
+      let cft := m.types[tidx]?.getD { params := #[], results := #[] }
+      let nArgs := cft.params.size
+      let start := if s1.size >= nArgs then s1.size - nArgs else 0
+      let callArgs := s1.extract start s1.size
+      stack := s1.extract 0 start
+      lines := lines.push s!"  return wasmTable.get({fptr} >>> 0)({", ".intercalate callArgs.toList});"
+      unreachable := true; skipDepth := 0
+    | .throw tagIdx =>
+      let tagParamCnt :=
+        if let some tg := m.tags[tagIdx]? then
+          (m.types[tg.typeIdx]?.map (·.params.size)).getD 0
+        else 0
+      let start := if stack.size >= tagParamCnt then stack.size - tagParamCnt else 0
+      let vals := stack.extract start stack.size
+      stack := stack.extract 0 start
+      lines := lines.push s!"  throw \{ __wasmTag: {tagIdx}, vals: [{", ".intercalate vals.toList}] };"
+      unreachable := true; skipDepth := 0
+    -- SIMD v128 scalarized lowering (`Uint8Array(16)`)
+    | .simdBytes16 sub bytes =>
+      if sub == 12 then -- v128.const
+        let elems := bytes.data.toList.map fun b => toString b.toNat
+        stack := stack.push s!"new Uint8Array([{",".intercalate elems}])"
+      else if sub == 13 then -- i8x16.shuffle
+        let (b, s1) := pop1 stack; let (a, s2) := pop1 s1
+        let lanes := bytes.data.toList.map fun x => toString x.toNat
+        stack := s2.push s!"__v128Shuffle({a}, {b}, [{",".intercalate lanes}])"
+    | .simdMem sub ma =>
+      if sub == 11 then -- v128.store
+        let (v, s1) := pop1 stack; let (addr, s2) := pop1 s1; stack := s2
+        lines := lines.push s!"  HEAPU8.set({v}, (({addr}) >>> 0) + {ma.offset});"
+      else -- v128.load*
+        let (addr, s1) := pop1 stack; stack := s1
+        let (t, c') := nextTmp tmpCounter; tmpCounter := c'
+        lines := lines.push s!"  var {t} = __v128Load({sub}, (({addr}) >>> 0) + {ma.offset});"
+        stack := stack.push t
+    | .simdLane sub lane =>
+      match sub with
+      | 21 | 22 | 24 | 25 | 27 | 29 | 31 | 33 =>
+        let (v, s1) := pop1 stack
+        stack := s1.push s!"__v128Extract({sub}, {v}, {lane.toNat})"
+      | 23 | 26 | 28 | 30 | 32 | 34 =>
+        let (val, s1) := pop1 stack; let (v, s2) := pop1 s1
+        stack := s2.push s!"__v128Replace({sub}, {v}, {lane.toNat}, {val})"
+      | _ => pure ()
+    | .simdNoImm sub =>
+      if sub >= 15 && sub <= 20 then -- splats
+        let (x, s1) := pop1 stack
+        stack := s1.push s!"__v128Splat({sub}, {x})"
+      else if sub == 82 then -- v128.bitselect
+        let (c, s1) := pop1 stack; let (b, s2) := pop1 s1; let (a, s3) := pop1 s2
+        stack := s3.push s!"__v128Bitselect({a}, {b}, {c})"
+      else if sub == 77 || sub == 83 || sub == 99 || sub == 100 || sub == 131 || sub == 132 ||
+              sub == 163 || sub == 164 || sub == 195 || sub == 196 ||
+              sub == 160 || sub == 161 || sub == 224 || sub == 225 || sub == 227 ||
+              sub == 236 || sub == 237 || sub == 239 then
+        let (a, s1) := pop1 stack
+        stack := s1.push s!"__v128UnOp({sub}, {a})"
+      else
+        let (b, s1) := pop1 stack; let (a, s2) := pop1 s1
+        stack := s2.push s!"__v128BinOp({sub}, {a}, {b})"
     | _ => pure ()
 
   let fnName := funcNames[funcIdx]?.getD s!"f{funcIdx}"
@@ -507,6 +585,19 @@ def compileWasm2Js (m : WasmModule) : String := Id.run do
   out := out.push "  function __truncSatS32(x) { return Number.isNaN(x) ? 0 : (x >= 2147483647 ? 2147483647 : (x <= -2147483648 ? -2147483648 : Math.trunc(x) | 0)); }"
   out := out.push "  function __truncSatU32(x) { return Number.isNaN(x) || x <= 0 ? 0 : (x >= 4294967295 ? -1 : (Math.trunc(x) >>> 0) | 0); }"
 
+  -- Emit SIMD v128 scalarized helpers only when module uses SIMD instructions
+  let usesSimd := m.codes.any fun b => b.instrs.any fun ins =>
+    match ins with | .simdBytes16 .. | .simdMem .. | .simdMemLane .. | .simdLane .. | .simdNoImm .. => true | _ => false
+  if usesSimd then
+    out := out.push "  function __v128Load(sub, addr) { var r = new Uint8Array(16); if (sub === 0) { r.set(HEAPU8.subarray(addr, addr + 16)); } else if (sub === 7) { r.fill(HEAPU8[addr]); } else if (sub === 9) { var v = DV.getInt32(addr, true), a = new Int32Array(r.buffer); a.fill(v); } else if (sub === 10) { var v64 = DV.getBigInt64(addr, true), a64 = new BigInt64Array(r.buffer); a64.fill(v64); } else if (sub === 92) { r.set(HEAPU8.subarray(addr, addr + 4), 0); } else if (sub === 93) { r.set(HEAPU8.subarray(addr, addr + 8), 0); } else { r.set(HEAPU8.subarray(addr, addr + 16)); } return r; }"
+    out := out.push "  function __v128Splat(sub, x) { var r = new Uint8Array(16); if (sub === 15) r.fill(x & 255); else if (sub === 16) new Int16Array(r.buffer).fill(x); else if (sub === 17) new Int32Array(r.buffer).fill(x | 0); else if (sub === 18) new BigInt64Array(r.buffer).fill(BigInt(x)); else if (sub === 19) new Float32Array(r.buffer).fill(x); else if (sub === 20) new Float64Array(r.buffer).fill(x); return r; }"
+    out := out.push "  function __v128Extract(sub, v, l) { var dv = new DataView(v.buffer, v.byteOffset, 16); if (sub === 21) return dv.getInt8(l); if (sub === 22) return dv.getUint8(l); if (sub === 24) return dv.getInt16(l*2, true); if (sub === 25) return dv.getUint16(l*2, true); if (sub === 27) return dv.getInt32(l*4, true); if (sub === 29) return dv.getBigInt64(l*8, true); if (sub === 31) return dv.getFloat32(l*4, true); return dv.getFloat64(l*8, true); }"
+    out := out.push "  function __v128Replace(sub, v, l, x) { var r = new Uint8Array(v); var dv = new DataView(r.buffer); if (sub === 23) dv.setInt8(l, x); else if (sub === 26) dv.setInt16(l*2, x, true); else if (sub === 28) dv.setInt32(l*4, x, true); else if (sub === 30) dv.setBigInt64(l*8, BigInt(x), true); else if (sub === 32) dv.setFloat32(l*4, x, true); else dv.setFloat64(l*8, x, true); return r; }"
+    out := out.push "  function __v128Shuffle(a, b, lanes) { var r = new Uint8Array(16); for (var i = 0; i < 16; i++) { var idx = lanes[i]; r[i] = idx < 16 ? a[idx] : b[idx - 16]; } return r; }"
+    out := out.push "  function __v128Bitselect(a, b, c) { var r = new Uint8Array(16); for (var i = 0; i < 16; i++) r[i] = (a[i] & c[i]) | (b[i] & (~c[i] & 255)); return r; }"
+    out := out.push "  function __v128UnOp(sub, a) { if (sub === 83) { for (var i = 0; i < 16; i++) if (a[i]) return 1; return 0; } var r = new Uint8Array(16); if (sub === 77) { for (var i = 0; i < 16; i++) r[i] = (~a[i]) & 255; return r; } var i32a = new Int32Array(a.buffer, a.byteOffset, 4), i32r = new Int32Array(r.buffer); var f32a = new Float32Array(a.buffer, a.byteOffset, 4), f32r = new Float32Array(r.buffer); var f64a = new Float64Array(a.buffer, a.byteOffset, 2), f64r = new Float64Array(r.buffer); if (sub === 160) for (var i=0;i<4;i++) i32r[i]=Math.abs(i32a[i])|0; else if (sub === 161) for (var i=0;i<4;i++) i32r[i]=(-i32a[i])|0; else if (sub === 224) for (var i=0;i<4;i++) f32r[i]=Math.abs(f32a[i]); else if (sub === 225) for (var i=0;i<4;i++) f32r[i]=-f32a[i]; else if (sub === 227) for (var i=0;i<4;i++) f32r[i]=Math.sqrt(f32a[i]); else if (sub === 236) for (var i=0;i<2;i++) f64r[i]=Math.abs(f64a[i]); else if (sub === 237) for (var i=0;i<2;i++) f64r[i]=-f64a[i]; else if (sub === 239) for (var i=0;i<2;i++) f64r[i]=Math.sqrt(f64a[i]); return r; }"
+    out := out.push "  function __v128BinOp(sub, a, b) { var r = new Uint8Array(16); if (sub === 78) { for (var i=0;i<16;i++) r[i]=a[i]&b[i]; return r; } if (sub === 79) { for (var i=0;i<16;i++) r[i]=a[i]&(~b[i]&255); return r; } if (sub === 80) { for (var i=0;i<16;i++) r[i]=a[i]|b[i]; return r; } if (sub === 81) { for (var i=0;i<16;i++) r[i]=a[i]^b[i]; return r; } if (sub === 14) { for (var i=0;i<16;i++) r[i]=b[i]<16?a[b[i]]:0; return r; } var i32a=new Int32Array(a.buffer,a.byteOffset,4), i32b=new Int32Array(b.buffer,b.byteOffset,4), i32r=new Int32Array(r.buffer); var f32a=new Float32Array(a.buffer,a.byteOffset,4), f32b=new Float32Array(b.buffer,b.byteOffset,4), f32r=new Float32Array(r.buffer); var f64a=new Float64Array(a.buffer,a.byteOffset,2), f64b=new Float64Array(b.buffer,b.byteOffset,2), f64r=new Float64Array(r.buffer); if (sub===174) for(var i=0;i<4;i++) i32r[i]=(i32a[i]+i32b[i])|0; else if (sub===177) for(var i=0;i<4;i++) i32r[i]=(i32a[i]-i32b[i])|0; else if (sub===181) for(var i=0;i<4;i++) i32r[i]=Math.imul(i32a[i],i32b[i]); else if (sub===182) for(var i=0;i<4;i++) i32r[i]=Math.min(i32a[i],i32b[i]); else if (sub===184) for(var i=0;i<4;i++) i32r[i]=Math.max(i32a[i],i32b[i]); else if (sub===228) for(var i=0;i<4;i++) f32r[i]=f32a[i]+f32b[i]; else if (sub===229) for(var i=0;i<4;i++) f32r[i]=f32a[i]-f32b[i]; else if (sub===230) for(var i=0;i<4;i++) f32r[i]=f32a[i]*f32b[i]; else if (sub===231) for(var i=0;i<4;i++) f32r[i]=f32a[i]/f32b[i]; else if (sub===240) for(var i=0;i<2;i++) f64r[i]=f64a[i]+f64b[i]; else if (sub===241) for(var i=0;i<2;i++) f64r[i]=f64a[i]-f64b[i]; else if (sub===242) for(var i=0;i<2;i++) f64r[i]=f64a[i]*f64b[i]; else if (sub===243) for(var i=0;i<2;i++) f64r[i]=f64a[i]/f64b[i]; return r; }"
+
   -- Assign JS names for all functions & globals
   let mut funcNames : Array String := #[]
   let mut globalNames : Array String := #[]
@@ -540,14 +631,20 @@ def compileWasm2Js (m : WasmModule) : String := Id.run do
       | none => if g.valType == ValType.i64 then "0n" else "0"
     out := out.push s!"  var {nm} = {initStr};"
 
-  -- Initialize active data segments (encoded as base64 -> Uint8Array)
+  -- Initialize active & passive data segments (encoded as base64 -> Uint8Array)
   out := out.push "  function __b64ToBytes(b64) { if (typeof Buffer !== 'undefined') return Buffer.from(b64, 'base64'); var bin = atob(b64), a = new Uint8Array(bin.length); for (var i = 0; i < bin.length; i++) a[i] = bin.charCodeAt(i); return a; }"
-  for seg in m.datas do
+  out := out.push "  var __passiveData = {};"
+  out := out.push "  function __memInit(idx, dst, srcOff, len) { var d = __passiveData[idx]; if (d && len > 0) HEAPU8.set(d.subarray(srcOff, srcOff + len), dst); }"
+  for segIdx in [:m.datas.size] do
+    let seg := m.datas[segIdx]!
     if let some offExpr := seg.offsetExpr then
       if let some base := evalConstExpr offExpr then
         if !seg.data.isEmpty then
           let b64 := Encoding.base64Encode seg.data
           out := out.push s!"  HEAPU8.set(__b64ToBytes(\"{b64}\"), {base});"
+    else if !seg.data.isEmpty then
+      let b64 := Encoding.base64Encode seg.data
+      out := out.push s!"  __passiveData[{segIdx}] = __b64ToBytes(\"{b64}\");"
 
   -- Emit all defined functions
   let nImp := m.numImportedFuncs
