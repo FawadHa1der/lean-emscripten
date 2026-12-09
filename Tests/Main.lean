@@ -1029,6 +1029,270 @@ def testCompanionTools (r : TestRunner) : IO Unit := do
   r.check "G7 exeSuffix & wrapperSuffix match host platform"
     (exeSuffix == "" && wrapperSuffix == "")
 
+def testWasmSizePasses (r : TestRunner) : IO Unit := do
+  -- 8a. Exact ULEB128 & SLEB128 byte-length boundary checks (including negative SLEB128 edges)
+  r.checkEq "ulebByteLen 0" (Wasm.ulebByteLen 0) 1
+  r.checkEq "ulebByteLen 127" (Wasm.ulebByteLen 127) 1
+  r.checkEq "ulebByteLen 128" (Wasm.ulebByteLen 128) 2
+  r.checkEq "ulebByteLen 16383" (Wasm.ulebByteLen 16383) 2
+  r.checkEq "ulebByteLen 16384" (Wasm.ulebByteLen 16384) 3
+  r.checkEq "slebByteLen 0" (Wasm.slebByteLen 0) 1
+  r.checkEq "slebByteLen 63" (Wasm.slebByteLen 63) 1
+  r.checkEq "slebByteLen 64" (Wasm.slebByteLen 64) 2
+  r.checkEq "slebByteLen -1" (Wasm.slebByteLen (-1)) 1
+  r.checkEq "slebByteLen -64" (Wasm.slebByteLen (-64)) 1
+  r.checkEq "slebByteLen -65" (Wasm.slebByteLen (-65)) 2
+  r.checkEq "slebByteLen -8192" (Wasm.slebByteLen (-8192)) 2
+  r.checkEq "slebByteLen -8193" (Wasm.slebByteLen (-8193)) 3
+
+  -- 8b. dedupTypes: merges identical FuncTypes, drops unused types with gcUnused=true, skips GC modules
+  let dupTypeMod : Wasm.WasmModule := {
+    types := #[
+      { params := #[.i32], results := #[.i32] },
+      { params := #[.i32], results := #[.i32] }, -- duplicate of 0
+      { params := #[.i64], results := #[.i64] }  -- unused
+    ]
+    funcTypes := #[0, 1]
+    codes := #[
+      { locals := #[], instrs := #[.localGet 0, .call 1, .simple 0x0b] },
+      { locals := #[], instrs := #[.localGet 0, .i32Const 1, .simple 0x6a, .simple 0x0b] }
+    ]
+    exports := #[{ name := "f", kind := .func, index := 0 }]
+  }
+  let dd1 := Wasm.dedupTypes dupTypeMod false
+  r.checkEq "dedupTypes(gcUnused=false) merges duplicate types (3 -> 2)" dd1.types.size 2
+  r.checkEq "dedupTypes remaps funcTypes[1] to 0" dd1.funcTypes[1]! 0
+  let dd2 := Wasm.dedupTypes dupTypeMod true
+  r.checkEq "dedupTypes(gcUnused=true) also drops unused type (3 -> 1)" dd2.types.size 1
+  r.check "dedupTypes output passes wasm-validate" (← validateWasmBytes (Wasm.encodeModule dd2))
+
+  -- 8c. foldImmutableGlobalsAndGc: folds __memory_base=0 & small GOT consts, preserves mutable, GCs dead globals
+  let globMod : Wasm.WasmModule := {
+    types := #[{ params := #[.i32], results := #[.i32] }]
+    funcTypes := #[0]
+    globals := #[
+      { valType := .i32, mutable := false, init := #[.i32Const 0, .simple 0x0b] },   -- g0 = 0 (fold + GC)
+      { valType := .i32, mutable := true,  init := #[.i32Const 1024, .simple 0x0b] },-- g1 = mutable (keep!)
+      { valType := .i32, mutable := false, init := #[.i32Const 42, .simple 0x0b] }   -- g2 = 42 (fold + GC)
+    ]
+    codes := #[{
+      locals := #[]
+      instrs := #[
+        .globalGet 0, .localGet 0, .simple 0x6a, -- 0 + arg0
+        .globalGet 1, .simple 0x6a,
+        .globalGet 2, .simple 0x6a,
+        .simple 0x0b
+      ]
+    }]
+    exports := #[{ name := "run", kind := .func, index := 0 }]
+  }
+  let foldedG := Wasm.foldImmutableGlobalsAndGc globMod
+  r.checkEq "foldImmutableGlobalsAndGc keeps only mutable global (3 -> 1)" foldedG.globals.size 1
+  r.check "foldImmutableGlobalsAndGc remaps mutable globalGet 1 -> 0"
+    (foldedG.codes[0]!.instrs.any fun ins => match ins with | .globalGet 0 => true | _ => false)
+  r.check "foldImmutableGlobalsAndGc replaces immutable g2 with i32.const 42"
+    (foldedG.codes[0]!.instrs.any fun ins => match ins with | .i32Const 42 => true | _ => false)
+  r.check "foldImmutableGlobalsAndGc passes wasm-validate" (← validateWasmBytes (Wasm.encodeModule foldedG))
+
+  -- 8d. convertBlocksToIf: Pattern 1 (int cmp flip + eqz drop), Pattern 2 (if/else), IEEE-754 float NaN safety
+  let blkAr : Wasm.ModuleArities := { funcArity := #[(1, 0), (2, 1), (2, 1)], typeArity := #[(1, 0), (2, 1)] }
+  -- Pattern 1: block .empty; local.get 0; i32.const 10; i32.lt_s; br_if 0; local.get 0; i32.const 1; i32.add; local.set 0; end
+  let bPat1 : Wasm.FuncBody := {
+    locals := #[]
+    instrs := #[
+      .block .empty,
+        .localGet 0, .i32Const 10, .simple 0x48, .brIf 0,
+        .localGet 0, .i32Const 1, .simple 0x6a, .localSet 0,
+      .simple 0x0b,
+      .localGet 0, .simple 0x0b
+    ]
+  }
+  let bPat1Out := Wasm.convertBlocksToIf blkAr bPat1
+  r.check "convertBlocksToIf Pattern 1 converts block+br_if to if"
+    (bPat1Out.instrs.any fun ins => match ins with | .«if» .empty => true | _ => false)
+  r.check "convertBlocksToIf Pattern 1 flips i32.lt_s (0x48) -> i32.ge_s (0x4e)"
+    (bPat1Out.instrs.any fun ins => match ins with | .simple 0x4e => true | _ => false)
+  r.check "convertBlocksToIf Pattern 1 removes br_if 0"
+    (!bPat1Out.instrs.any fun ins => match ins with | .brIf 0 => true | _ => false)
+
+  -- Pattern 1 IEEE-754 float NaN guard: f64.lt (0x63) MUST NOT flip to f64.ge (0x66); must append i32.eqz (0x45)!
+  let bFloatGuard : Wasm.FuncBody := {
+    locals := #[]
+    instrs := #[
+      .block .empty,
+        .localGet 0, .localGet 1, .simple 0x63, .brIf 0,
+        .i32Const 1, .localSet 2,
+      .simple 0x0b,
+      .localGet 2, .simple 0x0b
+    ]
+  }
+  let bFloatOut := Wasm.convertBlocksToIf blkAr bFloatGuard
+  r.check "convertBlocksToIf NEVER flips f64.lt (0x63) to f64.ge (0x66)"
+    ((bFloatOut.instrs.any fun ins => match ins with | .simple 0x63 => true | _ => false) &&
+     !(bFloatOut.instrs.any fun ins => match ins with | .simple 0x66 => true | _ => false))
+  r.check "convertBlocksToIf emits i32.eqz (0x45) after f64.lt to preserve NaN semantics"
+    ((bFloatOut.instrs.any fun ins => match ins with | .simple 0x45 => true | _ => false) &&
+     (bFloatOut.instrs.any fun ins => match ins with | .«if» .empty => true | _ => false))
+
+  -- Pattern 2: nested block if/else conversion + wasm-validate
+  let ifElseMod : Wasm.WasmModule := {
+    types := #[{ params := #[.i32], results := #[.i32] }]
+    funcTypes := #[0]
+    codes := #[{
+      locals := #[{ count := 1, valType := .i32 }]
+      instrs := #[
+        .block .empty,
+          .block .empty,
+            .localGet 0, .simple 0x45, .brIf 0,
+            .i32Const 10, .localSet 1,
+            .br 1,
+          .simple 0x0b,
+          .i32Const 20, .localSet 1,
+        .simple 0x0b,
+        .localGet 1, .simple 0x0b
+      ]
+    }]
+    exports := #[{ name := "choose", kind := .func, index := 0 }]
+  }
+  let ifElseBody := Wasm.convertBlocksToIf (Wasm.buildModuleArities ifElseMod) ifElseMod.codes[0]!
+  r.check "convertBlocksToIf Pattern 2 produces if + else and drops double i32.eqz"
+    ((ifElseBody.instrs.any fun ins => match ins with | .«if» .empty => true | _ => false) &&
+     (ifElseBody.instrs.any fun ins => match ins with | .simple 0x05 => true | _ => false) &&
+     !(ifElseBody.instrs.any fun ins => match ins with | .simple 0x45 => true | _ => false))
+  let ifElseModOpt := { ifElseMod with codes := #[ifElseBody] }
+  r.check "convertBlocksToIf Pattern 2 passes wasm-validate" (← validateWasmBytes (Wasm.encodeModule ifElseModOpt))
+
+  -- 8e. stackForwardSingleUseLocals: valid neutral forwarding vs non-zero stack rejection
+  let sfFt : Wasm.FuncType := { params := #[.i32], results := #[.i32] }
+  let sfAr : Wasm.ModuleArities := { funcArity := #[(1, 1)], typeArity := #[(1, 1)] }
+  let sfGood : Wasm.FuncBody := {
+    locals := #[{ count := 2, valType := .i32 }]
+    instrs := #[
+      .localGet 0, .localSet 1,               -- set local 1
+      .i32Const 7, .localSet 2,               -- stack-neutral 0->0
+      .localGet 1, .localGet 2, .simple 0x6a, -- get local 1 at stk==0!
+      .simple 0x0b
+    ]
+  }
+  let sfGoodOut := Wasm.stackForwardSingleUseLocals sfAr sfFt sfGood
+  r.check "stackForwardSingleUseLocals removes single-use set/get across neutral ops"
+    (!(sfGoodOut.instrs.any fun ins => match ins with | .localSet 1 => true | _ => false) &&
+     !(sfGoodOut.instrs.any fun ins => match ins with | .localGet 1 => true | _ => false))
+  let sfBadOrder : Wasm.FuncBody := {
+    locals := #[{ count := 1, valType := .i32 }]
+    instrs := #[
+      .localGet 0, .localSet 1,
+      .i32Const 99,               -- pushes 1 value: stk == 1 right before local.get 1!
+      .localGet 1, .simple 0x6b,  -- i32.sub (99 - arg0): MUST NOT swap to (arg0 - 99)!
+      .simple 0x0b
+    ]
+  }
+  let sfBadOut := Wasm.stackForwardSingleUseLocals sfAr sfFt sfBadOrder
+  r.check "stackForwardSingleUseLocals refuses forwarding when stack depth != 0 (preserves operand order)"
+    ((sfBadOut.instrs.any fun ins => match ins with | .localSet 1 => true | _ => false) &&
+     (sfBadOut.instrs.any fun ins => match ins with | .localGet 1 => true | _ => false))
+
+  -- 8f. packAndReorderLocals: drops unused locals, merges ValType runs, orders hottest first
+  let packBody : Wasm.FuncBody := {
+    locals := #[{ count := 1, valType := .i32 }, { count := 1, valType := .i64 }, { count := 1, valType := .i32 }]
+    instrs := #[
+      .i32Const 1, .localSet 2, .localGet 2, .localGet 2, .simple 0x6a, .localSet 2,
+      .localGet 2, .simple 0x0b
+    ]
+  }
+  let packFt : Wasm.FuncType := { params := #[], results := #[.i32] }
+  let packOut := Wasm.packAndReorderLocals packFt packBody
+  r.checkEq "packAndReorderLocals drops unused locals & compresses decls (3 -> 1)" packOut.locals.size 1
+  r.check "packAndReorderLocals remaps hottest local 2 -> 0"
+    ((packOut.instrs.any fun ins => match ins with | .localGet 0 => true | _ => false) &&
+     !(packOut.instrs.any fun ins => match ins with | .localGet 2 => true | _ => false))
+
+  -- 8g. mergeDuplicateFunctions with elem table slots + fixed-point cascading merge
+  let elemMergeMod : Wasm.WasmModule := {
+    types := #[{ params := #[.i32], results := #[.i32] }]
+    tables := #[{ elemType := .funcref, limits := { flags := 1, initial := 2, maximum := some 2 } }]
+    funcTypes := #[0, 0, 0, 0, 0]
+    elements := #[.activeFuncs #[.i32Const 0, .simple 0x0b] #[1, 2]] -- TWO distinct slots for identical funcs!
+    codes := #[
+      -- fn 0 (exported): calls fn 3 and fn 4
+      { locals := #[], instrs := #[.localGet 0, .call 3, .call 4, .simple 0x0b] },
+      -- fn 1 and fn 2: identical funcs in elem table (should merge into 1, preserving 2 elem slots!)
+      { locals := #[], instrs := #[.localGet 0, .i32Const 5, .simple 0x6a, .simple 0x0b] },
+      { locals := #[], instrs := #[.localGet 0, .i32Const 5, .simple 0x6a, .simple 0x0b] },
+      -- fn 3 calls fn 1; fn 4 calls fn 2 (become identical in round 2 and cascade-merge!)
+      { locals := #[], instrs := #[.localGet 0, .call 1, .i32Const 2, .simple 0x6c, .simple 0x0b] },
+      { locals := #[], instrs := #[.localGet 0, .call 2, .i32Const 2, .simple 0x6c, .simple 0x0b] }
+    ]
+    exports := #[{ name := "entry", kind := .func, index := 0 }]
+  }
+  let mergedElem := Wasm.mergeDuplicateFunctions elemMergeMod
+  r.checkEq "mergeDuplicateFunctions merges elem duplicates + cascades callers (5 -> 3 funcs)"
+    mergedElem.codes.size 3
+  let elemSlotCount := match mergedElem.elements[0]! with
+    | .activeFuncs _ fidxs => fidxs.size
+    | _ => 0
+  r.checkEq "mergeDuplicateFunctions preserves distinct elem table slot count (2 slots)" elemSlotCount 2
+  r.check "mergeDuplicateFunctions elem-merged module passes wasm-validate"
+    (← validateWasmBytes (Wasm.encodeModule mergedElem))
+
+  -- 8h. lowMemoryUnused offset folding (i32 & i64) + safeHeap guard + zero-local & seenRead guard
+  let lowMemIn : Array Wasm.Instr := #[
+    .localGet 0, .i64Const 16, .simple 0x7c, .memOp 0x29 { align := 3, offset := 8 }, .simple 0x0b
+  ]
+  let lowMemFolded := Wasm.optimizeInstrs lowMemIn true true
+  let lowMemOk := match lowMemFolded.toList with
+    | [.localGet 0, .memOp 0x29 ma, .simple 0x0b] => ma.offset == 24 && ma.align == 3
+    | _ => false
+  r.check "optimizeInstrs(lowMemoryUnused=true, isMemory64=true) folds +16 into offset 8 -> 24" lowMemOk
+  let lowMemOff := Wasm.optimizeInstrs lowMemIn false true
+  r.check "optimizeInstrs(lowMemoryUnused=false) leaves +16 unfolded"
+    (lowMemOff.size == 5)
+  let zeroLocBody : Wasm.FuncBody := {
+    locals := #[{ count := 1, valType := .i64 }]
+    instrs := #[
+      .block .empty, .i64Const 0, .localSet 1, .simple 0x0b,
+      .localGet 1, .localGet 0, .simple 0x7c, .simple 0x0b
+    ]
+  }
+  let zeroLocOut := Wasm.simplifyLocalsAndCoalesce { params := #[.i64], results := #[.i64] } zeroLocBody
+  r.check "simplifyLocalsAndCoalesce folds zero-only non-param local across blocks"
+    (!(zeroLocOut.instrs.any fun ins => match ins with | .localGet 1 => true | _ => false) &&
+     (zeroLocOut.instrs.any fun ins => match ins with | .i64Const 0 => true | _ => false))
+  let readBeforeWriteBody : Wasm.FuncBody := {
+    locals := #[{ count := 1, valType := .i32 }]
+    instrs := #[
+      .localGet 1, .i32Const 5, .localSet 1, .localGet 1, .simple 0x6a, .simple 0x0b
+    ]
+  }
+  let rbwOut := Wasm.simplifyLocalsAndCoalesce { params := #[], results := #[.i32] } readBeforeWriteBody
+  r.check "simplifyLocalsAndCoalesce seenRead guard preserves pre-init read of default-zero local"
+    (match rbwOut.instrs[0]! with | .localGet 1 => true | _ => false)
+
+  -- 8i. reorderFunctionsByFrequency places hottest callee at lowest defined index & remaps name section
+  let mut rfTypes : Array Nat := #[]
+  let mut rfCodes : Array Wasm.FuncBody := #[]
+  let mut entryCalls : Array Wasm.Instr := #[]
+  -- 130 defined functions: fn 129 is called 10 times; all others 0 times
+  for _ in [:10] do entryCalls := entryCalls.push (.call 129)
+  entryCalls := entryCalls.push (.simple 0x0b)
+  rfTypes := rfTypes.push 0
+  rfCodes := rfCodes.push { locals := #[], instrs := entryCalls }
+  for _ in [1:130] do
+    rfTypes := rfTypes.push 0
+    rfCodes := rfCodes.push { locals := #[], instrs := #[.simple 0x0b] }
+  let rfMod : Wasm.WasmModule := {
+    types := #[{ params := #[], results := #[] }]
+    funcTypes := rfTypes
+    codes := rfCodes
+    exports := #[{ name := "main", kind := .func, index := 0 }]
+  }
+  let rfOpt := Wasm.reorderFunctionsByFrequency rfMod
+  let mainNewIdx := (rfOpt.getExport? "main").map (·.index) |>.getD 999
+  r.check "reorderFunctionsByFrequency moves hottest callee (fn 129 -> idx 0) & remaps calls"
+    (match rfOpt.codes[mainNewIdx]!.instrs[0]! with | .call 0 => true | _ => false)
+  r.check "reorderFunctionsByFrequency passes wasm-validate"
+    (← validateWasmBytes (Wasm.encodeModule rfOpt))
+
 def main : IO UInt32 := do
   let r : TestRunner := { passed := ← IO.mkRef 0, failed := ← IO.mkRef 0 }
   testEncodings r
@@ -1038,6 +1302,7 @@ def main : IO UInt32 := do
   testJsCompilerAndOptimizer r
   testSystemLibsPortsAndCompile r
   testCompanionTools r
+  testWasmSizePasses r
   let p ← r.passed.get
   let f ← r.failed.get
   IO.println s!"LeanEmscripten tests: {p} passed, {f} failed"

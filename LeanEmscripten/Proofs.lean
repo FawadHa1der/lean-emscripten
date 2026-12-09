@@ -2,6 +2,7 @@ import LeanEmscripten.Encoding.Leb128
 import LeanEmscripten.Encoding.Base64
 import LeanEmscripten.Encoding.Vlq
 import LeanEmscripten.Wasm.Types
+import LeanEmscripten.Wasm.SizePasses
 import LeanEmscripten.Utils
 
 namespace LeanEmscripten.Proofs
@@ -45,6 +46,12 @@ Theorems proved:
 28. `jsConstFold_sound` — Pure JS AST expression constant folding & boolean/ternary short-circuit semantic preservation
 29. `jsDeadBranch_sound` — Pure JS AST dead-branch (`if (true/false)`) & post-return unreachable statement elimination soundness
 30. `metaDceReach_sound` — JS↔Wasm MetaDCE reachability root preservation, edge closure, and monotonicity
+31. `negateIntCmp_sound` — Integer comparison negation involution, IEEE-754 float NaN exclusion, and exact `i32`/`i64` semantics
+32. `lowMemoryOffsetFold_sound` — `--low-memory-unused` effective-address equivalence for 32-bit and 64-bit linear memories
+33. `addReassoc_and_leftZero_sound` — Modular two's-complement add reassociation and left-zero identities (`i32`/`i64`)
+34. `stackForward_neutral_sound` — Single-use local stack forwarding across stack-neutral sequences
+35. `zeroLocal_elim_sound` — Wasm zero-initialized local write-elimination and read-folding soundness
+36. `ulebByteLen_mono_and_rearrangement` — `ulebByteLen` monotonicity and pairwise ULEB128 optimality of frequency reordering
 -/
 
 private theorem u8_ofNat_toNat (k : Nat) (hk : k < 256) : (UInt8.ofNat k).toNat = k := by
@@ -1553,5 +1560,212 @@ theorem metaDceReach_sound :
         apply List.mem_filter.mpr
         refine ⟨hedges e heIn, ?_⟩
         exact List.contains_iff_mem.mpr (ih e.1 (List.contains_iff_mem.mp heSrc))
+
+-- ============================================================================
+-- Pure Lean Wasm Size-Optimization Pass Proofs (Theorems 31–36)
+-- ============================================================================
+
+/-- Exact Wasm `i32` total-order comparison semantics for opcodes `0x46..0x4f`. -/
+def evalI32CmpOp (op : UInt8) (a b : Int32) : Option Bool :=
+  match op with
+  | 0x46 => some (a == b)
+  | 0x47 => some (a != b)
+  | 0x48 => some (a < b)
+  | 0x49 => some (a.toUInt32 < b.toUInt32)
+  | 0x4a => some (a > b)
+  | 0x4b => some (a.toUInt32 > b.toUInt32)
+  | 0x4c => some (a <= b)
+  | 0x4d => some (a.toUInt32 <= b.toUInt32)
+  | 0x4e => some (a >= b)
+  | 0x4f => some (a.toUInt32 >= b.toUInt32)
+  | _ => none
+
+/-- Exact Wasm `i64` total-order comparison semantics for opcodes `0x51..0x5a`. -/
+def evalI64CmpOp (op : UInt8) (a b : Int64) : Option Bool :=
+  match op with
+  | 0x51 => some (a == b)
+  | 0x52 => some (a != b)
+  | 0x53 => some (a < b)
+  | 0x54 => some (a.toUInt64 < b.toUInt64)
+  | 0x55 => some (a > b)
+  | 0x56 => some (a.toUInt64 > b.toUInt64)
+  | 0x57 => some (a <= b)
+  | 0x58 => some (a.toUInt64 <= b.toUInt64)
+  | 0x59 => some (a >= b)
+  | 0x5a => some (a.toUInt64 >= b.toUInt64)
+  | _ => none
+
+/-- **Theorem 31 (Integer Comparison Negation Involution & IEEE-754 Float Safety)**:
+Directly against production [`Wasm.negateIntCmpOpcode?`](LeanEmscripten/Wasm/SizePasses.lean):
+(a) **Involution**: negating any negated opcode returns the original opcode;
+(b) **IEEE-754 Safety**: every `f32`/`f64` comparison opcode (`0x5b..0x66`) returns `none` (never flipped,
+    preserving NaN semantics);
+(c) **Exact `i32`/`i64` Semantics**: for EVERY total-order `i32` or `i64` comparison opcode and ALL
+    operands `a, b`, evaluating the flipped opcode produces the exact boolean negation `!r`. -/
+theorem negateIntCmp_sound :
+    (∀ op neg, Wasm.negateIntCmpOpcode? op = some neg → Wasm.negateIntCmpOpcode? neg = some op) ∧
+    (∀ op : UInt8, (0x5b ≤ op ∧ op ≤ 0x66) → Wasm.negateIntCmpOpcode? op = none) ∧
+    (∀ (op neg : UInt8) (a b : Int32) (r : Bool),
+      Wasm.negateIntCmpOpcode? op = some neg → evalI32CmpOp op a b = some r →
+      evalI32CmpOp neg a b = some (!r)) ∧
+    (∀ (op neg : UInt8) (a b : Int64) (r : Bool),
+      Wasm.negateIntCmpOpcode? op = some neg → evalI64CmpOp op a b = some r →
+      evalI64CmpOp neg a b = some (!r)) := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro op neg hneg
+    unfold Wasm.negateIntCmpOpcode? at hneg
+    split at hneg <;> simp at hneg
+    all_goals subst hneg; rfl
+  · intro op ⟨hlo, hhi⟩
+    unfold Wasm.negateIntCmpOpcode?
+    split <;> try rfl
+    all_goals (exfalso; revert hlo hhi; decide)
+  · intro op neg a b r hneg hev
+    unfold evalI32CmpOp at hev
+    split at hev <;> simp [Wasm.negateIntCmpOpcode?] at hneg hev
+    all_goals subst hneg; subst hev; simp only [evalI32CmpOp, Option.some.injEq]
+    all_goals
+      apply Bool.eq_iff_iff.mpr
+      simp only [Bool.not_eq_true', bne_iff_ne, beq_iff_eq, decide_eq_true_eq, decide_eq_false_iff_not,
+        gt_iff_lt, ge_iff_le, Int32.lt_iff_toInt_lt, Int32.le_iff_toInt_le,
+        UInt32.lt_iff_toNat_lt, UInt32.le_iff_toNat_le]
+      first | (by_cases h : a = b <;> simp [h]) | omega
+  · intro op neg a b r hneg hev
+    unfold evalI64CmpOp at hev
+    split at hev <;> simp [Wasm.negateIntCmpOpcode?] at hneg hev
+    all_goals subst hneg; subst hev; simp only [evalI64CmpOp, Option.some.injEq]
+    all_goals
+      apply Bool.eq_iff_iff.mpr
+      simp only [Bool.not_eq_true', bne_iff_ne, beq_iff_eq, decide_eq_true_eq, decide_eq_false_iff_not,
+        gt_iff_lt, ge_iff_le, Int64.lt_iff_toInt_lt, Int64.le_iff_toInt_le,
+        UInt64.lt_iff_toNat_lt, UInt64.le_iff_toNat_le]
+      first | (by_cases h : a = b <;> simp [h]) | omega
+
+/-- **Theorem 32 (`--low-memory-unused` Memory Offset Folding Soundness)**:
+For BOTH 64-bit (`UInt64`) and 32-bit (`UInt32`) linear memories, whenever `p + c` does not wrap
+past `2^64` (resp. `2^32`), folding `add(p, c)` into the static `MemArg.offset` produces the
+EXACT same unbounded effective memory address `p + (off + c)`. -/
+theorem lowMemoryOffsetFold_sound :
+    (∀ (p : UInt64) (c off : Nat), p.toNat + c < UInt64.size →
+      (p + UInt64.ofNat c).toNat + off = p.toNat + (off + c)) ∧
+    (∀ (p : UInt32) (c off : Nat), p.toNat + c < UInt32.size →
+      (p + UInt32.ofNat c).toNat + off = p.toNat + (off + c)) := by
+  refine ⟨?_, ?_⟩
+  · intro p c off hnoWrap
+    have hc : (UInt64.ofNat c).toNat = c % UInt64.size := by
+      simp [UInt64.toNat, UInt64.ofNat, UInt64.size]
+    have hsz : UInt64.size = 2 ^ 64 := rfl
+    rw [UInt64.toNat_add, hc, hsz]
+    rw [hsz] at hnoWrap
+    have hcLt : c < 2 ^ 64 := by omega
+    rw [Nat.mod_eq_of_lt hcLt, Nat.mod_eq_of_lt hnoWrap]
+    omega
+  · intro p c off hnoWrap
+    have hc : (UInt32.ofNat c).toNat = c % UInt32.size := by
+      simp [UInt32.toNat, UInt32.ofNat, UInt32.size]
+    have hsz : UInt32.size = 2 ^ 32 := rfl
+    rw [UInt32.toNat_add, hc, hsz]
+    rw [hsz] at hnoWrap
+    have hcLt : c < 2 ^ 32 := by omega
+    rw [Nat.mod_eq_of_lt hcLt, Nat.mod_eq_of_lt hnoWrap]
+    omega
+
+/-- **Theorem 33 (Modular Constant-Add Reassociation & Left-Zero Identities)**:
+For ALL 64-bit and 32-bit unsigned/two's-complement words (even with wraparound):
+`(x + a) + b = x + (a + b)`, `0 + x = x`, `0 ||| x = x`, and `0 ^^^ x = x`. -/
+theorem addReassoc_and_leftZero_sound :
+    (∀ x a b : UInt64, (x + a) + b = x + (a + b)) ∧
+    (∀ x : UInt64, 0 + x = x ∧ (0 ||| x) = x ∧ (0 ^^^ x) = x) ∧
+    (∀ x a b : UInt32, (x + a) + b = x + (a + b)) ∧
+    (∀ x : UInt32, 0 + x = x ∧ (0 ||| x) = x ∧ (0 ^^^ x) = x) := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro x a b; exact UInt64.add_assoc x a b
+  · intro x
+    refine ⟨UInt64.zero_add x, ?_, ?_⟩
+    · apply UInt64.eq_of_toBitVec_eq; simp
+    · apply UInt64.eq_of_toBitVec_eq; simp
+  · intro x a b; exact UInt32.add_assoc x a b
+  · intro x
+    refine ⟨UInt32.zero_add x, ?_, ?_⟩
+    · apply UInt32.eq_of_toBitVec_eq; simp
+    · apply UInt32.eq_of_toBitVec_eq; simp
+
+private theorem evalMini_append (xs ys : List MiniInstr) (st : StackState) :
+    evalMini (xs ++ ys) st =
+      match evalMini xs st with
+      | some st' => evalMini ys st'
+      | none => none := by
+  induction xs generalizing st with
+  | nil => rfl
+  | cons i is ih =>
+    simp only [List.cons_append, evalMini]
+    cases h : stepMini i st with
+    | none => rfl
+    | some st1 => exact ih st1
+
+/-- **Theorem 34 (Stack Forwarding Across Stack-Neutral Sequences Soundness)**:
+If an intervening instruction sequence `mid` is strictly stack-neutral (behaves identically with any
+extra value `v` held underneath on the stack) and never modifies local `x`, then keeping `v` directly
+on the operand stack (eliminating BOTH `local.set x` and `local.get x`) produces the EXACT same
+final operand stack and identical values for every local `j ≠ x`. -/
+theorem stackForward_neutral_sound
+    (x : Nat) (v : UInt32) (stk : List UInt32) (locs locs' : Nat → UInt32) (mid : List MiniInstr)
+    (hMidBase : evalMini mid (stk, fun j => if j == x then v else locs j) =
+      some (stk, fun j => if j == x then v else locs' j))
+    (hMidUnder : evalMini mid (v :: stk, locs) = some (v :: stk, locs')) :
+    ∃ locsSet,
+      evalMini ([.localSet x] ++ mid ++ [.localGet x]) (v :: stk, locs) = some (v :: stk, locsSet) ∧
+      evalMini mid (v :: stk, locs) = some (v :: stk, locs') ∧
+      (∀ j, j ≠ x → locsSet j = locs' j) := by
+  refine ⟨fun j => if j == x then v else locs' j, ?_, hMidUnder, ?_⟩
+  · rw [List.append_assoc, evalMini_append]
+    simp only [evalMini, stepMini]
+    rw [evalMini_append, hMidBase]
+    simp [evalMini, stepMini]
+  · intro j hj
+    have hne : (j == x) = false := beq_false_of_ne hj
+    simp [hne]
+
+/-- **Theorem 35 (Wasm Zero-Initialized Local Elimination Soundness)**:
+In our small-step stack machine, whenever local `y` currently holds `0`:
+(a) `[.i32Const 0, .localSet y]` is a complete no-op (`evalMini [.i32Const 0, .localSet y] = some (stk, locs)`);
+(b) `[.localGet y]` is observationally identical to `[.i32Const 0]`. -/
+theorem zeroLocal_elim_sound (y : Nat) (stk : List UInt32) (locs : Nat → UInt32) (hy : locs y = 0) :
+    evalMini [.i32Const 0, .localSet y] (stk, locs) = some (stk, locs) ∧
+    evalMini [.localGet y] (stk, locs) = evalMini [.i32Const 0] (stk, locs) := by
+  refine ⟨?_, ?_⟩
+  · simp only [evalMini, stepMini]
+    congr 1; congr 1
+    funext j
+    by_cases h : j = y
+    · subst h; simp [hy]
+    · have hne : (j == y) = false := beq_false_of_ne h
+      simp [hne]
+  · simp [evalMini, stepMini, hy]
+
+/-- **Theorem 36 (`ulebByteLen` Monotonicity & Frequency-Reordering Pairwise Optimality)**:
+Directly against production [`Wasm.ulebByteLen`](LeanEmscripten/Wasm/SizePasses.lean):
+(a) **Monotonicity**: `a ≤ b → Wasm.ulebByteLen a ≤ Wasm.ulebByteLen b`;
+(b) **Rearrangement Optimality**: for any two functions with reference counts `c₁ ≥ c₂` and target
+    indices `i₁ ≤ i₂`, assigning the hotter function (`c₁`) to the smaller index (`i₁`) always achieves
+    `≤` total ULEB128 encoding bytes across `code` + `element` sections! -/
+theorem ulebByteLen_mono_and_rearrangement :
+    (∀ a b : Nat, a ≤ b → Wasm.ulebByteLen a ≤ Wasm.ulebByteLen b) ∧
+    (∀ c₁ c₂ i₁ i₂ : Nat, c₂ ≤ c₁ → i₁ ≤ i₂ →
+      c₁ * Wasm.ulebByteLen i₁ + c₂ * Wasm.ulebByteLen i₂ ≤
+      c₁ * Wasm.ulebByteLen i₂ + c₂ * Wasm.ulebByteLen i₁) := by
+  have hmono : ∀ a b : Nat, a ≤ b → Wasm.ulebByteLen a ≤ Wasm.ulebByteLen b := by
+    intro a b hab
+    unfold Wasm.ulebByteLen
+    repeat (split <;> try omega)
+  refine ⟨hmono, ?_⟩
+  intro c₁ c₂ i₁ i₂ hc hi
+  have hl := hmono i₁ i₂ hi
+  have hdiff : (c₁ - c₂) * Wasm.ulebByteLen i₁ ≤ (c₁ - c₂) * Wasm.ulebByteLen i₂ :=
+    Nat.mul_le_mul_left (c₁ - c₂) hl
+  have h1 : c₁ = c₂ + (c₁ - c₂) := (Nat.add_sub_of_le hc).symm
+  rw [h1]
+  simp only [Nat.add_mul]
+  omega
 
 end LeanEmscripten.Proofs

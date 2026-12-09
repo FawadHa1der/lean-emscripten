@@ -445,6 +445,7 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
       stripProducers := optLevel >= 2 || shrinkLevel >= 1
       stripTargetFeatures := !s.getBool "MAIN_MODULE" && !s.getBool "SIDE_MODULE" && debugLevel == 0 && (optLevel >= 2 || shrinkLevel >= 1)
       zeroFilledMemory := !s.getBool "IMPORTED_MEMORY" && !s.getBool "SIDE_MODULE"
+      lowMemoryUnused := s.getInt "GLOBAL_BASE" >= 1024 && !s.getBool "SIDE_MODULE" && !s.getBool "STANDALONE_WASM"
       safeHeap := s.getBool "SAFE_HEAP"
       fpcastEmu := s.getBool "EMULATE_FUNCTION_POINTER_CASTS"
       asyncify := s.getInt "ASYNCIFY" == 1

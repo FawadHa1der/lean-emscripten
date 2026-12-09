@@ -5,6 +5,7 @@ import LeanEmscripten.Wasm.Types
 import LeanEmscripten.Wasm.Parser
 import LeanEmscripten.Wasm.Encoder
 import LeanEmscripten.Wasm.Asyncify
+import LeanEmscripten.Wasm.SizePasses
 
 namespace LeanEmscripten.Wasm
 
@@ -17,6 +18,7 @@ structure WasmOptOptions where
   stripProducers          : Bool := false
   stripTargetFeatures     : Bool := false
   zeroFilledMemory        : Bool := false
+  lowMemoryUnused         : Bool := false
   safeHeap                : Bool := false
   fpcastEmu               : Bool := false
   asyncify                : Bool := false
@@ -75,7 +77,7 @@ private def totalLocalCount (ft : FuncType) (body : FuncBody) : Nat :=
   body.locals.foldl (init := ft.params.size) fun acc ld => acc + ld.count
 
 /-- Peephole & constant-folding optimizer for a single function's instruction stream. -/
-def optimizeInstrs (instrs : Array Instr) : Array Instr := Id.run do
+def optimizeInstrs (instrs : Array Instr) (lowMemoryUnused : Bool := false) (isMemory64 : Bool := false) : Array Instr := Id.run do
   let mut out : Array Instr := Array.mkEmpty instrs.size
   let mut i := 0
   let mut deadDepth : Option Nat := none
@@ -434,6 +436,92 @@ def optimizeInstrs (instrs : Array Instr) : Array Instr := Id.run do
           i := i + 1; continue
         | _, _ => pure ()
 
+      -- Peephole 4b: left-zero identity (`0 + leaf -> leaf`, e.g. after folding `__memory_base = 0`!)
+      if out.size >= 2 then
+        let isPureLeaf (x : Instr) : Bool :=
+          match x with
+          | .i32Const _ | .i64Const _ | .f32Const _ | .f64Const _ | .localGet _ => true
+          | _ => false
+        match out[out.size - 2]!, out[out.size - 1]!, ins with
+        | .i32Const 0, leaf, .simple 0x6a
+        | .i32Const 0, leaf, .simple 0x72
+        | .i32Const 0, leaf, .simple 0x73 =>
+          if isPureLeaf leaf then
+            out := out.pop.pop.push leaf
+            i := i + 1; continue
+        | .i64Const 0, leaf, .simple 0x7c
+        | .i64Const 0, leaf, .simple 0x84
+        | .i64Const 0, leaf, .simple 0x85 =>
+          if isPureLeaf leaf then
+            out := out.pop.pop.push leaf
+            i := i + 1; continue
+        | _, _, _ => pure ()
+
+      -- Peephole 4c: consecutive constant add reassociation (`x + A + B -> x + (A+B)`)
+      if out.size >= 3 then
+        match out[out.size - 3]!, out[out.size - 2]!, out[out.size - 1]!, ins with
+        | .i64Const a, .simple 0x7c, .i64Const b, .simple 0x7c =>
+          let sum := (Int64.ofInt a + Int64.ofInt b).toInt
+          out := out.pop.pop.pop
+          if sum != 0 then
+            out := out.push (.i64Const sum) |>.push (.simple 0x7c)
+          i := i + 1; continue
+        | .i32Const a, .simple 0x6a, .i32Const b, .simple 0x6a =>
+          let sum := (Int32.ofInt a + Int32.ofInt b).toInt
+          out := out.pop.pop.pop
+          if sum != 0 then
+            out := out.push (.i32Const sum) |>.push (.simple 0x6a)
+          i := i + 1; continue
+        | _, _, _, _ => pure ()
+
+      -- Peephole 4d: `--low-memory-unused` constant offset folding into Wasm memory 0 load/store immediates
+      -- Safe whenever `ma.memIdx.getD 0 == 0`, `0 <= c`, and `ma.offset + c < 1024`
+      if lowMemoryUnused then
+        match ins with
+        | .memOp op ma =>
+          if ma.memIdx.getD 0 == 0 && 0x28 <= op && op <= 0x35 then -- loads: stack [addr] -> [val]
+            if out.size >= 2 then
+              let foldedC? : Option Nat :=
+                match out[out.size - 2]!, out[out.size - 1]! with
+                | .i64Const c, .simple 0x7c =>
+                  if isMemory64 && c >= 0 && c < 1024 && ma.offset + c.toNat < 1024 then some c.toNat else none
+                | .i32Const c, .simple 0x6a =>
+                  if !isMemory64 && c >= 0 && c < 1024 && ma.offset + c.toNat < 1024 then some c.toNat else none
+                | _, _ => none
+              if let some cNat := foldedC? then
+                out := out.pop.pop.push (.memOp op { ma with offset := ma.offset + cNat })
+                i := i + 1; continue
+          else if ma.memIdx.getD 0 == 0 && 0x36 <= op && op <= 0x3e then -- stores with 1-instr pure value: [addr + c, pureVal]
+            if out.size >= 3 then
+              let valIns := out[out.size - 1]!
+              let isPureVal := match valIns with
+                | .localGet _ | .i32Const _ | .i64Const _ | .f32Const _ | .f64Const _ => true
+                | _ => false
+              if isPureVal then
+                let foldedC? : Option Nat :=
+                  match out[out.size - 3]!, out[out.size - 2]! with
+                  | .i64Const c, .simple 0x7c =>
+                    if isMemory64 && c >= 0 && c < 1024 && ma.offset + c.toNat < 1024 then some c.toNat else none
+                  | .i32Const c, .simple 0x6a =>
+                    if !isMemory64 && c >= 0 && c < 1024 && ma.offset + c.toNat < 1024 then some c.toNat else none
+                  | _, _ => none
+                if let some cNat := foldedC? then
+                  out := out.pop.pop.pop.push valIns |>.push (.memOp op { ma with offset := ma.offset + cNat })
+                  i := i + 1; continue
+        | .atomicMem sub ma =>
+          if ma.memIdx.getD 0 == 0 && 0x10 <= sub && sub <= 0x16 && out.size >= 2 then -- atomic loads
+            let foldedC? : Option Nat :=
+              match out[out.size - 2]!, out[out.size - 1]! with
+              | .i64Const c, .simple 0x7c =>
+                if isMemory64 && c >= 0 && c < 1024 && ma.offset + c.toNat < 1024 then some c.toNat else none
+              | .i32Const c, .simple 0x6a =>
+                if !isMemory64 && c >= 0 && c < 1024 && ma.offset + c.toNat < 1024 then some c.toNat else none
+              | _, _ => none
+            if let some cNat := foldedC? then
+              out := out.pop.pop.push (.atomicMem sub { ma with offset := ma.offset + cNat })
+              i := i + 1; continue
+        | _ => pure ()
+
       out := out.push ins
       -- Enter dead-code skipping after unconditional branch/return/unreachable
       match ins with
@@ -445,25 +533,48 @@ def optimizeInstrs (instrs : Array Instr) : Array Instr := Id.run do
   return out
 
 /--
-Binaryen-style `--simplify-locals` + copy-local elimination:
+Binaryen-style `--simplify-locals` + copy-local & constant-local elimination:
 1. Converts write-only locals (zero `local.get` reads) from `local.set x` -> `drop` and `local.tee x` -> eliminated.
 2. Eliminates single-write/single-read stack-forwarding pairs (`local.set x; local.get x` -> leave value on stack!).
 3. Eliminates copy locals of immutable parameters (`local.get p; local.set y` where `p` is never written & `y` is written once -> rewrite `local.get y` to `local.get p`!).
+4. Eliminates zero-only non-param locals: since Wasm zero-initializes every non-param local, any non-param
+   local `y` whose writes are ALL `i32.const 0; local.set y` or `i64.const 0; local.set y` is provably `0`
+   at every program point (even across blocks/loops, e.g. PIC `__memory_base = 0` copied into a local!).
+5. Propagates top-level single-write small scalar constants (`const; local.set y` before any control flow).
 -/
 def simplifyLocalsAndCoalesce (ft : FuncType) (body : FuncBody) : FuncBody := Id.run do
   let nParams := ft.params.size
   let instrs := body.instrs
   let mut reads : Std.HashMap Nat Nat := {}
   let mut writes : Std.HashMap Nat Nat := {}
-  for ins in instrs do
-    match ins with
+  let mut zeroWrites : Std.HashMap Nat (Nat × Instr) := {} -- local -> (count of const-0 sets, const-0 instr)
+  for k in [:instrs.size] do
+    match instrs[k]! with
     | .localGet x => reads := reads.insert x (reads.getD x 0 + 1)
-    | .localSet x | .localTee x => writes := writes.insert x (writes.getD x 0 + 1)
+    | .localSet x =>
+      writes := writes.insert x (writes.getD x 0 + 1)
+      if x >= nParams && k > 0 then
+        match instrs[k - 1]! with
+        | .i32Const 0 =>
+          let (c, _) := zeroWrites.getD x (0, .i32Const 0)
+          zeroWrites := zeroWrites.insert x (c + 1, .i32Const 0)
+        | .i64Const 0 =>
+          let (c, _) := zeroWrites.getD x (0, .i64Const 0)
+          zeroWrites := zeroWrites.insert x (c + 1, .i64Const 0)
+        | _ => pure ()
+    | .localTee x => writes := writes.insert x (writes.getD x 0 + 1)
     | _ => pure ()
 
-  -- Detect immutable-param copy locals: non-param `y` with `writes[y] == 1` written by `local.get p; local.set y` where `writes[p] == 0` and `p < nParams`
-  -- (Ensure the copy is at top-level control flow depth 0 before any branch/loop so `y` is guaranteed initialized on every path!)
+  -- Any non-param local `y` whose EVERY write is `const 0; local.set y` is provably `0` everywhere!
+  let mut constLocal : Std.HashMap Nat Instr := {}
+  for (y, (zc, zins)) in zeroWrites.toList do
+    if zc > 0 && zc == writes.getD y 0 then
+      constLocal := constLocal.insert y zins
+
+  -- Detect top-level immutable-param copy locals & single-write small constant locals
+  -- Only sound when `y` has NOT been read earlier (prevents clobbering default-zero reads!)
   let mut copySrc : Std.HashMap Nat Nat := {}
+  let mut seenRead : Std.HashSet Nat := {}
   let mut ctrlDepth : Nat := 0
   let mut seenControl := false
   for k in [:instrs.size] do
@@ -474,10 +585,23 @@ def simplifyLocalsAndCoalesce (ft : FuncType) (body : FuncBody) : FuncBody := Id
     | .simple 0x0b | .delegate _ =>
       if ctrlDepth > 0 then ctrlDepth := ctrlDepth - 1
     | .localGet p =>
+      seenRead := seenRead.insert p
       if !seenControl && ctrlDepth == 0 && p < nParams && writes.getD p 0 == 0 then
         if let some (.localSet y) := instrs[k + 1]? then
-          if y >= nParams && writes.getD y 0 == 1 then
+          if y >= nParams && writes.getD y 0 == 1 && !constLocal.contains y && !seenRead.contains y then
             copySrc := copySrc.insert y p
+    | .i32Const c =>
+      if !seenControl && ctrlDepth == 0 then
+        if let some (.localSet y) := instrs[k + 1]? then
+          if y >= nParams && writes.getD y 0 == 1 && !constLocal.contains y && !seenRead.contains y &&
+             (slebByteLen c <= 2 || reads.getD y 0 <= 1) then
+            constLocal := constLocal.insert y (.i32Const c)
+    | .i64Const c =>
+      if !seenControl && ctrlDepth == 0 then
+        if let some (.localSet y) := instrs[k + 1]? then
+          if y >= nParams && writes.getD y 0 == 1 && !constLocal.contains y && !seenRead.contains y &&
+             (slebByteLen c <= 2 || reads.getD y 0 <= 1) then
+            constLocal := constLocal.insert y (.i64Const c)
     | _ => pure ()
 
   let mut out : Array Instr := Array.mkEmpty instrs.size
@@ -485,12 +609,20 @@ def simplifyLocalsAndCoalesce (ft : FuncType) (body : FuncBody) : FuncBody := Id
   while i < instrs.size do
     let ins := instrs[i]!
     match ins with
+    | .i32Const _ | .i64Const _ =>
+      if let some (.localSet y) := instrs[i + 1]? then
+        if constLocal.contains y then
+          i := i + 2; continue
+      out := out.push ins; i := i + 1
     | .localGet p =>
       if let some (.localSet y) := instrs[i + 1]? then
         if copySrc.get? y == some p then
           i := i + 2; continue
-      let target := copySrc.getD p p
-      out := out.push (.localGet target)
+      if let some cIns := constLocal.get? p then
+        out := out.push cIns
+      else
+        let target := copySrc.getD p p
+        out := out.push (.localGet target)
       i := i + 1
     | .localSet x =>
       if reads.getD x 0 == 0 then
@@ -561,8 +693,15 @@ def eliminateUnusedLocals (ft : FuncType) (body : FuncBody) : FuncBody := Id.run
 
   return { body with locals := packed, instrs := newInstrs }
 
-/-- Safe leaf/straight-line small-function inliner (`-O2`/`-O3`/`-Os`/`-Oz`). -/
-def inlineSmallFunctions (m : WasmModule) (maxCalleeInstrs : Nat := 16) : WasmModule := Id.run do
+/--
+Size-aware safe leaf/straight-line small-function inliner (`-O2`/`-O3`/`-Os`/`-Oz`):
+- Multi-caller functions are ONLY inlined when ultra-tiny (`<= 4` instrs, 0 extra locals, `<= 2` params)
+  so inlining never bloats hot callers.
+- Single-caller non-exported, non-address-taken functions are inlined up to `maxSingleCallerInstrs`
+  (strictly shrinks total binary size once `gcDeadFunctions` removes the now-dead callee!).
+Returns `(updatedModule, modifiedDefinedFuncIndices)`.
+-/
+def inlineSmallFunctionsTracked (m : WasmModule) (maxSingleCallerInstrs : Nat := 28) : WasmModule × Std.HashSet Nat := Id.run do
   let nImp := m.numImportedFuncs
   let isZeroable : ValType → Bool
     | .i32 | .i64 | .f32 | .f64 => true
@@ -574,17 +713,29 @@ def inlineSmallFunctions (m : WasmModule) (maxCalleeInstrs : Nat := 16) : WasmMo
     | .f64 => .f64Const 0
     | _ => .i32Const 0
 
-  -- Count direct call sites per defined function (for single-caller heuristics)
+  -- Count direct call sites and identify address-taken / exported functions
   let mut callCount : Std.HashMap Nat Nat := {}
+  let mut addrTaken : Std.HashSet Nat := {}
+  for ex in m.exports do
+    if ex.kind == .func then addrTaken := addrTaken.insert ex.index
+  if let some s := m.start then addrTaken := addrTaken.insert s
+  for el in m.elements do
+    if let .activeFuncs _ fidxs := el then
+      for f in fidxs do addrTaken := addrTaken.insert f
+  for g in m.globals do
+    for ins in g.init do
+      if let .refFunc f := ins then addrTaken := addrTaken.insert f
   for body in m.codes do
     for ins in body.instrs do
-      if let .call c := ins then
-        callCount := callCount.insert c (callCount.getD c 0 + 1)
+      match ins with
+      | .call c | .returnCall c => callCount := callCount.insert c (callCount.getD c 0 + 1)
+      | .refFunc f => addrTaken := addrTaken.insert f
+      | _ => pure ()
 
-  -- Never inline exported functions (preserves exact export/stack-trace/patch boundaries e.g. lean_apply_*)
   let mut exportedFuncs : Std.HashSet Nat := {}
   for ex in m.exports do
     if ex.kind == .func then exportedFuncs := exportedFuncs.insert ex.index
+  if let some s := m.start then exportedFuncs := exportedFuncs.insert s
 
   -- Identify safe straight-line leaf candidates
   let mut inlineable : Std.HashMap Nat (FuncType × FuncBody) := {}
@@ -592,8 +743,12 @@ def inlineSmallFunctions (m : WasmModule) (maxCalleeInstrs : Nat := 16) : WasmMo
     let fIdx := nImp + ci
     if exportedFuncs.contains fIdx then continue
     let body := m.codes[ci]!
-    if body.instrs.size == 0 || body.instrs.size > maxCalleeInstrs + 1 then continue
+    if body.instrs.size == 0 then continue
+    let bodyOps := body.instrs.size - 1 -- excluding final `end`
+    let isSingleCaller := !addrTaken.contains fIdx && callCount.getD fIdx 0 == 1
     let some ft := m.getFunctionType? fIdx | continue
+    let isUltraTiny := bodyOps <= 4 && body.locals.isEmpty && ft.params.size <= 2
+    if !isUltraTiny && !(isSingleCaller && bodyOps <= maxSingleCallerInstrs) then continue
     if ft.results.size > 1 then continue
     if !ft.params.all isZeroable || !body.locals.all (fun ld => isZeroable ld.valType) then continue
     let mut safe := true
@@ -613,8 +768,9 @@ def inlineSmallFunctions (m : WasmModule) (maxCalleeInstrs : Nat := 16) : WasmMo
     if safe then
       inlineable := inlineable.insert fIdx (ft, body)
 
-  if inlineable.isEmpty then return m
+  if inlineable.isEmpty then return (m, {})
 
+  let mut modified : Std.HashSet Nat := {}
   let mut newCodes : Array FuncBody := Array.mkEmpty m.codes.size
   for ci in [:m.codes.size] do
     let callerIdx := nImp + ci
@@ -625,8 +781,10 @@ def inlineSmallFunctions (m : WasmModule) (maxCalleeInstrs : Nat := 16) : WasmMo
       newCodes := newCodes.push body
     else
       let callerFt := m.getFunctionType? callerIdx |>.getD { params := #[], results := #[] }
-      let mut curLocals := body.locals
-      let mut nextLocal := totalLocalCount callerFt body
+      let mut flatLocs : Array ValType := #[]
+      for ld in body.locals do
+        for _ in [:ld.count] do flatLocs := flatLocs.push ld.valType
+      let mut nextLocal := callerFt.params.size + flatLocs.size
       let mut out : Array Instr := Array.mkEmpty body.instrs.size
       let mut inlinedCount : Nat := 0
       for ins in body.instrs do
@@ -634,41 +792,40 @@ def inlineSmallFunctions (m : WasmModule) (maxCalleeInstrs : Nat := 16) : WasmMo
         | .call callee =>
           if callee != callerIdx && inlinedCount < 16 then
             if let some (cft, cbody) := inlineable.get? callee then
-              let cBodyLen := cbody.instrs.size
-              let worthIt := cBodyLen <= 8 || callCount.getD callee 2 <= 1 || cBodyLen <= maxCalleeInstrs
-              if worthIt then
-                let base := nextLocal
-                for pt in cft.params do
-                  curLocals := curLocals.push { count := 1, valType := pt }
+              let base := nextLocal
+              for pt in cft.params do
+                flatLocs := flatLocs.push pt
+                nextLocal := nextLocal + 1
+              let mut nonParamLocals : Array (Nat × ValType) := #[]
+              for ld in cbody.locals do
+                for _ in [:ld.count] do
+                  flatLocs := flatLocs.push ld.valType
+                  nonParamLocals := nonParamLocals.push (nextLocal, ld.valType)
                   nextLocal := nextLocal + 1
-                let mut nonParamLocals : Array (Nat × ValType) := #[]
-                for ld in cbody.locals do
-                  for _ in [:ld.count] do
-                    curLocals := curLocals.push { count := 1, valType := ld.valType }
-                    nonParamLocals := nonParamLocals.push (nextLocal, ld.valType)
-                    nextLocal := nextLocal + 1
-                -- Pop callee args from caller stack into remapped param locals
-                for pi in (List.range cft.params.size).reverse do
-                  out := out.push (.localSet (base + pi))
-                -- Zero-initialize callee non-param locals (sound inside loops!)
-                for (lIdx, lVt) in nonParamLocals do
-                  out := out.push (zeroInstrFor lVt) |>.push (.localSet lIdx)
-                -- Emit callee instructions (excluding final `end`) with remapped locals
-                for k in [:cbody.instrs.size - 1] do
-                  let ciIns := cbody.instrs[k]!
-                  let remapped := match ciIns with
-                    | .localGet l => .localGet (l + base)
-                    | .localSet l => .localSet (l + base)
-                    | .localTee l => .localTee (l + base)
-                    | other => other
-                  out := out.push remapped
-                inlinedCount := inlinedCount + 1
-                continue
+              for pi in (List.range cft.params.size).reverse do
+                out := out.push (.localSet (base + pi))
+              for (lIdx, lVt) in nonParamLocals do
+                out := out.push (zeroInstrFor lVt) |>.push (.localSet lIdx)
+              for k in [:cbody.instrs.size - 1] do
+                let ciIns := cbody.instrs[k]!
+                let remapped := match ciIns with
+                  | .localGet l => .localGet (l + base)
+                  | .localSet l => .localSet (l + base)
+                  | .localTee l => .localTee (l + base)
+                  | other => other
+                out := out.push remapped
+              inlinedCount := inlinedCount + 1
+              continue
           out := out.push ins
         | _ => out := out.push ins
-      newCodes := newCodes.push { body with locals := curLocals, instrs := out }
+      if inlinedCount > 0 then modified := modified.insert ci
+      newCodes := newCodes.push { body with locals := packLocalDecls flatLocs, instrs := out }
 
-  return { m with codes := newCodes }
+  return ({ m with codes := newCodes }, modified)
+
+/-- Safe leaf/straight-line small-function inliner (`-O2`/`-O3`/`-Os`/`-Oz`). -/
+def inlineSmallFunctions (m : WasmModule) (maxCalleeInstrs : Nat := 28) : WasmModule :=
+  (inlineSmallFunctionsTracked m maxCalleeInstrs).1
 
 /-- Remap function indices inside the `name` custom section (if present) so `--emit-symbol-map` stays 1:1 accurate. -/
 private def remapNameSection (m : WasmModule) (mapFunc : Nat → Option Nat) : Array CustomSection := Id.run do
@@ -763,23 +920,24 @@ def gcDeadFunctions (m : WasmModule) : WasmModule := Id.run do
   }
 
 /--
-Binaryen-style `--merge-functions` pass: deduplicates non-exported, non-address-taken defined functions
-with identical type index, local declarations, and encoded instruction stream, compacting function indices
-and remapping the `name` custom section.
+Single round of Binaryen-style `--merge-functions`: deduplicates non-exported, non-`ref.func`
+defined functions with identical type index, local declarations, and encoded instruction stream,
+compacting function indices and remapping all references + the `name` custom section.
+Note: functions appearing in `elem` (indirect call table) CAN safely merge because C function
+pointer identity in Wasm is the distinct table slot index in `elem`, NOT the Wasm function index;
+two distinct slots pointing to the same canonical function preserve pointer inequality AND
+`call_indirect` type checks. Exported functions, `start`, and direct `ref.func` remain pinned.
 -/
-def mergeDuplicateFunctions (m : WasmModule) : WasmModule := Id.run do
+private def mergeDuplicateFunctionsOnce (m : WasmModule) : WasmModule × Bool := Id.run do
   if m.elements.any (fun el => match el with | .raw _ _ => true | _ => false) then
-    return m
+    return (m, false)
   let nImp := m.numImportedFuncs
 
-  -- Never merge address-taken functions (preserves C function-pointer identity) or exported functions
+  -- Pin exports, start, and direct `ref.func` (funcref equality); `elem` slots preserve C ptr identity!
   let mut pinned : Std.HashSet Nat := {}
   for ex in m.exports do
     if ex.kind == .func then pinned := pinned.insert ex.index
   if let some s := m.start then pinned := pinned.insert s
-  for el in m.elements do
-    if let .activeFuncs _ fidxs := el then
-      for f in fidxs do pinned := pinned.insert f
   for g in m.globals do
     for ins in g.init do
       if let .refFunc f := ins then pinned := pinned.insert f
@@ -789,7 +947,7 @@ def mergeDuplicateFunctions (m : WasmModule) : WasmModule := Id.run do
 
   -- Fast canonical bytes + FNV-1a UInt64 hash per mergeable function (no hex string bloat on large modules)
   let bodyKeyBytes (tidx : Nat) (b : FuncBody) : ByteArray × UInt64 := Id.run do
-    let mut ba := encodeInstrs ByteArray.empty b.instrs
+    let ba := encodeInstrs ByteArray.empty b.instrs
     -- Mix typeIdx and locals into hash
     let mut h : UInt64 := 14695981039346656037
     h := (h ^^^ tidx.toUInt64) * 1099511628211
@@ -832,7 +990,7 @@ def mergeDuplicateFunctions (m : WasmModule) : WasmModule := Id.run do
         repOf := repOf.insert oldIdx oldIdx
         keepMask := keepMask.push true
 
-  if !anyMerged then return m
+  if !anyMerged then return (m, false)
 
   -- Compact surviving defined functions
   let mut compactMap : Std.HashMap Nat Nat := {}
@@ -870,7 +1028,7 @@ def mergeDuplicateFunctions (m : WasmModule) : WasmModule := Id.run do
     | other => other
   let newCustom := remapNameSection m mapFOpt
 
-  return {
+  return ({
     m with
     funcTypes := newFuncTypes
     codes := finalCodes
@@ -879,7 +1037,19 @@ def mergeDuplicateFunctions (m : WasmModule) : WasmModule := Id.run do
     globals := newGlobals
     elements := newElems
     customSections := newCustom
-  }
+  }, true)
+
+/--
+Binaryen-style `--merge-functions` pass iterated to a fixed point (up to 3 rounds),
+cascading newly-identical callers after their callees are unified.
+-/
+def mergeDuplicateFunctions (m : WasmModule) : WasmModule := Id.run do
+  let mut cur := m
+  for _ in [:3] do
+    let (next, changed) := mergeDuplicateFunctionsOnce cur
+    cur := next
+    if !changed then break
+  return cur
 
 /-- Trim leading and trailing zero bytes from active data segments (`--zero-filled-memory`). -/
 def trimZeroDataSegments (m : WasmModule) : WasmModule := Id.run do
@@ -901,6 +1071,22 @@ def trimZeroDataSegments (m : WasmModule) : WasmModule := Id.run do
           newDatas := newDatas.push {
             seg with
             offsetExpr := some #[.i32Const (baseOff + start), .simple 0x0b]
+            data := trimmed
+          }
+        else if m.datas.any DataSegment.isPassive then
+          newDatas := newDatas.push { seg with data := ByteArray.empty }
+      | some #[.i64Const baseOff, .simple 0x0b] =>
+        let mut start := 0
+        while start < seg.data.size && seg.data[start]! == 0 do
+          start := start + 1
+        let mut stop := seg.data.size
+        while stop > start && seg.data[stop - 1]! == 0 do
+          stop := stop - 1
+        if start < stop then
+          let trimmed := seg.data.extract start stop
+          newDatas := newDatas.push {
+            seg with
+            offsetExpr := some #[.i64Const (baseOff + start), .simple 0x0b]
             data := trimmed
           }
         else if m.datas.any DataSegment.isPassive then
@@ -1553,9 +1739,12 @@ def applyMemory64Lowering (m : WasmModule) : WasmModule := Id.run do
 
 /--
 Pure Lean replacement for Binaryen's `wasm-opt`.
-Applies requested instrumentation, optimization (peepholes, constant folding, constant `if` folding,
-small-function inlining, local simplification/coalescing, dead-local & dead-function elimination,
-duplicate-function merging), zero-memory trimming, stripping, and minification passes.
+Applies requested instrumentation, whole-module and per-function size/speed optimizations
+(type deduplication, immutable-global folding & GC, peepholes + low-memory offset folding,
+local simplification/zero-local elimination/cross-block stack forwarding/packing, structured
+`block`/`br_if` -> `if` conversion, size-aware inlining, dead-function GC, fixed-point duplicate
+function merging, and call-frequency function reordering), zero-memory trimming, stripping, and
+minification passes.
 -/
 def optimizeWasmModule (m : WasmModule) (opts : WasmOptOptions) : WasmModule × MinifyMapping := Id.run do
   let mut mod := m
@@ -1568,26 +1757,65 @@ def optimizeWasmModule (m : WasmModule) (opts : WasmOptOptions) : WasmModule × 
   if opts.memory64Lowering then
     mod := applyMemory64Lowering mod
   if opts.optLevel >= 1 || opts.shrinkLevel >= 1 then
-    if opts.optLevel >= 2 || opts.shrinkLevel >= 1 then
-      let maxInline := if opts.shrinkLevel >= 1 then 8 else if opts.optLevel >= 3 then 20 else 14
-      mod := inlineSmallFunctions mod maxInline
-    let rounds := if opts.optLevel >= 3 || opts.shrinkLevel >= 2 then 2 else 1
+    let isMem64 := (mod.getMemoryLimits? 0 |>.map (·.is64)).getD false
+    -- Never fold low-memory offsets when safeHeap instrumentation is enabled
+    let useLowMem := opts.lowMemoryUnused && !opts.safeHeap
+    let deepOpt := opts.optLevel >= 2 || opts.shrinkLevel >= 1
+
+    if deepOpt then
+      mod := dedupTypes mod false
+      -- Two rounds propagate transitive immutable globals (e.g. PIC `__memory_base` -> GOT aliases)
+      mod := foldImmutableGlobalsAndGc mod
+      mod := foldImmutableGlobalsAndGc mod
+
+    let optOneBody (ar : ModuleArities) (ft : FuncType) (body : FuncBody) : FuncBody :=
+      let b1 := { body with instrs := optimizeInstrs body.instrs useLowMem isMem64 }
+      if !deepOpt then b1
+      else
+        let b2 := simplifyLocalsAndCoalesce ft b1
+        let b3 := { b2 with instrs := optimizeInstrs b2.instrs useLowMem isMem64 }
+        let b4 := stackForwardSingleUseLocals ar ft b3
+        let b5 := convertBlocksToIf ar b4
+        packAndReorderLocals ft b5
+
+    -- Primary single per-function optimization pass
     let nImp := mod.numImportedFuncs
-    for _ in [:rounds] do
-      let mut newCodes : Array FuncBody := Array.mkEmpty mod.codes.size
-      for ci in [:mod.codes.size] do
-        let body := mod.codes[ci]!
-        let ft := mod.getFunctionType? (nImp + ci) |>.getD { params := #[], results := #[] }
-        let b1 := { body with instrs := optimizeInstrs body.instrs }
-        let b2 := if opts.optLevel >= 2 || opts.shrinkLevel >= 1 then simplifyLocalsAndCoalesce ft b1 else b1
-        let b3 := if opts.optLevel >= 2 || opts.shrinkLevel >= 1 then { b2 with instrs := optimizeInstrs b2.instrs } else b2
-        let finalBody := if opts.optLevel >= 2 || opts.shrinkLevel >= 1 then eliminateUnusedLocals ft b3 else b3
-        newCodes := newCodes.push finalBody
-      mod := { mod with codes := newCodes }
-    if (opts.optLevel >= 2 || opts.shrinkLevel >= 1) && !opts.asyncify then
+    let ar1 := buildModuleArities mod
+    let mut newCodes : Array FuncBody := Array.mkEmpty mod.codes.size
+    for ci in [:mod.codes.size] do
+      let ft := mod.getFunctionType? (nImp + ci) |>.getD { params := #[], results := #[] }
+      newCodes := newCodes.push (optOneBody ar1 ft mod.codes[ci]!)
+    mod := { mod with codes := newCodes }
+
+    -- Whole-module dead-code GC + fixed-point duplicate merging BEFORE inlining so identical
+    -- single-caller helpers unify into a shared callee rather than duplicating into callers
+    if deepOpt && !opts.asyncify then
       mod := gcDeadFunctions mod
-      if opts.optLevel >= 2 || opts.shrinkLevel >= 1 then
-        mod := mergeDuplicateFunctions mod
+      mod := mergeDuplicateFunctions mod
+
+    -- Size-aware inlining (ultra-tiny multi-caller + single-caller) with targeted cleanup ONLY on modified callers
+    if deepOpt then
+      let maxSingle := if opts.shrinkLevel >= 1 then 20 else 28
+      let (mInl, modifiedSet) := inlineSmallFunctionsTracked mod maxSingle
+      mod := mInl
+      if !modifiedSet.isEmpty then
+        let ar2 := buildModuleArities mod
+        let nImp2 := mod.numImportedFuncs
+        let mut cleaned := mod.codes
+        for ci in modifiedSet.toList do
+          if ci < cleaned.size then
+            let ft := mod.getFunctionType? (nImp2 + ci) |>.getD { params := #[], results := #[] }
+            cleaned := cleaned.set! ci (optOneBody ar2 ft cleaned[ci]!)
+        mod := { mod with codes := cleaned }
+        if !opts.asyncify then
+          mod := gcDeadFunctions mod
+          mod := mergeDuplicateFunctions mod
+
+    -- Unused-type GC + call-frequency function reordering for minimal ULEB128 call encoding
+    if deepOpt && !opts.asyncify then
+      mod := dedupTypes mod true
+      mod := reorderFunctionsByFrequency mod
+
   if opts.zeroFilledMemory then
     mod := trimZeroDataSegments mod
   mod := stripOptSections mod opts
