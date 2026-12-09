@@ -8,3 +8,4 @@ build/
 __pycache__/
 .emscripten_cache/
 test-out/
+dist/

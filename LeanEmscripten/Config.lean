@@ -70,7 +70,7 @@ def parseEmscriptenConfigFile (path : System.FilePath) : IO (Std.HashMap String 
         map := map.insert key valExpanded
   return map
 
-/-- Search for `.emscripten` config file in exact upstream priority order. -/
+/-- Search for `.emscripten` config file in exact upstream priority order, plus standalone install prefix. -/
 def findConfigFile (explicitPath : Option String := none) : IO (Option System.FilePath) := do
   if let some p := explicitPath then
     let fp := System.FilePath.mk p
@@ -84,6 +84,11 @@ def findConfigFile (explicitPath : Option String := none) : IO (Option System.Fi
     if ← isRegularFile c1 then return some (← abspath c1)
     let c2 := (System.FilePath.mk emRoot / ".." / ".." / ".emscripten").normalize
     if ← isRegularFile c2 then return some (← abspath c2)
+  if let some app ← try some <$> IO.appPath catch _ => pure none then
+    if let some exeDir := app.parent then
+      if let some prefixDir := exeDir.parent then
+        let cDist := prefixDir / ".emscripten"
+        if ← isRegularFile cDist then return some (← abspath cDist)
   if let some emsdk ← IO.getEnv "EMSDK" then
     let c3 := System.FilePath.mk emsdk / ".emscripten"
     if ← isRegularFile c3 then return some (← abspath c3)
@@ -94,21 +99,37 @@ def findConfigFile (explicitPath : Option String := none) : IO (Option System.Fi
     if ← isRegularFile c5 then return some (← abspath c5)
   return none
 
-/-- Resolve `EMSCRIPTEN_ROOT` (directory containing `src/`, `system/`, `html/`, `dist/`). -/
+/-- Resolve `EMSCRIPTEN_ROOT` (directory containing `src/`, `system/`, `html/`), preferring
+explicit env/config, then standalone `<prefix>/share/emscripten`, then `emsdk` fallback. -/
 private def resolveEmscriptenRoot (cfgMap : Std.HashMap String String) (cfgDir : String) : IO System.FilePath := do
   if let some envRoot ← IO.getEnv "EMSCRIPTEN_ROOT" then
-    if ← (System.FilePath.mk envRoot / "src").pathExists then
+    if !envRoot.isEmpty && (← (System.FilePath.mk envRoot / "src").pathExists) then
       return System.FilePath.mk envRoot
   if let some v := cfgMap.get? "EMSCRIPTEN_ROOT" then
     let p := unquotePyStr (v.replace "$CFGDIR" cfgDir)
-    if ← (System.FilePath.mk p / "src").pathExists then
+    if !p.isEmpty && (← (System.FilePath.mk p / "src").pathExists) then
       return System.FilePath.mk p
+  -- Standalone distribution discovery relative to executable (`<prefix>/bin/lean-emscripten` -> `<prefix>/share/emscripten`)
+  if let some app ← try some <$> IO.appPath catch _ => pure none then
+    if let some exeDir := app.parent then
+      let mut candidates : Array System.FilePath := #[]
+      if let some prefixDir := exeDir.parent then
+        candidates := candidates.push (prefixDir / "share" / "emscripten")
+        candidates := candidates.push (prefixDir / "share" / "lean-emscripten")
+        if let some p2 := prefixDir.parent then
+          if let some repoRoot := p2.parent then
+            candidates := candidates.push (repoRoot / "share" / "emscripten")
+      for cand in candidates do
+        if ← (cand / "src").pathExists then
+          return cand
   if let some emsdk ← IO.getEnv "EMSDK" then
-    let p := System.FilePath.mk emsdk / "upstream" / "emscripten"
-    if ← (p / "src").pathExists then return p
+    if !emsdk.isEmpty then
+      let p := System.FilePath.mk emsdk / "upstream" / "emscripten"
+      if ← (p / "src").pathExists then return p
   if let some home ← IO.getEnv "HOME" then
-    let p := System.FilePath.mk home / ".emsdk" / "upstream" / "emscripten"
-    if ← (p / "src").pathExists then return p
+    if !home.isEmpty then
+      let p := System.FilePath.mk home / ".emsdk" / "upstream" / "emscripten"
+      if ← (p / "src").pathExists then return p
   -- Fallback to cwd
   IO.currentDir
 
@@ -127,10 +148,12 @@ def Config.load (explicitConfig : Option String := none) : IO Config := do
   -- LLVM_ROOT
   let llvmRoot : System.FilePath ← do
     if let some e ← IO.getEnv "EM_LLVM_ROOT" then
-      pure (System.FilePath.mk e)
+      if !e.isEmpty then pure (System.FilePath.mk e)
+      else if let some p ← findInPath "clang" then pure (System.FilePath.mk (pathDirname p.toString))
+      else pure (System.FilePath.mk "/usr/bin")
     else if let some v := cfgMap.get? "LLVM_ROOT" then
       pure (System.FilePath.mk (unquotePyStr (v.replace "$CFGDIR" cfgDir)))
-    else if ← (emRoot / ".." / "bin" / "clang").pathExists then
+    else if ← (emRoot / ".." / "bin" / ("clang" ++ exeSuffix)).pathExists then
       pure (emRoot / ".." / "bin").normalize
     else if let some p ← findInPath "clang" then
       pure (System.FilePath.mk (pathDirname p.toString))
@@ -239,7 +262,7 @@ def Config.llvmTool (cfg : Config) (name : String) : String :=
   let suffix := match cfg.llvmAddVersion with
     | some v => if v.isEmpty then "" else "-" ++ v
     | none => ""
-  (cfg.llvmRoot / (name ++ suffix)).toString
+  (cfg.llvmRoot / (name ++ suffix ++ exeSuffix)).toString
 
 /-- Resolve `clang` / `clang++` inside `llvmRoot`. -/
 def Config.clangTool (cfg : Config) (cxx : Bool := false) : String :=
@@ -247,11 +270,11 @@ def Config.clangTool (cfg : Config) (cxx : Bool := false) : String :=
   let suffix := match cfg.clangAddVersion with
     | some v => if v.isEmpty then "" else "-" ++ v
     | none => ""
-  (cfg.llvmRoot / (base ++ suffix)).toString
+  (cfg.llvmRoot / (base ++ suffix ++ exeSuffix)).toString
 
 /-- Resolve a Binaryen tool path inside `binaryenRoot/bin`. -/
 def Config.binaryenTool (cfg : Config) (name : String) : String :=
-  (cfg.binaryenRoot / "bin" / name).toString
+  (cfg.binaryenRoot / "bin" / (name ++ exeSuffix)).toString
 
 /-- Lookup a named config key (for `em-config VAR_NAME`). -/
 def Config.getConfigVar (cfg : Config) (key : String) : Option String :=

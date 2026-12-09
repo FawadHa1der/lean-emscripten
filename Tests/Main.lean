@@ -1003,6 +1003,32 @@ def testCompanionTools (r : TestRunner) : IO Unit := do
   r.check "G6 updateSettingsGlue does not promote internal memory export"
     (!g6Exps.contains "_memory" && !g6Exps.contains "memory")
 
+  -- 7j. Phase G7: Executable checks for formal Theorems 21–30 & cross-platform helpers
+  r.check "Proofs Thm 21 SecType roundtrip" (Wasm.SecType.fromByte? Wasm.SecType.tag.toByte == some .tag)
+  r.check "Proofs Thm 22 ExternKind roundtrip" (Wasm.ExternKind.fromByte? Wasm.ExternKind.memory.toByte == some .memory)
+  r.check "Proofs Thm 22 ValType roundtrip" (Wasm.ValType.fromByte Wasm.ValType.v128.toByte == .v128)
+  r.check "Proofs Thm 23 Asyncify full cycle"
+    (Proofs.runAsyncifyOps .normal [.startUnwind, .stopUnwind, .startRewind, .stopRewind] == some .normal)
+  r.check "Proofs Thm 23 Asyncify invalid double-unwind rejected"
+    (Proofs.stepAsyncifyState .unwinding .startUnwind == none)
+  let sampleFrames : List (UInt32 × List UInt32) := [(1, [10, 20]), (2, [30, 40, 50])]
+  let unwound := Proofs.asyncifyUnwindStack sampleFrames [99]
+  r.check "Proofs Thm 24 Asyncify N-frame unwind/rewind restoration"
+    (Proofs.asyncifyRewindStack [3, 2] unwound == some ([(2, [30, 40, 50]), (1, [10, 20])], [99]))
+  let sampleEnv : String → Proofs.MiniJsVal := fun k => if k == "x" then .num 7 else .num 0
+  let sampleExpr : Proofs.MiniJsExpr := .ternary (.land (.litBool true) (.litBool false)) (.var "x") (.add (.litInt 20) (.litInt 22))
+  r.check "Proofs Thm 28 foldMiniJsExpr folds ternary/&&/+" (Proofs.foldMiniJsExpr sampleExpr == .litInt 42)
+  r.check "Proofs Thm 28 evalMiniJsExpr equivalence"
+    (Proofs.evalMiniJsExpr sampleEnv (Proofs.foldMiniJsExpr sampleExpr) == Proofs.evalMiniJsExpr sampleEnv sampleExpr)
+  let sampleStmt : Proofs.MiniJsStmt := .seq (.ifElse (.litBool false) (.assign "x" (.litInt 99)) (.ret (.add (.litInt 2) (.litInt 3)))) (.assign "dead" (.litInt 1))
+  r.check "Proofs Thm 29 optMiniJsStmt eliminates dead branch & post-return"
+    (Proofs.optMiniJsStmt sampleStmt == .ret (.litInt 5))
+  let dceR := Proofs.metaDceReach [(1, 2), (2, 3), (9, 10)] [1] 2
+  r.check "Proofs Thm 30 metaDceReach preserves root 1 and reaches 3 but not 10"
+    (dceR.contains 1 && dceR.contains 2 && dceR.contains 3 && !dceR.contains 10)
+  r.check "G7 exeSuffix & wrapperSuffix match host platform"
+    (exeSuffix == "" && wrapperSuffix == "")
+
 def main : IO UInt32 := do
   let r : TestRunner := { passed := ← IO.mkRef 0, failed := ← IO.mkRef 0 }
   testEncodings r

@@ -22,15 +22,16 @@ Build the cross-compilation environment overlay used by `emconfigure`, `emmake`,
 -/
 def getBuildingEnv (cfg : Config) (cache : Cache) (toolDir : System.FilePath)
     (native : Bool := false) : IO EnvOverlay := do
-  let emcc := (toolDir / "emcc").toString
-  let emxx := (toolDir / "em++").toString
-  let emar := (toolDir / "emar").toString
-  let emranlib := (toolDir / "emranlib").toString
-  let emnm := (toolDir / "emnm").toString
+  let emcc := (toolDir / ("emcc" ++ wrapperSuffix)).toString
+  let emxx := (toolDir / ("em++" ++ wrapperSuffix)).toString
+  let emar := (toolDir / ("emar" ++ wrapperSuffix)).toString
+  let emranlib := (toolDir / ("emranlib" ++ wrapperSuffix)).toString
+  let emnm := (toolDir / ("emnm" ++ wrapperSuffix)).toString
   let sysroot := cache.getSysroot.toString
   let pkgConfigDir := (cache.getSysroot / "lib" / "pkgconfig").toString
   let curPath := (← IO.getEnv "PATH").getD ""
-  let newPath := toolDir.toString ++ ":" ++ curPath
+  let pathSep := System.SearchPath.separator.toString
+  let newPath := if curPath.isEmpty then toolDir.toString else toolDir.toString ++ pathSep ++ curPath
   if native then
     return #[
       ("EMMAKEN_JUST_CONFIGURE", none)

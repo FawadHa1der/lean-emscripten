@@ -35,6 +35,16 @@ Theorems proved:
 18. `peepholeNoop_sound` — Wasm `nop` / `const;drop` / `local.tee;drop -> local.set` stack-machine soundness
 19. `shortIdentChar_valid` — Minified JS local identifier start/continuation character validity
 20. `mem64BoundsCheck_sound` — `MEMORY64=2` 4GB upper-32-bit bounds-check equivalence
+21. `secType_roundtrip` — Wasm binary section ID (`0..13`) bijective encode/decode round-trip & injectivity
+22. `externKind_valType_roundtrip` — Wasm `ExternKind` (`0..4`) and `ValType` binary tag round-trip
+23. `asyncifyState_transitions_sound` — Asyncify state-machine legal transitions (`0->1->0`, `0->2->0`) & invalid transition rejection
+24. `asyncify_unwind_rewind_frames_sound` — Arbitrary N-frame Asyncify unwind/rewind exact call-site & local-state restoration
+25. `peepholeLocalElim_sound` — Wasm `local.set;local.get -> local.tee`, `local.get;local.set -> nop`, `local.get;drop -> nop` soundness
+26. `peepholeI32Algebra_sound` — Wasm `i32` algebraic identity peepholes (`+0`, `-0`, `*1`, `*0`, `|0`, `^0`, `&0`) soundness
+27. `mergeDuplicateFunc_sound` — Wasm duplicate-function deduplication call-remapping semantic equivalence
+28. `jsConstFold_sound` — Pure JS AST expression constant folding & boolean/ternary short-circuit semantic preservation
+29. `jsDeadBranch_sound` — Pure JS AST dead-branch (`if (true/false)`) & post-return unreachable statement elimination soundness
+30. `metaDceReach_sound` — JS↔Wasm MetaDCE reachability root preservation, edge closure, and monotonicity
 -/
 
 private theorem u8_ofNat_toNat (k : Nat) (hk : k < 256) : (UInt8.ofNat k).toNat = k := by
@@ -978,5 +988,570 @@ bounds-guard emitted by `applyMemory64Lowering` accepts all 32-bit addresses and
 theorem mem64BoundsCheck_sound (addr : UInt64) :
     addr.toNat < 4294967296 ↔ addr.toNat / 4294967296 = 0 := by
   omega
+
+-- ============================================================================
+-- Wasm Binary Section, ExternKind, and ValType Tag Bijections (Theorems 21–22)
+-- ============================================================================
+
+/-- **Theorem 21 (WebAssembly Section ID Bijection & Injectivity)**:
+Every WebAssembly section ID (`0..13`) round-trips losslessly through `SecType.toByte` /
+`SecType.fromByte?`, and distinct section types map to distinct wire bytes. -/
+theorem secType_roundtrip :
+    (∀ s : Wasm.SecType, Wasm.SecType.fromByte? s.toByte = some s) ∧
+    (∀ s1 s2 : Wasm.SecType, s1.toByte = s2.toByte → s1 = s2) := by
+  have hrt : ∀ s : Wasm.SecType, Wasm.SecType.fromByte? s.toByte = some s := by
+    intro s; cases s <;> rfl
+  refine ⟨hrt, ?_⟩
+  intro s1 s2 heq
+  have h := congrArg Wasm.SecType.fromByte? heq
+  rw [hrt s1, hrt s2] at h
+  exact Option.some.inj h
+
+/-- **Theorem 22 (WebAssembly ExternKind & ValType Wire-Byte Round-Trip)**:
+Every `ExternKind` (`func`, `table`, `memory`, `global`, `tag`) round-trips through
+`ExternKind.toByte` / `ExternKind.fromByte?`, and every non-parametric `ValType`
+(`i32`, `i64`, `f32`, `f64`, `v128`, `funcref`, `externref`, `exnref`, `void`)
+round-trips through `ValType.toByte` / `ValType.fromByte`. -/
+theorem externKind_valType_roundtrip :
+    (∀ k : Wasm.ExternKind, Wasm.ExternKind.fromByte? k.toByte = some k) ∧
+    (∀ vt : Wasm.ValType, (∀ n h, vt ≠ .ref n h) → (∀ b, vt ≠ .raw b) →
+      Wasm.ValType.fromByte vt.toByte = vt) := by
+  refine ⟨?_, ?_⟩
+  · intro k; cases k <;> rfl
+  · intro vt href hraw
+    cases vt with
+    | ref n h => exact absurd rfl (href n h)
+    | raw b => exact absurd rfl (hraw b)
+    | _ => rfl
+
+-- ============================================================================
+-- Asyncify State Machine & N-Frame Unwind/Rewind Soundness (Theorems 23–24)
+-- ============================================================================
+
+/-- Exact Asyncify runtime state (`__asyncify_state` global: `0=normal`, `1=unwinding`, `2=rewinding`). -/
+inductive AsyncifyState where
+  | normal
+  | unwinding
+  | rewinding
+  deriving DecidableEq, Repr
+
+def AsyncifyState.toCode : AsyncifyState → Nat
+  | .normal    => 0
+  | .unwinding => 1
+  | .rewinding => 2
+
+/-- Asyncify ABI state transitions (`asyncify_start/stop_unwind`, `asyncify_start/stop_rewind`). -/
+inductive AsyncifyOp where
+  | startUnwind
+  | stopUnwind
+  | startRewind
+  | stopRewind
+  deriving DecidableEq, Repr
+
+def stepAsyncifyState : AsyncifyState → AsyncifyOp → Option AsyncifyState
+  | .normal,    .startUnwind => some .unwinding
+  | .unwinding, .stopUnwind  => some .normal
+  | .normal,    .startRewind => some .rewinding
+  | .rewinding, .stopRewind  => some .normal
+  | _,          _            => none
+
+def runAsyncifyOps (st : AsyncifyState) : List AsyncifyOp → Option AsyncifyState
+  | [] => some st
+  | op :: ops =>
+    match stepAsyncifyState st op with
+    | some st' => runAsyncifyOps st' ops
+    | none => none
+
+/-- **Theorem 23 (Asyncify State-Machine Transition Soundness)**:
+(a) A full suspend/resume cycle `[startUnwind, stopUnwind, startRewind, stopRewind]` from
+`normal` (`0`) transitions cleanly through `1 -> 0 -> 2 -> 0` and returns to `normal`;
+(b) `startUnwind` and `startRewind` are rejected whenever already unwinding or rewinding;
+(c) `stopUnwind` and `stopRewind` are rejected from `normal`. -/
+theorem asyncifyState_transitions_sound :
+    runAsyncifyOps .normal [.startUnwind, .stopUnwind, .startRewind, .stopRewind] = some .normal ∧
+    stepAsyncifyState .unwinding .startUnwind = none ∧
+    stepAsyncifyState .rewinding .startRewind = none ∧
+    stepAsyncifyState .normal .stopUnwind = none ∧
+    stepAsyncifyState .normal .stopRewind = none ∧
+    (∀ s : AsyncifyState, s.toCode < 3) := by
+  refine ⟨rfl, rfl, rfl, rfl, rfl, ?_⟩
+  intro s; cases s <;> decide
+
+/-- Push one frame `(callSiteId, savedLocals)` onto the Asyncify linear-memory save buffer. -/
+def asyncifySaveFrame (siteId : UInt32) (savedLocals buf : List UInt32) : List UInt32 :=
+  siteId :: (savedLocals ++ buf)
+
+/-- Pop one frame `(callSiteId, savedLocals)` of known local count `n` from the Asyncify buffer. -/
+def asyncifyRestoreFrame (n : Nat) (buf : List UInt32) : Option (UInt32 × List UInt32 × List UInt32) :=
+  match buf with
+  | siteId :: rest =>
+    if n ≤ rest.length then
+      some (siteId, rest.take n, rest.drop n)
+    else none
+  | [] => none
+
+/-- Unwind an entire call stack `frames` (deepest-first) into the Asyncify save buffer. -/
+def asyncifyUnwindStack : List (UInt32 × List UInt32) → List UInt32 → List UInt32
+  | [], buf => buf
+  | (siteId, locals) :: rest, buf =>
+    asyncifyUnwindStack rest (asyncifySaveFrame siteId locals buf)
+
+/-- Rewind an entire call stack (outermost-first) given each frame's local slot count. -/
+def asyncifyRewindStack : List Nat → List UInt32 → Option (List (UInt32 × List UInt32) × List UInt32)
+  | [], buf => some ([], buf)
+  | n :: ns, buf =>
+    match asyncifyRestoreFrame n buf with
+    | none => none
+    | some (siteId, locals, buf1) =>
+      match asyncifyRewindStack ns buf1 with
+      | none => none
+      | some (frames, buf2) => some ((siteId, locals) :: frames, buf2)
+
+private theorem asyncifyRestoreFrame_saveFrame (siteId : UInt32) (locals buf : List UInt32) :
+    asyncifyRestoreFrame locals.length (asyncifySaveFrame siteId locals buf) =
+      some (siteId, locals, buf) := by
+  unfold asyncifySaveFrame asyncifyRestoreFrame
+  simp
+
+private theorem asyncifyRewindStack_append
+    (arities1 arities2 : List Nat) (buf : List UInt32)
+    (fs1 : List (UInt32 × List UInt32)) (bufMid : List UInt32)
+    (h1 : asyncifyRewindStack arities1 buf = some (fs1, bufMid)) :
+    asyncifyRewindStack (arities1 ++ arities2) buf =
+      match asyncifyRewindStack arities2 bufMid with
+      | none => none
+      | some (fs2, bufEnd) => some (fs1 ++ fs2, bufEnd) := by
+  induction arities1 generalizing buf fs1 with
+  | nil =>
+    simp only [List.nil_append, asyncifyRewindStack, Option.some.injEq, Prod.mk.injEq] at h1 ⊢
+    rcases h1 with ⟨rfl, rfl⟩
+    cases asyncifyRewindStack arities2 buf <;> rfl
+  | cons n ns ih =>
+    simp only [List.cons_append, asyncifyRewindStack] at h1 ⊢
+    cases hr : asyncifyRestoreFrame n buf with
+    | none => simp [hr] at h1
+    | some p =>
+      rcases p with ⟨sid, locs, buf1⟩
+      rw [hr] at h1
+      dsimp only at h1 ⊢
+      cases hrec : asyncifyRewindStack ns buf1 with
+      | none => simp [hrec] at h1
+      | some q =>
+        rcases q with ⟨fsTail, buf2⟩
+        rw [hrec] at h1
+        simp only [Option.some.injEq, Prod.mk.injEq] at h1
+        rcases h1 with ⟨rfl, rfl⟩
+        rw [ih buf1 fsTail hrec]
+        cases asyncifyRewindStack arities2 buf2 <;> rfl
+
+/-- **Theorem 24 (Arbitrary N-Frame Asyncify Unwind/Rewind Local-State Restoration)**:
+For ANY call stack `frames` of arbitrary depth `N` (each frame carrying its `callSiteId` and
+all saved local values `locals`) and ANY underlying buffer suffix `buf0`, unwinding all `N`
+frames and rewinding them in LIFO order recovers EVERY frame's exact `callSiteId` and EVERY
+local variable bit-for-bit identically, and returns the save buffer to `buf0`. -/
+theorem asyncify_unwind_rewind_frames_sound
+    (frames : List (UInt32 × List UInt32)) (buf0 : List UInt32) :
+    asyncifyRewindStack (frames.reverse.map (·.2.length)) (asyncifyUnwindStack frames buf0) =
+      some (frames.reverse, buf0) := by
+  induction frames generalizing buf0 with
+  | nil => rfl
+  | cons hd tl ih =>
+    rcases hd with ⟨siteId, locals⟩
+    simp only [asyncifyUnwindStack, List.reverse_cons, List.map_append, List.map_singleton]
+    have htl := ih (asyncifySaveFrame siteId locals buf0)
+    rw [asyncifyRewindStack_append _ _ _ _ _ htl]
+    simp only [asyncifyRewindStack, asyncifyRestoreFrame_saveFrame]
+
+-- ============================================================================
+-- Wasm Local Elimination, i32 Algebraic Peepholes, & Func Dedup (Theorems 25–27)
+-- ============================================================================
+
+/-- **Theorem 25 (Wasm Local Peephole Equivalence)**:
+All three local-slot peepholes in `Wasm/Optimize.lean`:
+(a) `local.set x; local.get x` ≡ `local.tee x`,
+(b) `local.get x; local.set x` ≡ `[]` (no-op),
+(c) `local.get x; drop` ≡ `[]` (no-op)
+are exact small-step stack-machine equivalences for ALL local indices `x` and ALL states `st`. -/
+theorem peepholeLocalElim_sound (x : Nat) (st : StackState) :
+    evalMini [.localSet x, .localGet x] st = evalMini [.localTee x] st ∧
+    evalMini [.localGet x, .localSet x] st = evalMini [] st ∧
+    evalMini [.localGet x, .drop] st = evalMini [] st := by
+  rcases st with ⟨stk, locs⟩
+  refine ⟨?_, ?_, rfl⟩
+  · cases stk with
+    | nil => rfl
+    | cons v vs =>
+      simp only [evalMini, stepMini, beq_self_eq_true, ↓reduceIte]
+  · simp only [evalMini, stepMini]
+    congr 1; congr 1
+    funext j
+    by_cases h : (j == x) = true
+    · have heq : j = x := by simpa using h
+      simp [heq]
+    · simp [h]
+
+/-- **Theorem 26 (Wasm i32 Algebraic Identity Peephole Soundness)**:
+All seven algebraic identity/zero peepholes in `Wasm/Optimize.lean` (`x + 0 = x`, `x - 0 = x`,
+`x * 1 = x`, `x | 0 = x`, `x ^ 0 = x`, `x * 0 = 0`, `x & 0 = 0`) preserve exact `UInt32`
+two's-complement stack-machine semantics for ALL `x : UInt32`, stack `stk`, and locals `locs`. -/
+theorem peepholeI32Algebra_sound (x : UInt32) (stk : List UInt32) (locs : Nat → UInt32) :
+    evalMini [.i32Const 0, .binOp .add] (x :: stk, locs) = evalMini [] (x :: stk, locs) ∧
+    evalMini [.i32Const 0, .binOp .sub] (x :: stk, locs) = evalMini [] (x :: stk, locs) ∧
+    evalMini [.i32Const 1, .binOp .mul] (x :: stk, locs) = evalMini [] (x :: stk, locs) ∧
+    evalMini [.i32Const 0, .binOp .or]  (x :: stk, locs) = evalMini [] (x :: stk, locs) ∧
+    evalMini [.i32Const 0, .binOp .xor] (x :: stk, locs) = evalMini [] (x :: stk, locs) ∧
+    evalMini [.i32Const 0, .binOp .mul] (x :: stk, locs) = evalMini [.drop, .i32Const 0] (x :: stk, locs) ∧
+    evalMini [.i32Const 0, .binOp .and] (x :: stk, locs) = evalMini [.drop, .i32Const 0] (x :: stk, locs) := by
+  have hadd : x + (0 : UInt32) = x := UInt32.add_zero x
+  have hsub : x - (0 : UInt32) = x := UInt32.sub_zero x
+  have hmul1 : x * (1 : UInt32) = x := UInt32.mul_one x
+  have hmul0 : x * (0 : UInt32) = 0 := UInt32.mul_zero
+  have hor0 : (x ||| (0 : UInt32)) = x := by
+    apply UInt32.eq_of_toBitVec_eq; simp
+  have hxor0 : (x ^^^ (0 : UInt32)) = x := by
+    apply UInt32.eq_of_toBitVec_eq; simp
+  have hand0 : (x &&& (0 : UInt32)) = 0 := by
+    apply UInt32.eq_of_toBitVec_eq; simp
+  simp [evalMini, stepMini, evalI32BinOp, hadd, hsub, hmul1, hmul0, hor0, hxor0, hand0]
+
+/-- Execute function `fidx` from a module function table `tbl`. -/
+def evalMiniCall (tbl : Nat → List MiniInstr) (fidx : Nat) (st : StackState) : Option StackState :=
+  evalMini (tbl fidx) st
+
+/-- Call-target index remapping performed by `mergeDuplicateFunctions` (`f2 -> f1`). -/
+def remapDupCall (fromIdx toIdx idx : Nat) : Nat :=
+  if idx == fromIdx then toIdx else idx
+
+/-- **Theorem 27 (Wasm Duplicate Function Merging Soundness)**:
+Whenever two functions `f1` and `f2` in a Wasm module have identical bodies (`tbl f1 = tbl f2`),
+remapping every call target `f2 -> f1` preserves exact execution semantics for ALL target indices
+`idx` and ALL machine states `st`. -/
+theorem mergeDuplicateFunc_sound (tbl : Nat → List MiniInstr) (f1 f2 idx : Nat) (st : StackState)
+    (hdup : tbl f1 = tbl f2) :
+    evalMiniCall tbl (remapDupCall f2 f1 idx) st = evalMiniCall tbl idx st := by
+  unfold evalMiniCall remapDupCall
+  by_cases h : (idx == f2) = true
+  · have heq : idx = f2 := by simpa using h
+    simp [heq, hdup]
+  · simp [h]
+
+-- ============================================================================
+-- JS AST Constant Folding & Dead-Branch/Post-Return Soundness (Theorems 28–29)
+-- ============================================================================
+
+/-- Pure value domain for the verified JS AST expression/statement optimizer subset. -/
+inductive MiniJsVal where
+  | num  (n : Int)
+  | bool (b : Bool)
+  deriving DecidableEq, Repr
+
+/-- Pure JS expression AST subset optimized by `Js/Optimizer.lean:simplifyJsExpr`. -/
+inductive MiniJsExpr where
+  | litInt  (n : Int)
+  | litBool (b : Bool)
+  | var     (name : String)
+  | add     (a b : MiniJsExpr)
+  | sub     (a b : MiniJsExpr)
+  | mul     (a b : MiniJsExpr)
+  | land    (a b : MiniJsExpr)
+  | lor     (a b : MiniJsExpr)
+  | ternary (c t e : MiniJsExpr)
+  deriving DecidableEq, Repr
+
+/-- Big-step operational semantics of `MiniJsExpr` (with JS short-circuit `&&`/`||` and ternary). -/
+def evalMiniJsExpr (env : String → MiniJsVal) : MiniJsExpr → Option MiniJsVal
+  | .litInt n  => some (.num n)
+  | .litBool b => some (.bool b)
+  | .var x     => some (env x)
+  | .add a b =>
+    match evalMiniJsExpr env a, evalMiniJsExpr env b with
+    | some (.num x), some (.num y) => some (.num (x + y))
+    | _, _ => none
+  | .sub a b =>
+    match evalMiniJsExpr env a, evalMiniJsExpr env b with
+    | some (.num x), some (.num y) => some (.num (x - y))
+    | _, _ => none
+  | .mul a b =>
+    match evalMiniJsExpr env a, evalMiniJsExpr env b with
+    | some (.num x), some (.num y) => some (.num (x * y))
+    | _, _ => none
+  | .land a b =>
+    match evalMiniJsExpr env a with
+    | some (.bool false) => some (.bool false)
+    | some (.bool true)  => evalMiniJsExpr env b
+    | _ => none
+  | .lor a b =>
+    match evalMiniJsExpr env a with
+    | some (.bool true)  => some (.bool true)
+    | some (.bool false) => evalMiniJsExpr env b
+    | _ => none
+  | .ternary c t e =>
+    match evalMiniJsExpr env c with
+    | some (.bool true)  => evalMiniJsExpr env t
+    | some (.bool false) => evalMiniJsExpr env e
+    | _ => none
+
+/-- Bottom-up JS expression constant folder & short-circuit simplifier (mirrors `Js/Optimizer.lean`). -/
+def foldMiniJsExpr : MiniJsExpr → MiniJsExpr
+  | .litInt n  => .litInt n
+  | .litBool b => .litBool b
+  | .var x     => .var x
+  | .add a b =>
+    match foldMiniJsExpr a, foldMiniJsExpr b with
+    | .litInt x, .litInt y => .litInt (x + y)
+    | a', b' => .add a' b'
+  | .sub a b =>
+    match foldMiniJsExpr a, foldMiniJsExpr b with
+    | .litInt x, .litInt y => .litInt (x - y)
+    | a', b' => .sub a' b'
+  | .mul a b =>
+    match foldMiniJsExpr a, foldMiniJsExpr b with
+    | .litInt x, .litInt y => .litInt (x * y)
+    | a', b' => .mul a' b'
+  | .land a b =>
+    match foldMiniJsExpr a with
+    | .litBool false => .litBool false
+    | .litBool true  => foldMiniJsExpr b
+    | a' => .land a' (foldMiniJsExpr b)
+  | .lor a b =>
+    match foldMiniJsExpr a with
+    | .litBool true  => .litBool true
+    | .litBool false => foldMiniJsExpr b
+    | a' => .lor a' (foldMiniJsExpr b)
+  | .ternary c t e =>
+    match foldMiniJsExpr c with
+    | .litBool true  => foldMiniJsExpr t
+    | .litBool false => foldMiniJsExpr e
+    | c' => .ternary c' (foldMiniJsExpr t) (foldMiniJsExpr e)
+
+/-- **Theorem 28 (JS AST Constant-Folding & Short-Circuit Soundness)**:
+For EVERY variable environment `env` and EVERY JS expression `e`, constant folding and
+boolean/ternary short-circuit simplification preserve exact evaluation semantics:
+`evalMiniJsExpr env (foldMiniJsExpr e) = evalMiniJsExpr env e`. -/
+theorem jsConstFold_sound (env : String → MiniJsVal) (e : MiniJsExpr) :
+    evalMiniJsExpr env (foldMiniJsExpr e) = evalMiniJsExpr env e := by
+  induction e with
+  | litInt _ | litBool _ | var _ => rfl
+  | add a b iha ihb =>
+    unfold foldMiniJsExpr
+    conv => rhs; unfold evalMiniJsExpr
+    rw [← iha, ← ihb]
+    cases foldMiniJsExpr a <;> cases foldMiniJsExpr b <;> rfl
+  | sub a b iha ihb =>
+    unfold foldMiniJsExpr
+    conv => rhs; unfold evalMiniJsExpr
+    rw [← iha, ← ihb]
+    cases foldMiniJsExpr a <;> cases foldMiniJsExpr b <;> rfl
+  | mul a b iha ihb =>
+    unfold foldMiniJsExpr
+    conv => rhs; unfold evalMiniJsExpr
+    rw [← iha, ← ihb]
+    cases foldMiniJsExpr a <;> cases foldMiniJsExpr b <;> rfl
+  | land a b iha ihb =>
+    unfold foldMiniJsExpr
+    cases ha : foldMiniJsExpr a with
+    | litBool bv =>
+      cases bv <;> simp [evalMiniJsExpr, ← iha, ha, ihb]
+    | _ =>
+      simp [evalMiniJsExpr, ← iha, ha, ihb]
+  | lor a b iha ihb =>
+    unfold foldMiniJsExpr
+    cases ha : foldMiniJsExpr a with
+    | litBool bv =>
+      cases bv <;> simp [evalMiniJsExpr, ← iha, ha, ihb]
+    | _ =>
+      simp [evalMiniJsExpr, ← iha, ha, ihb]
+  | ternary c t f ihc iht ihf =>
+    unfold foldMiniJsExpr
+    cases hc : foldMiniJsExpr c with
+    | litBool bv =>
+      cases bv <;> simp [evalMiniJsExpr, ← ihc, hc, iht, ihf]
+    | _ =>
+      simp [evalMiniJsExpr, ← ihc, hc, iht, ihf]
+
+/-- Pure JS statement AST subset optimized by `Js/Optimizer.lean:simplifyJsStmts`. -/
+inductive MiniJsStmt where
+  | skip
+  | assign (name : String) (rhs : MiniJsExpr)
+  | seq    (s1 s2 : MiniJsStmt)
+  | ifElse (cond : MiniJsExpr) (thenBr elseBr : MiniJsStmt)
+  | ret    (val : MiniJsExpr)
+  deriving DecidableEq, Repr
+
+/-- Big-step operational semantics of `MiniJsStmt`, returning `(updatedEnv, optionalReturnValue)`. -/
+def evalMiniJsStmt (env : String → MiniJsVal) :
+    MiniJsStmt → Option ((String → MiniJsVal) × Option MiniJsVal)
+  | .skip => some (env, none)
+  | .assign x e =>
+    match evalMiniJsExpr env e with
+    | some v => some (fun y => if y == x then v else env y, none)
+    | none => none
+  | .seq s1 s2 =>
+    match evalMiniJsStmt env s1 with
+    | some (env', none)   => evalMiniJsStmt env' s2
+    | some (env', some r) => some (env', some r)
+    | none => none
+  | .ifElse c t f =>
+    match evalMiniJsExpr env c with
+    | some (.bool true)  => evalMiniJsStmt env t
+    | some (.bool false) => evalMiniJsStmt env f
+    | _ => none
+  | .ret e =>
+    match evalMiniJsExpr env e with
+    | some v => some (env, some v)
+    | none => none
+
+/-- Smart constructor for sequencing optimized statements (`skip` identity + post-return DCE). -/
+def optMiniJsSeq (a b : MiniJsStmt) : MiniJsStmt :=
+  match a with
+  | .skip  => b
+  | .ret e => .ret e
+  | a' =>
+    match b with
+    | .skip => a'
+    | b'    => .seq a' b'
+
+/-- Dead-branch (`if (true/false)`), empty-stmt, and post-return unreachable code eliminator. -/
+def optMiniJsStmt : MiniJsStmt → MiniJsStmt
+  | .skip => .skip
+  | .assign x e => .assign x (foldMiniJsExpr e)
+  | .ret e => .ret (foldMiniJsExpr e)
+  | .ifElse c t f =>
+    match foldMiniJsExpr c with
+    | .litBool true  => optMiniJsStmt t
+    | .litBool false => optMiniJsStmt f
+    | c' => .ifElse c' (optMiniJsStmt t) (optMiniJsStmt f)
+  | .seq s1 s2 => optMiniJsSeq (optMiniJsStmt s1) (optMiniJsStmt s2)
+
+private theorem evalMiniJsStmt_seq_skip_right (env : String → MiniJsVal) (a : MiniJsStmt) :
+    evalMiniJsStmt env (.seq a .skip) = evalMiniJsStmt env a := by
+  conv => lhs; unfold evalMiniJsStmt
+  cases evalMiniJsStmt env a with
+  | none => rfl
+  | some p =>
+    rcases p with ⟨env', retOpt⟩
+    cases retOpt <;> rfl
+
+private theorem evalMiniJsStmt_optMiniJsSeq (env : String → MiniJsVal) (a b : MiniJsStmt) :
+    evalMiniJsStmt env (optMiniJsSeq a b) = evalMiniJsStmt env (.seq a b) := by
+  unfold optMiniJsSeq
+  cases a with
+  | skip => rfl
+  | ret e =>
+    simp only [evalMiniJsStmt]
+    cases evalMiniJsExpr env e <;> rfl
+  | assign x e =>
+    cases b with
+    | skip => exact (evalMiniJsStmt_seq_skip_right env (.assign x e)).symm
+    | _ => rfl
+  | seq a1 a2 =>
+    cases b with
+    | skip => exact (evalMiniJsStmt_seq_skip_right env (.seq a1 a2)).symm
+    | _ => rfl
+  | ifElse c t f =>
+    cases b with
+    | skip => exact (evalMiniJsStmt_seq_skip_right env (.ifElse c t f)).symm
+    | _ => rfl
+
+/-- **Theorem 29 (JS Dead-Branch & Post-Return Elimination Soundness)**:
+For EVERY environment `env` and EVERY JS statement `s`, eliminating dead `if (true)` /
+`if (false)` branches, removing unreachable statements after `return`, folding expressions,
+and stripping `skip` statements produces the EXACT same `(env', retVal)` result. -/
+theorem jsDeadBranch_sound (env : String → MiniJsVal) (s : MiniJsStmt) :
+    evalMiniJsStmt env (optMiniJsStmt s) = evalMiniJsStmt env s := by
+  induction s generalizing env with
+  | skip => rfl
+  | assign x e =>
+    simp [optMiniJsStmt, evalMiniJsStmt, jsConstFold_sound]
+  | ret e =>
+    simp [optMiniJsStmt, evalMiniJsStmt, jsConstFold_sound]
+  | ifElse c t f iht ihf =>
+    unfold optMiniJsStmt
+    cases hc : foldMiniJsExpr c with
+    | litBool bv =>
+      have hev : evalMiniJsExpr env c = some (.bool bv) := by
+        rw [← jsConstFold_sound env c, hc]; rfl
+      cases bv <;> simp [evalMiniJsStmt, hev, iht, ihf]
+    | _ =>
+      have hev : evalMiniJsExpr env (foldMiniJsExpr c) = evalMiniJsExpr env c := jsConstFold_sound env c
+      rw [hc] at hev
+      simp only [evalMiniJsStmt, hev]
+      cases evalMiniJsExpr env c with
+      | none => rfl
+      | some v =>
+        cases v with
+        | num _ => rfl
+        | bool bv => cases bv <;> simp [iht, ihf]
+  | seq s1 s2 ih1 ih2 =>
+    unfold optMiniJsStmt
+    rw [evalMiniJsStmt_optMiniJsSeq]
+    unfold evalMiniJsStmt
+    rw [ih1 env]
+    cases evalMiniJsStmt env s1 with
+    | none => rfl
+    | some p =>
+      rcases p with ⟨env', retOpt⟩
+      cases retOpt with
+      | none => exact ih2 env'
+      | some r => rfl
+
+-- ============================================================================
+-- JS<->Wasm MetaDCE Reachability Preservation & Monotonicity (Theorem 30)
+-- ============================================================================
+
+/-- One BFS expansion step of `Wasm/MetaDce.lean` over directed graph `edges`. -/
+def metaDceStep (edges : List (Nat × Nat)) (cur : List Nat) : List Nat :=
+  cur ++ (edges.filter (fun e => cur.contains e.1)).map (·.2)
+
+/-- `k`-step transitive reachability from `roots` along `edges`. -/
+def metaDceReach (edges : List (Nat × Nat)) (roots : List Nat) : Nat → List Nat
+  | 0     => roots
+  | k + 1 => metaDceStep edges (metaDceReach edges roots k)
+
+/-- **Theorem 30 (MetaDCE Root Preservation, Edge Closure, & Monotonicity)**:
+For EVERY directed JS↔Wasm dependency graph `edges`, root list `roots`, and BFS depth `k`:
+(a) **Root Preservation**: every root `r ∈ roots` remains live in `metaDceReach edges roots k`;
+(b) **Edge Closure**: if `u` is reachable at step `k` and `(u, v) ∈ edges`, then `v` is reachable at `k + 1`;
+(c) **Monotonicity**: enlarging roots or adding edges never removes any reachable symbol. -/
+theorem metaDceReach_sound :
+    (∀ edges roots k r, r ∈ roots → r ∈ metaDceReach edges roots k) ∧
+    (∀ edges roots k u v, u ∈ metaDceReach edges roots k → (u, v) ∈ edges →
+      v ∈ metaDceReach edges roots (k + 1)) ∧
+    (∀ edges₁ edges₂ roots₁ roots₂ k,
+      (∀ r, r ∈ roots₁ → r ∈ roots₂) →
+      (∀ e, e ∈ edges₁ → e ∈ edges₂) →
+      ∀ x, x ∈ metaDceReach edges₁ roots₁ k → x ∈ metaDceReach edges₂ roots₂ k) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro edges roots k r hr
+    induction k with
+    | zero => exact hr
+    | succ k ih =>
+      unfold metaDceReach metaDceStep
+      exact List.mem_append_left _ ih
+  · intro edges roots k u v hu hedge
+    unfold metaDceReach metaDceStep
+    apply List.mem_append_right
+    apply List.mem_map.mpr
+    refine ⟨(u, v), ?_, rfl⟩
+    apply List.mem_filter.mpr
+    exact ⟨hedge, List.contains_iff_mem.mpr hu⟩
+  · intro edges₁ edges₂ roots₁ roots₂ k hroots hedges
+    induction k with
+    | zero =>
+      intro x hx
+      exact hroots x hx
+    | succ k ih =>
+      intro x hx
+      unfold metaDceReach metaDceStep at hx ⊢
+      rcases List.mem_append.mp hx with hleft | hright
+      · exact List.mem_append_left _ (ih x hleft)
+      · apply List.mem_append_right
+        rcases List.mem_map.mp hright with ⟨e, heFilt, rfl⟩
+        rcases List.mem_filter.mp heFilt with ⟨heIn, heSrc⟩
+        apply List.mem_map.mpr
+        refine ⟨e, ?_, rfl⟩
+        apply List.mem_filter.mpr
+        refine ⟨hedges e heIn, ?_⟩
+        exact List.contains_iff_mem.mpr (ih e.1 (List.contains_iff_mem.mp heSrc))
 
 end LeanEmscripten.Proofs

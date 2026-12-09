@@ -353,16 +353,34 @@ def abspath (path : System.FilePath) : IO System.FilePath := do
     let cwd ← IO.currentDir
     return (cwd / path).normalize
 
-/-- Search `PATH` for an executable binary. -/
+/-- Platform executable suffix (`".exe"` on Windows, `""` on POSIX). -/
+def exeSuffix : String :=
+  if System.Platform.isWindows then ".exe" else ""
+
+/-- Platform script wrapper suffix (`".cmd"` on Windows, `""` on POSIX). -/
+def wrapperSuffix : String :=
+  if System.Platform.isWindows then ".cmd" else ""
+
+/-- Search `PATH` for an executable binary (cross-platform POSIX + Windows `.exe`/`.cmd`/`.bat`). -/
 def findInPath (exe : String) : IO (Option System.FilePath) := do
   let fp := System.FilePath.mk exe
-  if exe.contains '/' then
-    if ← isRegularFile fp then return some fp else return none
+  if exe.contains '/' || exe.contains '\\' then
+    if ← isRegularFile fp then return some fp
+    if System.Platform.isWindows && !exe.endsWith ".exe" then
+      let fpExe := System.FilePath.mk (exe ++ ".exe")
+      if ← isRegularFile fpExe then return some fpExe
+    return none
   let pathEnv := (← IO.getEnv "PATH").getD ""
+  let candidates : Array String :=
+    if System.Platform.isWindows && !exe.endsWith ".exe" && !exe.endsWith ".cmd" && !exe.endsWith ".bat" then
+      #[exe ++ ".exe", exe ++ ".cmd", exe ++ ".bat", exe]
+    else
+      #[exe]
   for dir in System.SearchPath.parse pathEnv do
-    let candidate := dir / exe
-    if ← isRegularFile candidate then
-      return some candidate
+    for name in candidates do
+      let candidate := dir / name
+      if ← isRegularFile candidate then
+        return some candidate
   return none
 
 /-- Deduplicate an array while preserving first-seen order. -/

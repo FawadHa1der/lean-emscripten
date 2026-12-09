@@ -2114,6 +2114,48 @@ else
   fail "G4 sdl2_image:formats=png,jpg compile" "$(tail -n 6 "$T11/g4_sdl2img.log" | tr '\n' ' ')"
 fi
 
+# 11k. Phase G7: Standalone Zero-emsdk Distribution Bundle & Windows .cmd Wrappers
+DIST_TEST="$T11/dist_prefix"
+if bash "$REPO_ROOT/scripts/bundle-dist.sh" "$DIST_TEST" --with-cache >"$T11/bundle.log" 2>&1; then
+  POSIX_CNT=$(find "$DIST_TEST/bin" -maxdepth 1 -type f ! -name "*.cmd" ! -name "lean-emscripten" | wc -l)
+  WIN_CNT=$(find "$DIST_TEST/bin" -maxdepth 1 -type f -name "*.cmd" | wc -l)
+  if [[ "$POSIX_CNT" -eq 23 && "$WIN_CNT" -eq 23 ]]; then
+    pass "G7 bundle-dist.sh packaged 23 POSIX + 23 Windows (.cmd) standalone wrappers"
+  else
+    fail "G7 bundle-dist wrapper counts" "posix=$POSIX_CNT win=$WIN_CNT"
+  fi
+  if [[ -f "$DIST_TEST/cmake/Modules/Platform/Emscripten.cmake" && -f "$DIST_TEST/share/emscripten/src/settings.js" ]]; then
+    pass "G7 bundle-dist.sh packaged self-contained cmake/ and share/emscripten/ assets"
+  else
+    fail "G7 bundle-dist layout" "missing cmake or share/emscripten"
+  fi
+  # Prove zero-emsdk auto-discovery with HOME=/nonexistent, EMSDK=, EMSCRIPTEN_ROOT=, EM_CACHE=
+  cat > "$T11/g7_standalone.c" <<'EOF'
+#include <stdio.h>
+#include <sys/utsname.h>
+int main(void) {
+  struct utsname u;
+  uname(&u);
+  printf("STANDALONE=%s:%d\n", u.release, 6 * 7);
+  return 0;
+}
+EOF
+  if env -i HOME="/nonexistent" PATH="$ISO_BIN:/usr/bin:/bin" \
+       "$DIST_TEST/bin/emcc" -O2 "$T11/g7_standalone.c" -o "$T11/g7_standalone.js" >"$T11/g7_std.log" 2>&1; then
+    DIST_ROOT="$(env -i HOME="/nonexistent" PATH="$ISO_BIN:/usr/bin:/bin" "$DIST_TEST/bin/em-config" EMSCRIPTEN_ROOT 2>&1)"
+    if [[ "$DIST_ROOT" == "$DIST_TEST/share/emscripten" ]]; then
+      pass "G7 standalone zero-emsdk auto-discovered $DIST_ROOT"
+    else
+      fail "G7 standalone EMSCRIPTEN_ROOT discovery" "got=$DIST_ROOT expected=$DIST_TEST/share/emscripten"
+    fi
+    check_eq "G7 standalone zero-emsdk compile+run in Node" "$("$NODE_BIN" "$T11/g7_standalone.js" 2>&1)" "STANDALONE=7.0.3:42"
+  else
+    fail "G7 standalone zero-emsdk compile" "$(tail -n 6 "$T11/g7_std.log" | tr '\n' ' ')"
+  fi
+else
+  fail "G7 bundle-dist.sh" "$(tail -n 6 "$T11/bundle.log" | tr '\n' ' ')"
+fi
+
 echo ""
 echo "=================================================================="
 echo "E2E SUMMARY: $PASS passed, $FAIL failed"
