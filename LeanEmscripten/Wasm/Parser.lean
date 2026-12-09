@@ -24,7 +24,7 @@ private def atEnd : DecodeM Bool := return (← get).pos >= (← get).limit
 private def setPos (p : Nat) : DecodeM Unit :=
   modify fun r => { r with pos := p }
 
-private def readByte : DecodeM UInt8 := do
+def readByte : DecodeM UInt8 := do
   let r ← get
   if h : r.pos < r.limit ∧ r.pos < r.bytes.size then
     set { r with pos := r.pos + 1 }
@@ -32,7 +32,7 @@ private def readByte : DecodeM UInt8 := do
   else
     throw s!"unexpected EOF at offset {r.pos} (limit {r.limit})"
 
-private def readBytes (n : Nat) : DecodeM ByteArray := do
+def readBytes (n : Nat) : DecodeM ByteArray := do
   let r ← get
   if r.pos + n <= r.limit && r.pos + n <= r.bytes.size then
     let slice := r.bytes.extract r.pos (r.pos + n)
@@ -41,7 +41,7 @@ private def readBytes (n : Nat) : DecodeM ByteArray := do
   else
     throw s!"unexpected EOF reading {n} bytes at offset {r.pos}"
 
-private def readUleb : DecodeM Nat := do
+def readUleb : DecodeM Nat := do
   let r ← get
   match Encoding.decodeUleb r.bytes r.pos with
   | some (v, nxt) =>
@@ -52,7 +52,7 @@ private def readUleb : DecodeM Nat := do
       throw s!"uleb overflows section boundary at {r.pos}"
   | none => throw s!"invalid uleb128 at offset {r.pos}"
 
-private def readSleb : DecodeM Int := do
+def readSleb : DecodeM Int := do
   let r ← get
   match Encoding.decodeSleb r.bytes r.pos with
   | some (v, nxt) =>
@@ -63,21 +63,21 @@ private def readSleb : DecodeM Int := do
       throw s!"sleb overflows section boundary at {r.pos}"
   | none => throw s!"invalid sleb128 at offset {r.pos}"
 
-private def readLE32 : DecodeM UInt32 := do
+def readLE32 : DecodeM UInt32 := do
   let bs ← readBytes 4
   return bs[0]!.toUInt32 ||| (bs[1]!.toUInt32 <<< 8) ||| (bs[2]!.toUInt32 <<< 16) ||| (bs[3]!.toUInt32 <<< 24)
 
-private def readLE64 : DecodeM UInt64 := do
+def readLE64 : DecodeM UInt64 := do
   let lo ← readLE32
   let hi ← readLE32
   return lo.toUInt64 ||| (hi.toUInt64 <<< 32)
 
-private def readString : DecodeM String := do
+def readString : DecodeM String := do
   let len ← readUleb
   let bs ← readBytes len
   return String.fromUTF8Lossy bs
 
-private def readValType : DecodeM ValType := do
+def readValType : DecodeM ValType := do
   let b ← readByte
   if b == 0x63 then
     let ht ← readSleb
@@ -88,7 +88,7 @@ private def readValType : DecodeM ValType := do
   else
     return ValType.fromByte b
 
-private def readStorageType : DecodeM StorageType := do
+def readStorageType : DecodeM StorageType := do
   let r ← get
   if r.pos >= r.limit then throw s!"EOF reading storagetype at {r.pos}"
   let b := r.bytes[r.pos]!
@@ -101,12 +101,12 @@ private def readStorageType : DecodeM StorageType := do
   else
     return .val (← readValType)
 
-private def readFieldType : DecodeM FieldType := do
+def readFieldType : DecodeM FieldType := do
   let st ← readStorageType
   let mutB ← readByte
   return { storage := st, mutable := (mutB != 0) }
 
-private def readCompositeType (form : UInt8) : DecodeM CompositeType := do
+def readCompositeType (form : UInt8) : DecodeM CompositeType := do
   match form with
   | 0x60 =>
     let nParams ← readUleb
@@ -126,7 +126,7 @@ private def readCompositeType (form : UInt8) : DecodeM CompositeType := do
   | _ =>
     throw s!"unsupported type form 0x{Nat.toDigits 16 form.toNat |> String.ofList}"
 
-private def readSubType : DecodeM SubType := do
+def readSubType : DecodeM SubType := do
   let form ← readByte
   if form == 0x50 || form == 0x4f then
     let nSup ← readUleb
@@ -139,7 +139,7 @@ private def readSubType : DecodeM SubType := do
     let comp ← readCompositeType form
     return { isFinal := true, explicitSub := false, supers := #[], comp := comp }
 
-private def readLimits : DecodeM Limits := do
+def readLimits : DecodeM Limits := do
   let flags ← readByte
   let initial ← readUleb
   let maximum ←
@@ -149,7 +149,7 @@ private def readLimits : DecodeM Limits := do
       pure none
   return { flags := flags, initial := initial, maximum := maximum }
 
-private def readBlockType : DecodeM BlockType := do
+def readBlockType : DecodeM BlockType := do
   let r ← get
   if r.pos >= r.limit then throw s!"EOF reading blocktype at {r.pos}"
   let b := r.bytes[r.pos]!
@@ -166,7 +166,7 @@ private def readBlockType : DecodeM BlockType := do
     let idx ← readSleb
     return .typeIdx idx.toNat
 
-private def readMemArg : DecodeM MemArg := do
+def readMemArg : DecodeM MemArg := do
   let alignRaw ← readUleb
   if (alignRaw &&& 0x40) != 0 then
     let memIdx ← readUleb
@@ -177,7 +177,7 @@ private def readMemArg : DecodeM MemArg := do
     return { align := alignRaw, offset := offset, memIdx := none }
 
 /-- Decode a single Wasm instruction (handling all prefixes `0xfb`, `0xfc`, `0xfd`, `0xfe`). -/
-private def readInstr : DecodeM Instr := do
+def readInstr : DecodeM Instr := do
   let op ← readByte
   match op with
   -- Control instructions with immediates

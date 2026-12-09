@@ -170,43 +170,46 @@ def runHeapTransform (jsCode : String) (kind : HeapTransformKind) : String :=
 -- Pure Lean `minifyLocals` AST alpha-renaming pass (port of acorn-optimizer.mjs)
 -- ============================================================================
 
-private def jsReservedNames : Std.HashSet String :=
-  Std.HashSet.ofList [
-    "do", "if", "in", "for", "new", "try", "var", "env", "let", "case", "else",
-    "enum", "void", "this", "with", "null", "true", "false", "of", "as", "get",
-    "set", "async", "await", "yield", "super", "class", "const", "break", "catch",
-    "while", "throw", "return", "switch", "delete", "typeof", "export", "import",
-    "static", "public", "finally", "default", "extends", "continue", "debugger",
-    "function", "arguments", "eval"
-  ]
+def jsReservedNamesList : List String := [
+  "do", "if", "in", "for", "new", "try", "var", "env", "let", "case", "else",
+  "enum", "void", "this", "with", "null", "true", "false", "of", "as", "get",
+  "set", "async", "await", "yield", "super", "class", "const", "break", "catch",
+  "while", "throw", "return", "switch", "delete", "typeof", "export", "import",
+  "static", "public", "finally", "default", "extends", "continue", "debugger",
+  "function", "arguments", "eval"
+]
 
-private def minInitChars : Array Char :=
+def jsReservedNames : Std.HashSet String :=
+  Std.HashSet.ofList jsReservedNamesList
+
+def minInitChars : Array Char :=
   "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_$".toList.toArray
 
-private def minLaterChars : Array Char :=
+def minLaterChars : Array Char :=
   "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_$0123456789".toList.toArray
 
+/-- Locate `(len, offset)` bucket for `Js.shortIdent` (exact equivalent of `acorn-optimizer.mjs` length progression). -/
+def shortIdentBucket (k len block : Nat) (hblock : 0 < block) : Nat × Nat :=
+  if _ : k ≥ block then
+    shortIdentBucket (k - block) (len + 1) (block * minLaterChars.size) (by
+      have hsz : minLaterChars.size = 64 := rfl; rw [hsz]; omega)
+  else
+    (len, k)
+termination_by k
+
+/-- Emit `rem` base-64 continuation characters from `minLaterChars` (least-significant digit first). -/
+def shortIdentTail (k : Nat) : Nat → List Char
+  | 0 => []
+  | rem + 1 => minLaterChars[k % minLaterChars.size]! :: shortIdentTail (k / minLaterChars.size) rem
+
 /-- Deterministic short JS identifier generator (matching `acorn-optimizer.mjs:ensureMinifiedNames`). -/
-def shortIdent (idx : Nat) : String := Id.run do
+def shortIdent (idx : Nat) : String :=
   let n0 := minInitChars.size
-  let n1 := minLaterChars.size
   if idx < n0 then
-    return String.singleton minInitChars[idx]!
-  let mut k := idx - n0
-  let mut len := 2
-  let mut block := n0 * n1
-  while k >= block do
-    k := k - block
-    len := len + 1
-    block := block * n1
-  let mut chars : Array Char := Array.mkEmpty len
-  let first := k % n0
-  k := k / n0
-  chars := chars.push minInitChars[first]!
-  for _ in [1:len] do
-    chars := chars.push minLaterChars[k % n1]!
-    k := k / n1
-  return String.ofList chars.toList
+    String.singleton minInitChars[idx]!
+  else
+    let (len, k) := shortIdentBucket (idx - n0) 2 (n0 * minLaterChars.size) (by decide)
+    String.ofList (minInitChars[k % n0]! :: shortIdentTail (k / n0) (len - 1))
 
 private def lvalueNames : JsLValue → Array String
   | .ident nm => #[nm]

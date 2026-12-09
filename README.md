@@ -8,7 +8,7 @@ A complete, production drop-in **Pure Lean 4** replacement for the [Emscripten](
 - **Zero external Lean dependencies** (pure Lean 4 `v4.36.0` + `Std`)
 - **Zero `emsdk` runtime requirement** when bundled with `scripts/bundle-dist.sh` (`<prefix>/share/emscripten` auto-discovery + 23 POSIX and 23 Windows `.cmd` wrappers)
 - **Smaller than Binaryen `wasm-opt -O3` on Lean 4 itself**: builds the full `FawadHa1der/lean4@qed64-wasm64` wasm64 runtime to **`109.38 MB`** (`109,380,797` B) vs upstream Emscripten 7.0.3 + Binaryen `wasm-opt -O3` at `109.39 MB` (`109,391,274` B), passing **97 / 97 `GATE PASSED`** (including QED64's resident FileWorker probe)
-- **36 machine-checked formal proofs** in [LeanEmscripten/Proofs.lean](LeanEmscripten/Proofs.lean) (zero `sorry`, zero warnings, standard kernel axioms only)
+- **105 machine-checked formal proofs** across 6 proof modules ([`docs/FORMAL_VERIFICATION.md`](docs/FORMAL_VERIFICATION.md), [`docs/UPSTREAM_FINDINGS.md`](docs/UPSTREAM_FINDINGS.md) — zero `sorry`, zero warnings, standard kernel axioms only)
 - **246 / 246 official upstream Emscripten 7.0.3 `test/core/` parity** (201 official `.out` golden matches + 45 live byte-for-byte differential checks against upstream Emscripten 7.0.3)
 
 ---
@@ -194,7 +194,7 @@ emcc --show-ports
 
 ## Architecture
 
-**59 Lean 4 modules** (~30.8K LOC total including tests) organized in clean layers:
+**64 Lean 4 modules** (~34.1K LOC total including 5.1K LOC of proofs & tests) organized in clean layers:
 
 | Layer | Modules | Responsibilities |
 |---|---|---|
@@ -204,7 +204,7 @@ emcc --show-ports
 | **Pure Lean JS Compiler & Optimizer** | `Js/{Ast,Lexer,Parser,Printer,Manipulation,Eval,Preprocessor,ParseTools,Modules,Jsifier,Optimizer}`, `Html` | ES6+ JS lexer/parser/AST/evaluator executing 40/40 upstream `src/lib/*.js` libraries, `#if`/`#include`/`{{{ ... }}}` macro engine, full `parseTools` + wasm64 `SIZE_TYPE`/`LONG_TYPE`/`POINTER_TYPE`, `makeDynCall`, formal-param-preserving `__proxy`, Pure Lean JS AST optimizer & `--closure 1/2` with externs (~79.7% JS shrinkage), `MODULARIZE=1`/`instance`, HTML & `MINIMAL_RUNTIME=1` emitter |
 | **Compiler, Linker & Sysroot** | `Cache`, `SystemLibs`, `Ports`, `Compile`, `Building`, `Emscript`, `Link`, `Driver/Emcc` | All 39 system libraries (`WASMFS`, `WASM_WORKERS`, `libc-mt`, `mimalloc`, `libfetch`, `libGL`, ASan/UBSan, `libembind`), all **29 official + contrib Emscripten 7.0.3 port recipes**, 1,700+ `native_sigs.py` signatures parsed natively, `EMSCRIPTEN_KEEPALIVE` promotion, 10-phase link pipeline, self-contained CMake platform module, `EMPROFILE=1/2` |
 | **23 Companion CLI Tools** | `Tools/{Binutils,BuildWrappers,Embuilder,FilePackager,WasmSourceMap,EmSymbolizer,WebIdlBinder,Emrun,Profiler}`, `Main` | All 23 Emscripten CLI tools including `Std.Http.Server`-based `emrun` and real LLVM-probe `gen_struct_info` |
-| **Formal Proofs** | `Proofs` | **36 kernel-checked theorems** (zero `sorry`, zero warnings, standard axioms only) covering ULEB128/SLEB128, Base64, Base64-VLQ, LZ4, Wasm binary framing/tag bijections, data-segment zero-trimming, Wasm peepholes/constant-folding/reassociation/low-memory offset folding/zero-local elimination/stack forwarding/integer comparison negation (with IEEE-754 float NaN exclusion)/duplicate-function merging/`ulebByteLen` frequency-reordering optimality, Asyncify state machine & N-frame unwind/rewind, JS AST constant-folding & dead-branch/post-return soundness, `MEMORY64=2` bounds check, and MetaDCE monotonicity |
+| **Formal Proofs** | `Proofs`, `Proofs/{Encodings,WasmBinary,WasmPasses,ConfigAndPorts,JsAndCompiler}` | **105 kernel-checked theorems** (zero `sorry`, zero warnings, standard axioms only — see [`docs/FORMAL_VERIFICATION.md`](docs/FORMAL_VERIFICATION.md) & [`docs/UPSTREAM_FINDINGS.md`](docs/UPSTREAM_FINDINGS.md)): 36 foundational codec/pass proofs + **69 direct-over-production theorems** covering `ByteArray` LEB128/VLQ/Base64, 44-opcode Wasm binary parser↔encoder round-trips & UTF-8 string framing, `packLocalDecls`/`remapInstrTypes`/`dedupTypes`/`stripOptSections`/`legalizeFuncType`/`rewriteImportModules`/`instrStackArity`/`trimZeroDataSegments`, `FeatureMatrix` 4-platform monotonicity, all 29 `Ports.allOfficialPorts` HTTPS/SHA-512/DAG-acyclicity, `SystemLibs` ABI mutual exclusion, global injectivity of `Js.shortIdent` & `Wasm.shortIdent`, 40-keyword `Js.jsReservedNames` completeness, and `ResponseFile.escapeResponseChars` round-trip |
 
 ---
 
@@ -228,13 +228,15 @@ emcc --show-ports
 
 ## Verification
 
-### 1. Formal Proofs (36 / 36 theorems, zero `sorry`, zero warnings, standard axioms only)
+### 1. Formal Proofs (105 / 105 theorems, zero `sorry`, zero warnings, standard axioms only)
 
 ```bash
-lake build LeanEmscripten.Proofs
+lake build
 ```
 
-### 2. Unit Test Suite (385 / 385 passed, 0 failed)
+All 6 proof modules are imported directly by [`LeanEmscripten.lean`](LeanEmscripten.lean), so every `lake build` kernel-checks all 105 theorems automatically. See [`docs/FORMAL_VERIFICATION.md`](docs/FORMAL_VERIFICATION.md) for the complete theorem catalog, `#print axioms` audit command, and architectural pushback on proofs vs tests, and [`docs/UPSTREAM_FINDINGS.md`](docs/UPSTREAM_FINDINGS.md) for the 7 upstream Emscripten 7.0.3 bugs uncovered during formalization.
+
+### 2. Unit Test Suite (409 / 409 passed, 0 failed)
 
 ```bash
 lake build lean-emscripten-test && lake exe lean-emscripten-test

@@ -1293,6 +1293,70 @@ def testWasmSizePasses (r : TestRunner) : IO Unit := do
   r.check "reorderFunctionsByFrequency passes wasm-validate"
     (← validateWasmBytes (Wasm.encodeModule rfOpt))
 
+/-- Section 9: Formalization-driven hardening & upstream Emscripten 7.0.3 bug regression suite. -/
+def testFormalizationHardening (r : TestRunner) : IO Unit := do
+  -- 9a. RFC 4648 §3.2 base64Decode mid-stream & misplaced padding rejection
+  r.check "base64Decode rejects mid-stream padding 'AA==AA=='"
+    (Encoding.base64Decode "AA==AA==" |>.isNone)
+  r.check "base64Decode rejects misplaced padding 'A=AA'"
+    (Encoding.base64Decode "A=AA" |>.isNone)
+  r.check "base64Decode rejects leading padding '=AAA'"
+    (Encoding.base64Decode "=AAA" |>.isNone)
+  r.check "base64Decode rejects non-terminal 'AA=A'"
+    (Encoding.base64Decode "AA=A" |>.isNone)
+  r.check "base64Decode accepts valid terminal padding 'AA=='"
+    ((Encoding.base64Decode "AA==").map (·.toList) == some [0])
+  r.check "base64Decode accepts valid terminal padding 'AAA='"
+    ((Encoding.base64Decode "AAA=").map (·.toList) == some [0, 0])
+
+  -- 9b. All 4 upstream tools/response_file.py round-trip failure cases
+  let rspEdgeCases : Array String := #[
+    "", "foo 'bar'", "a\tb", "hello\nworld", "a\\b\"c 'd'\te\nf"
+  ]
+  for tc in rspEdgeCases do
+    let esc := escapeResponseArg tc
+    let parsedOk := match shlexSplit esc with
+      | .ok toks => toks == #[tc]
+      | .error _ => false
+    r.check s!"response file round-trip preserves {repr tc}" parsedOk
+
+  -- 9c. Non-ASCII sourceMappingURL uses UTF-8 byte length (14) not char count (13) (upstream wasm-sourcemap.py:163 bug)
+  let nonAsciiUrl := "café.wasm.map"
+  r.checkEq "non-ASCII URL char length is 13" nonAsciiUrl.length 13
+  r.checkEq "non-ASCII URL UTF-8 byte size is 14" nonAsciiUrl.toUTF8.size 14
+  let smSec := Wasm.encodeSourceMappingURLSection nonAsciiUrl
+  -- Wrap in valid empty Wasm module and parse back via Wasm.parseModule
+  let smModBytes := Wasm.wasmMagic ++ Wasm.wasmVersion ++ smSec
+  match Wasm.parseModule smModBytes with
+  | .ok m =>
+    let found := m.customSections.find? (·.name == "sourceMappingURL")
+    let decodedUrl := found.bind fun cs =>
+      match Wasm.readString.run (Wasm.BinReader.ofBytes cs.payload) with
+      | .ok (u, _) => some u
+      | .error _ => none
+    r.checkEq "encodeSourceMappingURLSection round-trips non-ASCII UTF-8 URL" decodedUrl (some nonAsciiUrl)
+  | .error e =>
+    r.check s!"encodeSourceMappingURLSection parses cleanly (got error: {e})" false
+
+  -- 9d. Js.shortIdent & Wasm.shortIdent bucket transitions + reserved words (upstream acorn-optimizer.mjs:1434 bug)
+  r.checkEq "Js.shortIdent 0 = a" (Js.shortIdent 0) "a"
+  r.checkEq "Js.shortIdent 53 = $" (Js.shortIdent 53) "$"
+  r.checkEq "Js.shortIdent 54 = aa" (Js.shortIdent 54) "aa"
+  r.checkEq "Js.shortIdent (54 + 54*64) = aaa" (Js.shortIdent (54 + 54 * 64)) "aaa"
+  r.checkEq "Wasm.shortIdent 0 = a" (Wasm.shortIdent 0) "a"
+  r.checkEq "Wasm.shortIdent 53 = _" (Wasm.shortIdent 53) "_"
+  r.checkEq "Wasm.shortIdent 54 = ab" (Wasm.shortIdent 54) "ab"
+  r.check "Js.jsReservedNames guards 'null', 'true', 'false', 'class', 'const', 'eval'"
+    (Js.jsReservedNames.contains "null" && Js.jsReservedNames.contains "true" &&
+     Js.jsReservedNames.contains "false" && Js.jsReservedNames.contains "class" &&
+     Js.jsReservedNames.contains "const" && Js.jsReservedNames.contains "eval")
+
+  -- 9e. Official ports SHA-512 checksums present on icu & libmodplug
+  let icuOk := (allOfficialPorts.find? (·.name == "icu")).map (·.sha512.length == 128) |>.getD false
+  let modplugOk := (allOfficialPorts.find? (·.name == "libmodplug")).map (·.sha512.length == 128) |>.getD false
+  r.check "Ports icu has 128-char SHA-512 checksum" icuOk
+  r.check "Ports libmodplug has 128-char SHA-512 checksum" modplugOk
+
 def main : IO UInt32 := do
   let r : TestRunner := { passed := ← IO.mkRef 0, failed := ← IO.mkRef 0 }
   testEncodings r
@@ -1303,7 +1367,9 @@ def main : IO UInt32 := do
   testSystemLibsPortsAndCompile r
   testCompanionTools r
   testWasmSizePasses r
+  testFormalizationHardening r
   let p ← r.passed.get
   let f ← r.failed.get
   IO.println s!"LeanEmscripten tests: {p} passed, {f} failed"
   return if f == 0 then 0 else 1
+

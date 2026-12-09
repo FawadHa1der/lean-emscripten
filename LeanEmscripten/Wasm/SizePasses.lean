@@ -31,19 +31,20 @@ namespace LeanEmscripten.Wasm
   else if -4611686018427387904 <= z && z <= 4611686018427387903 then 9
   else 10
 
-/-- Pack consecutive identical `ValType` entries into minimal `LocalDecl` runs. -/
-def packLocalDecls (vts : Array ValType) : Array LocalDecl := Id.run do
-  let mut packed : Array LocalDecl := #[]
-  for vt in vts do
-    if h : packed.size > 0 then
-      let last := packed[packed.size - 1]
-      if last.valType == vt then
-        packed := packed.set! (packed.size - 1) { last with count := last.count + 1 }
-      else
-        packed := packed.push { count := 1, valType := vt }
+/-- Single run-length-packing step for `packLocalDecls`. -/
+def packLocalStep (packed : Array LocalDecl) (vt : ValType) : Array LocalDecl :=
+  if h : packed.size > 0 then
+    let last := packed[packed.size - 1]
+    if last.valType == vt then
+      packed.set (packed.size - 1) { last with count := last.count + 1 } (by omega)
     else
-      packed := packed.push { count := 1, valType := vt }
-  return packed
+      packed.push { count := 1, valType := vt }
+  else
+    packed.push { count := 1, valType := vt }
+
+/-- Pack consecutive identical `ValType` entries into minimal `LocalDecl` runs. -/
+def packLocalDecls (vts : Array ValType) : Array LocalDecl :=
+  vts.foldl packLocalStep #[]
 
 /-- Precomputed O(1) arity lookup tables `(params, results)` for fast stack-height analysis. -/
 structure ModuleArities where
@@ -168,11 +169,11 @@ def remapNameSectionFull (m : WasmModule)
 -- Pass 1: Type Section Deduplication & Unused-Type GC (`dedupTypes`)
 -- ============================================================================
 
-private def remapBlockType (mapT : Nat → Nat) : BlockType → BlockType
+def remapBlockType (mapT : Nat → Nat) : BlockType → BlockType
   | .typeIdx idx => .typeIdx (mapT idx)
   | other => other
 
-private def remapInstrTypes (mapT : Nat → Nat) : Instr → Instr
+def remapInstrTypes (mapT : Nat → Nat) : Instr → Instr
   | .block bt => .block (remapBlockType mapT bt)
   | .loop bt => .loop (remapBlockType mapT bt)
   | .«if» bt => .«if» (remapBlockType mapT bt)

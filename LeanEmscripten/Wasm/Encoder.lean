@@ -3,47 +3,47 @@ import LeanEmscripten.Wasm.Types
 
 namespace LeanEmscripten.Wasm
 
-private def pushUleb (ba : ByteArray) (n : Nat) : ByteArray :=
+def pushUleb (ba : ByteArray) (n : Nat) : ByteArray :=
   ba ++ Encoding.encodeUleb n
 
-private def pushSleb (ba : ByteArray) (z : Int) : ByteArray :=
+def pushSleb (ba : ByteArray) (z : Int) : ByteArray :=
   ba ++ Encoding.encodeSleb z
 
-private def pushLE32 (ba : ByteArray) (v : UInt32) : ByteArray :=
+def pushLE32 (ba : ByteArray) (v : UInt32) : ByteArray :=
   ba.push v.toUInt8
     |>.push (v >>> 8).toUInt8
     |>.push (v >>> 16).toUInt8
     |>.push (v >>> 24).toUInt8
 
-private def pushLE64 (ba : ByteArray) (v : UInt64) : ByteArray :=
+def pushLE64 (ba : ByteArray) (v : UInt64) : ByteArray :=
   let ba1 := pushLE32 ba v.toUInt32
   pushLE32 ba1 (v >>> 32).toUInt32
 
-private def pushString (ba : ByteArray) (s : String) : ByteArray :=
+def pushString (ba : ByteArray) (s : String) : ByteArray :=
   let utf8 := s.toUTF8
   pushUleb ba utf8.size ++ utf8
 
-private def pushLimits (ba : ByteArray) (lim : Limits) : ByteArray :=
+def pushLimits (ba : ByteArray) (lim : Limits) : ByteArray :=
   let ba1 := ba.push lim.flags
   let ba2 := pushUleb ba1 lim.initial
   match lim.maximum with
   | some m => if lim.hasMax then pushUleb ba2 m else ba2
   | none => ba2
 
-private def pushValType (ba : ByteArray) : ValType → ByteArray
+def pushValType (ba : ByteArray) : ValType → ByteArray
   | .ref true ht  => pushSleb (ba.push 0x63) ht
   | .ref false ht => pushSleb (ba.push 0x64) ht
   | vt            => ba.push vt.toByte
 
-private def pushStorageType (ba : ByteArray) : StorageType → ByteArray
+def pushStorageType (ba : ByteArray) : StorageType → ByteArray
   | .i8 => ba.push 0x78
   | .i16 => ba.push 0x77
   | .val vt => pushValType ba vt
 
-private def pushFieldType (ba : ByteArray) (ft : FieldType) : ByteArray :=
+def pushFieldType (ba : ByteArray) (ft : FieldType) : ByteArray :=
   (pushStorageType ba ft.storage).push (if ft.mutable then 1 else 0)
 
-private def pushCompositeType (ba : ByteArray) : CompositeType → ByteArray
+def pushCompositeType (ba : ByteArray) : CompositeType → ByteArray
   | .func ft => Id.run do
     let mut p := pushUleb (ba.push 0x60) ft.params.size
     for pt in ft.params do p := pushValType p pt
@@ -56,7 +56,7 @@ private def pushCompositeType (ba : ByteArray) : CompositeType → ByteArray
     return p
   | .«array» fld => pushFieldType (ba.push 0x5e) fld
 
-private def pushSubType (ba : ByteArray) (st : SubType) : ByteArray := Id.run do
+def pushSubType (ba : ByteArray) (st : SubType) : ByteArray := Id.run do
   let mut p := ba
   if st.explicitSub || !st.isFinal || !st.supers.isEmpty then
     p := p.push (if st.isFinal then 0x4f else 0x50)
@@ -64,12 +64,12 @@ private def pushSubType (ba : ByteArray) (st : SubType) : ByteArray := Id.run do
     for sup in st.supers do p := pushUleb p sup
   return pushCompositeType p st.comp
 
-private def pushBlockType (ba : ByteArray) : BlockType → ByteArray
+def pushBlockType (ba : ByteArray) : BlockType → ByteArray
   | .empty => ba.push 0x40
   | .valType vt => pushValType ba vt
   | .typeIdx idx => pushSleb ba (idx : Int)
 
-private def pushMemArg (ba : ByteArray) (ma : MemArg) : ByteArray :=
+def pushMemArg (ba : ByteArray) (ma : MemArg) : ByteArray :=
   match ma.memIdx with
   | some midx =>
     let ba1 := pushUleb ba (ma.align ||| 0x40)

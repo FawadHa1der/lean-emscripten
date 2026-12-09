@@ -56,3 +56,8 @@ import LeanEmscripten.Emscript
 import LeanEmscripten.Link
 import LeanEmscripten.Driver.Emcc
 import LeanEmscripten.Proofs
+import LeanEmscripten.Proofs.Encodings
+import LeanEmscripten.Proofs.WasmBinary
+import LeanEmscripten.Proofs.WasmPasses
+import LeanEmscripten.Proofs.ConfigAndPorts
+import LeanEmscripten.Proofs.JsAndCompiler

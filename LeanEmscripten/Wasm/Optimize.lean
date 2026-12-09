@@ -41,19 +41,26 @@ structure MinifyMapping where
   modules : Array (String × String) := #[]          -- (oldMod, newMod)
   deriving Repr, Inhabited
 
+/-- Identifier alphabet used by Binaryen/Wasm import/export minification (54 distinct JS/Wasm ident chars). -/
+def wasmIdentAlphabet : Array Char :=
+  "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ$_".toList.toArray
+
+/-- Emit base-54 identifier characters (least-significant digit first) for `Wasm.shortIdent`. -/
+def shortIdentDigits (k : Nat) : List Char :=
+  let base := wasmIdentAlphabet.size
+  let c := wasmIdentAlphabet[k % base]!
+  if _ : k < base then
+    [c]
+  else
+    c :: shortIdentDigits (k / base)
+termination_by k
+decreasing_by
+  have hbase : wasmIdentAlphabet.size = 54 := rfl
+  rw [hbase]; omega
+
 /-- Generate short valid JS/Wasm identifier from index `n`: `a..z`, `A..Z`, `aa..` (matches Binaryen). -/
 def shortIdent (n : Nat) : String :=
-  let alphabet := "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ$_".toList.toArray
-  let base := alphabet.size
-  Id.run do
-    let mut k := n
-    let mut chars : Array Char := #[]
-    let mut first := true
-    while first || k > 0 do
-      first := false
-      chars := chars.push alphabet[k % base]!
-      k := k / base
-    return String.ofList chars.toList
+  String.ofList (shortIdentDigits n)
 
 /-- Return the value type stored by a Wasm memory store opcode (`0x36..0x3e`). -/
 private def storeValType? (op : UInt8) : Option ValType :=

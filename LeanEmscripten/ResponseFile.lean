@@ -45,6 +45,13 @@ partial def substituteResponseFiles (args : Array String) (depth : Nat := 0) : I
       out := out.push arg
   return out
 
+/-- Single-pass char escaper for double-quoted POSIX response-file tokens (`\` → `\\`, `"` → `\"`). -/
+def escapeResponseChars : List Char → List Char
+  | [] => []
+  | '\\' :: cs => '\\' :: '\\' :: escapeResponseChars cs
+  | '"' :: cs => '\\' :: '"' :: escapeResponseChars cs
+  | c :: cs => c :: escapeResponseChars cs
+
 /-- Escape a single argument for writing into a UTF-8 response file. -/
 def escapeResponseArg (arg : String) : String :=
   let needsQuote := arg.isEmpty || arg.any fun c =>
@@ -52,8 +59,7 @@ def escapeResponseArg (arg : String) : String :=
   if !needsQuote then
     arg
   else
-    let escaped := arg.replace "\\" "\\\\" |>.replace "\"" "\\\""
-    "\"" ++ escaped ++ "\""
+    "\"" ++ String.ofList (escapeResponseChars arg.toList) ++ "\""
 
 /-- Write arguments to a response file at `path` (one escaped arg per line). -/
 def writeResponseFile (path : System.FilePath) (args : Array String) : IO Unit := do

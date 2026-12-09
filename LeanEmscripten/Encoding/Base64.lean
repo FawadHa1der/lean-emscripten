@@ -65,6 +65,7 @@ def base64Decode (s : String) : Option ByteArray := Id.run do
     match base64Val c0, base64Val c1 with
     | some v0, some v1 =>
       out := out.push (UInt8.ofNat ((v0 <<< 2) ||| (v1 >>> 4)))
+      let isLastQuantum := i + 4 == filtered.size
       if c2 != '=' then
         match base64Val c2 with
         | some v2 =>
@@ -74,8 +75,10 @@ def base64Decode (s : String) : Option ByteArray := Id.run do
             | some v3 =>
               out := out.push (UInt8.ofNat (((v2 &&& 0x03) <<< 6) ||| v3))
             | none => return none
+          else if !isLastQuantum then
+            return none
         | none => return none
-      else if c3 != '=' then
+      else if c3 != '=' || !isLastQuantum then
         return none
     | _, _ => return none
     i := i + 4

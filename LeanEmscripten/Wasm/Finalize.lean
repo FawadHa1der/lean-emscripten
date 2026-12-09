@@ -20,11 +20,11 @@ structure FinalizeOptions where
   deriving Repr, Inhabited
 
 /-- Check whether a `FuncType` contains any `i64` parameter or return value. -/
-private def FuncType.hasI64 (ft : FuncType) : Bool :=
+def FuncType.hasI64 (ft : FuncType) : Bool :=
   ft.params.any (· == .i64) || ft.results.any (· == .i64)
 
 /-- Legalize a `FuncType` for JS without BigInt: each `i64` param -> `(i32, i32)`, `i64` result -> `i32` (hi in tempRet0). -/
-private def legalizeFuncType (ft : FuncType) : FuncType :=
+def legalizeFuncType (ft : FuncType) : FuncType :=
   let params := ft.params.foldl (init := #[]) fun acc t =>
     if t == .i64 then acc.push .i32 |>.push .i32 else acc.push t
   let results := ft.results.map fun t => if t == .i64 then .i32 else t

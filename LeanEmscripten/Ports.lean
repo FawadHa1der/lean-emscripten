@@ -333,6 +333,7 @@ def allOfficialPorts : Array PortSpec := #[
 
   { name := "icu", description := "International Components for Unicode",
     url := "https://github.com/unicode-org/icu/releases/download/release-68-2/icu4c-68_2-src.tgz",
+    sha512 := "12c3db5966c234c94e7918fb8acc8bd0838edc36a620f3faa788e7ff27b06f1aa431eb117401026e3963622b9323212f444b735d5c9dd3d0b82d772a4834b993",
     subdir := "icu",
     libName := "libicuuc.a", cflags := #["-sUSE_ICU=1"],
     headerSrcSubdir := "source/common/unicode", headerInstallTarget := "unicode",
@@ -342,6 +343,7 @@ def allOfficialPorts : Array PortSpec := #[
 
   { name := "libmodplug", description := "ModPlug tracker music library",
     url := "https://github.com/Konstanty/libmodplug/archive/d1b97ed0020bc620da059d1c7b81bece3574403e.zip",
+    sha512 := "f770031ad6c2152cbed8c8eab8edf2be1d27f9e74bc255a9930c17019944ee5fdda5308ea992c66a78af9fe1d8dca090f6c956910ce323f8728247c10e44036b",
     subdir := "libmodplug-d1b97ed0020bc620da059d1c7b81bece3574403e",
     libName := "libmodplug.a", cflags := #["-sUSE_MODPLUG=1"],
     configCopies := #[("libmodplug/config.h", "src/config.h")],
