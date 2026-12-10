@@ -1500,6 +1500,36 @@ def testIssues1To7Regression (r : TestRunner) : IO Unit := do
   finally
     removeRecursive vDir
 
+  -- Cold-cache libc-mt.a regression: Emscripten >= 7.0.2 embeds `em_thread_mailbox mailbox;` by value
+  r.checkEq "Cold-cache libc-mt: embedded struct mailbox is not a pointer"
+    (pthreadMailboxLineIsPointer "\tem_thread_mailbox mailbox;") false
+  r.checkEq "Cold-cache libc-mt: embedded struct mailbox with /* * */ comment is not a pointer"
+    (pthreadMailboxLineIsPointer "  em_thread_mailbox mailbox; /* * */") false
+  r.checkEq "Cold-cache libc-mt: commented-out pointer mailbox is ignored"
+    (pthreadMailboxLineIsPointer "  // struct em_task_queue* mailbox;") false
+  r.checkEq "Cold-cache libc-mt: unrelated *_mailbox pointer is ignored"
+    (pthreadMailboxLineIsPointer "  int *my_mailbox;") false
+  r.checkEq "Cold-cache libc-mt: Emscripten 7.0.0 pointer mailbox detected (type* name)"
+    (pthreadMailboxLineIsPointer "  em_task_queue* mailbox;") true
+  r.checkEq "Cold-cache libc-mt: Emscripten 7.0.0 pointer mailbox detected (type *name)"
+    (pthreadMailboxLineIsPointer "\tstruct em_task_queue *mailbox;") true
+  let src703 :=
+    "  unsigned char* block = emscripten_builtin_malloc(size);\n  if (!block) {\n    return EAGAIN;\n  }\n  memset(block, 0, zero_size);\n  _emscripten_thread_mailbox_init(new);\n"
+  let hdr703 := "struct pthread {\n\tem_thread_mailbox mailbox;\n};\n"
+  let (out703, warn703) := patchPthreadCreate src703 (some hdr703)
+  r.checkEq "Cold-cache libc-mt: Emscripten 7.0.3 pthread_create.c left untouched" out703 src703
+  r.checkEq "Cold-cache libc-mt: Emscripten 7.0.3 emits zero warnings" warn703 #[]
+  let (outNone, warnNone) := patchPthreadCreate src703 none
+  r.checkEq "Cold-cache libc-mt: missing pthread_impl.h fails safe (no !new->mailbox)" outNone src703
+  r.checkEq "Cold-cache libc-mt: missing pthread_impl.h on 7.0.3 emits zero warnings" warnNone #[]
+  let src700 :=
+    "  unsigned char* block = emscripten_builtin_malloc(size);\n  memset(block, 0, zero_size);\n  _emscripten_thread_mailbox_init(new);\n"
+  let hdr700 := "struct pthread {\n\tem_task_queue* mailbox;\n};\n"
+  let (out700, warn700) := patchPthreadCreate src700 (some hdr700)
+  r.check "Cold-cache libc-mt: Emscripten 7.0.0 injects if (!block)" (strContainsSubstr out700 "if (!block)")
+  r.check "Cold-cache libc-mt: Emscripten 7.0.0 injects if (!new->mailbox)" (strContainsSubstr out700 "if (!new->mailbox)")
+  r.checkEq "Cold-cache libc-mt: Emscripten 7.0.0 emits zero warnings" warn700 #[]
+
 def main : IO UInt32 := do
   let r : TestRunner := { passed := ← IO.mkRef 0, failed := ← IO.mkRef 0 }
   testEncodings r
