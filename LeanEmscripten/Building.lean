@@ -193,8 +193,11 @@ def buildWasmLdFlags (cfg : Config) (cache : Cache) (s : SettingsManager) (opts 
       let (fl', ex') := addExport reqExp false flags exported
       flags := fl'; exported := ex'
     -- Always export main / __main_argc_argv if defined!
-    for mainSym in #["main", "__main_argc_argv", "__original_main", "__errno_location", "malloc", "free", "setThrew", "fflush", "__cxa_demangle"] do
+    for mainSym in #["main", "__main_argc_argv", "__original_main", "__errno_location", "malloc", "free", "setThrew", "fflush"] do
       let (fl', ex') := addExport mainSym false flags exported
+      flags := fl'; exported := ex'
+    if s.getBool "DEMANGLE_SUPPORT" then
+      let (fl', ex') := addExport "__cxa_demangle" false flags exported
       flags := fl'; exported := ex'
     if s.getBool "PTHREADS" then
       for ptSym in #["_emscripten_thread_init", "_emscripten_thread_exit", "_emscripten_thread_crashed",
@@ -253,10 +256,11 @@ def buildWasmLdFlags (cfg : Config) (cache : Cache) (s : SettingsManager) (opts 
   if !s.getBool "IMPORTED_MEMORY" && !s.getBool "SIDE_MODULE" then
     flags := flags.push "--export-memory"
 
-  -- Undefined symbols policy
-  if !s.getBool "ERROR_ON_UNDEFINED_SYMBOLS" || s.getBool "WARN_ON_UNDEFINED_SYMBOLS" then
+  -- Undefined symbols policy (matches upstream `tools/building.py:180-181`:
+  -- `--import-undefined` imports undefined functions while keeping undefined data a hard link error!)
+  if !s.getBool "ERROR_ON_UNDEFINED_SYMBOLS" then
     if !flags.contains "--unresolved-symbols=import-dynamic" then
-      flags := flags.push "--allow-undefined"
+      flags := flags.push "--import-undefined"
 
   -- Debug info stripping when -g0 (keep `name` section if `--emit-symbol-map` or `--profiling-funcs`!)
   let debugLv := s.getInt "DEBUG_LEVEL"

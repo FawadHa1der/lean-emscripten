@@ -128,8 +128,6 @@ def calculateLibraries (s : SettingsManager) (srcDir : System.FilePath) : Array 
         else fp
       else fp
     resolved := resolved.push full
-    if pathBasename full.toString == "libnodefs.js" then
-      resolved := resolved.push (sysLibDir / "libnodepath.js")
   return dedupPreserveOrder resolved
 
 /-- Split a JS library property key like `foo__deps` into `("foo", some "deps")`. -/
@@ -273,15 +271,22 @@ def loadAllLibraries (env : JsScope) (cts : CompileTimeState)
       else
         let alt := cts.srcDir / "lib" / ("lib" ++ pathBasename libPath0.toString)
         if ← isRegularFile alt then pure alt else pure libPath0
-    if ← isRegularFile libPath then
-      try
-        let mut pre ← preprocessFile env cts.srcDir libPath
-        let base := pathBasename libPath.toString
-        if base == "libnodefs.js" then
-          -- QED64 upstream patch: split >2^31-1 transfers & never turn unmapped Node error into 0
-          if !strContainsSubstr pre "doChunkedIO" then
-            pre := pre.replace "return ERRNO_CODES[code];" "return ERRNO_CODES[code] ?? ERRNO_CODES['EIO'];"
-            pre := pre.replace "    mount(mount) {"
+    if !(← isRegularFile libPath) then
+      throw (IO.userError s!"JS library file not found: {libPath0}")
+    try
+      let mut pre ← preprocessFile env cts.srcDir libPath
+      let base := pathBasename libPath.toString
+      if base == "libnodefs.js" then
+        -- QED64 upstream patch: split >2^31-1 transfers & never turn unmapped Node error into 0
+        if !strContainsSubstr pre "doChunkedIO" then
+          let before := pre
+          let a1 := "return ERRNO_CODES[code];"
+          let a2 := "    mount(mount) {"
+          let a3 := "fs.readSync(stream.nfd, buffer, offset, length, position)"
+          let a4 := "fs.writeSync(stream.nfd, buffer, offset, length, position)"
+          if strContainsSubstr pre a1 && strContainsSubstr pre a2 && strContainsSubstr pre a3 && strContainsSubstr pre a4 then
+            pre := pre.replace a1 "return ERRNO_CODES[code] ?? ERRNO_CODES['EIO'];"
+            pre := pre.replace a2
               ("    MAX_IO_CHUNK: 1 << 30,\n" ++
                "    doChunkedIO(func, nfd, buffer, offset, length, position) {\n" ++
                "      if (length <= NODEFS.MAX_IO_CHUNK) {\n" ++
@@ -297,20 +302,25 @@ def loadAllLibraries (env : JsScope) (cts : CompileTimeState)
                "      return done;\n" ++
                "    },\n" ++
                "    mount(mount) {")
-            pre := pre.replace "fs.readSync(stream.nfd, buffer, offset, length, position)"
-              "NODEFS.doChunkedIO(fs.readSync, stream.nfd, buffer, offset, length, position)"
-            pre := pre.replace "fs.writeSync(stream.nfd, buffer, offset, length, position)"
-              "NODEFS.doChunkedIO(fs.writeSync, stream.nfd, buffer, offset, length, position)"
-        else if base == "libnoderawfs.js" then
-          if !strContainsSubstr pre "doChunkedIO" then
-            pre := pre.replace "throw new FS.ErrnoError(ERRNO_CODES[e.code]);"
-              "throw new FS.ErrnoError(ERRNO_CODES[e.code] ?? ERRNO_CODES['EIO']);"
-            pre := pre.replace "fs.readSync(stream.nfd, buffer, offset, length, position)"
-              "NODEFS.doChunkedIO(fs.readSync, stream.nfd, buffer, offset, length, position)"
-            pre := pre.replace "fs.writeSync(stream.nfd, buffer, offset, length, position)"
-              "NODEFS.doChunkedIO(fs.writeSync, stream.nfd, buffer, offset, length, position)"
-        else if base == "libpthread.js" then
-          -- QED64 Patch 0020: hold keepalive across checkMailbox callback so EXIT_RUNTIME=1 doesn't tear down on proxied work
+            pre := pre.replace a3 "NODEFS.doChunkedIO(fs.readSync, stream.nfd, buffer, offset, length, position)"
+            pre := pre.replace a4 "NODEFS.doChunkedIO(fs.writeSync, stream.nfd, buffer, offset, length, position)"
+          else
+            IO.eprintln s!"warning: built-in chunked-IO patch anchors did not match '{libPath}' (check Emscripten asset version)"
+          let _ := before
+      else if base == "libnoderawfs.js" then
+        if !strContainsSubstr pre "doChunkedIO" then
+          let a1 := "throw new FS.ErrnoError(ERRNO_CODES[e.code]);"
+          let a2 := "fs.readSync(stream.nfd, buffer, offset, length, position)"
+          let a3 := "fs.writeSync(stream.nfd, buffer, offset, length, position)"
+          if strContainsSubstr pre a1 && strContainsSubstr pre a2 && strContainsSubstr pre a3 then
+            pre := pre.replace a1 "throw new FS.ErrnoError(ERRNO_CODES[e.code] ?? ERRNO_CODES['EIO']);"
+            pre := pre.replace a2 "NODEFS.doChunkedIO(fs.readSync, stream.nfd, buffer, offset, length, position)"
+            pre := pre.replace a3 "NODEFS.doChunkedIO(fs.writeSync, stream.nfd, buffer, offset, length, position)"
+          else
+            IO.eprintln s!"warning: built-in chunked-IO patch anchors did not match '{libPath}' (check Emscripten asset version)"
+      else if base == "libpthread.js" then
+        -- QED64 Patch 0020: hold keepalive across checkMailbox callback so EXIT_RUNTIME=1 doesn't tear down on proxied work
+        if !strContainsSubstr pre "runtimeKeepalivePush" then
           let mbOld := "    var pthread_ptr = _pthread_self();\n    if (!pthread_ptr) return;\n    callUserCallback(() => {"
           let mbTail := "      __emscripten_check_mailbox();\n    });\n  },"
           if strContainsSubstr pre mbOld && strContainsSubstr pre mbTail then
@@ -318,10 +328,12 @@ def loadAllLibraries (env : JsScope) (cts : CompileTimeState)
               "    var pthread_ptr = _pthread_self();\n    if (!pthread_ptr) return;\n    {{{ runtimeKeepalivePush() }}}\n    callUserCallback(() => {"
             pre := pre.replace mbTail
               "      __emscripten_check_mailbox();\n    });\n    {{{ runtimeKeepalivePop() }}}\n  },"
-        let mac ← processMacros env cts.settings pre libPath.toString
-        let _ ← evalJsProgramStr env mac libPath.toString
-      catch _ =>
-        pure ()
+          else
+            IO.eprintln s!"warning: built-in checkMailbox keepalive patch anchors did not match '{libPath}' (check Emscripten asset version)"
+      let mac ← processMacros env cts.settings pre libPath.toString
+      let _ ← evalJsProgramStr env mac libPath.toString
+    catch e =>
+      throw (IO.userError s!"error loading JS library '{libPath}': {e}")
 
   -- Also pull any extraLibraryFuncs appended by libraries
   if let some (.arr aid) ← env.lookup? "extraLibraryFuncs" then

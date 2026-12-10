@@ -245,14 +245,24 @@ def getUsableSystemLibraries (s : SettingsManager) : Std.HashMap String SysLibSp
         "accept.c", "accept4.c", "bind.c", "connect.c", "getpeername.c", "getsockname.c",
         "getsockopt.c", "listen.c", "recv.c", "recvfrom.c", "recvmsg.c", "send.c",
         "sendmsg.c", "sendto.c", "setsockopt.c", "shutdown.c", "socket.c", "socketpair.c",
+        "freeaddrinfo.c", "gethostbyaddr.c", "gethostbyaddr_r.c", "gethostbyname.c",
+        "gethostbyname_r.c", "gethostbyname2.c", "gethostbyname2_r.c", "in6addr_any.c",
+        "in6addr_loopback.c",
         "clone.c", "pthread_create.c", "pthread_kill.c", "pthread_sigmask.c",
         "__set_thread_area.c", "synccall.c", "__syscall_cp.c", "__tls_get_addr.c",
         "__unmapself.c", "syscall_cp.c", "tls.c", "pthread_setname_np.c", "pthread_getname_np.c"
       ],
       extraCflags := #["-Os", "-fno-inline-functions", "-fno-builtin"] ++ muslFlags ++ mtFlags ++ asanFlags ++ dbgFlags },
-    -- 7. libc_optz
+    -- 7. libc_optz (matches tools/system_libs.py:1463-1487)
     { name := "libc_optz", fileName := s!"libc_optz{mtSuf}{asanSuf}{dbgSuf}.a",
-      includes := muslIncludes, extraCflags := muslFlags ++ mtFlags ++ asanFlags ++ dbgFlags },
+      includes := muslIncludes,
+      srcFiles := #[
+        "system/lib/libc/musl/src/math/pow_small.c",
+        "system/lib/libc/musl/src/math/log_small.c",
+        "system/lib/libc/musl/src/math/log2_small.c",
+        "system/lib/libc/musl/src/string/memcmp.c"
+      ],
+      extraCflags := #["-Os", "-fno-inline-functions", "-fno-builtin", "-DEMSCRIPTEN_OPTIMIZE_FOR_OZ"] ++ muslFlags ++ mtFlags ++ asanFlags ++ dbgFlags },
     -- 8. libprintf_long_double
     { name := "libprintf_long_double", fileName := s!"libprintf_long_double{mtSuf}{asanSuf}{dbgSuf}.a",
       includes := muslIncludes, srcFiles := #["system/lib/libc/musl/src/stdio/vfprintf.c"],
@@ -269,12 +279,42 @@ def getUsableSystemLibraries (s : SettingsManager) : Std.HashMap String SysLibSp
         "-matomics", "-mbulk-memory", "-D__EMSCRIPTEN_WASM_WORKERS__=1",
         "-Wno-c23-extensions", "-Wno-tautological-pointer-compare"
       ] ++ (if s.getBool "PTHREADS" then #["-pthread"] else #[]) ++ dbgFlags },
-    -- 10. libsockets: [-mt|-ww]
+    -- 10. libsockets: [-mt|-ww] (matches tools/system_libs.py:30-36, 1569-1577)
     { name := "libsockets", fileName := s!"libsockets{mtSuf}.a",
-      includes := muslIncludes, srcDirs := #["system/lib/sockets"], extraCflags := muslFlags ++ mtFlags },
+      includes := muslIncludes,
+      srcFiles := #[
+        "system/lib/libc/musl/src/network/socket.c",
+        "system/lib/libc/musl/src/network/socketpair.c",
+        "system/lib/libc/musl/src/network/shutdown.c",
+        "system/lib/libc/musl/src/network/bind.c",
+        "system/lib/libc/musl/src/network/connect.c",
+        "system/lib/libc/musl/src/network/listen.c",
+        "system/lib/libc/musl/src/network/accept.c",
+        "system/lib/libc/musl/src/network/getsockname.c",
+        "system/lib/libc/musl/src/network/getpeername.c",
+        "system/lib/libc/musl/src/network/send.c",
+        "system/lib/libc/musl/src/network/recv.c",
+        "system/lib/libc/musl/src/network/sendto.c",
+        "system/lib/libc/musl/src/network/recvfrom.c",
+        "system/lib/libc/musl/src/network/sendmsg.c",
+        "system/lib/libc/musl/src/network/recvmsg.c",
+        "system/lib/libc/musl/src/network/getsockopt.c",
+        "system/lib/libc/musl/src/network/setsockopt.c",
+        "system/lib/libc/musl/src/network/freeaddrinfo.c",
+        "system/lib/libc/musl/src/network/gethostbyaddr.c",
+        "system/lib/libc/musl/src/network/gethostbyaddr_r.c",
+        "system/lib/libc/musl/src/network/gethostbyname.c",
+        "system/lib/libc/musl/src/network/gethostbyname_r.c",
+        "system/lib/libc/musl/src/network/gethostbyname2.c",
+        "system/lib/libc/musl/src/network/gethostbyname2_r.c",
+        "system/lib/libc/musl/src/network/in6addr_any.c",
+        "system/lib/libc/musl/src/network/in6addr_loopback.c",
+        "system/lib/libc/musl/src/network/accept4.c"
+      ],
+      extraCflags := #["-Os", "-fno-builtin", "-Wno-shift-op-parentheses"] ++ muslFlags ++ mtFlags },
     -- 11. libsockets_proxy: [-mt|-ww]
     { name := "libsockets_proxy", fileName := s!"libsockets_proxy{mtSuf}.a",
-      srcDirs := #["system/lib/websocket"], extraCflags := mtFlags },
+      srcFiles := #["system/lib/websocket/websocket_to_posix_socket.c"], extraCflags := #["-Os"] ++ mtFlags },
     -- 12..15. CRT object files (.o)
     { name := "crt1", fileName := "crt1.o", ext := ".o", forceObjectFiles := true,
       srcFiles := #["system/lib/libc/crt1.c"] },
@@ -491,16 +531,48 @@ def getUsableSystemLibraries (s : SettingsManager) : Std.HashMap String SysLibSp
     { name := "libstandalonewasm", fileName := s!"libstandalonewasm{saSuf}.a",
       forceObjectFiles := true, includes := muslIncludes ++ #["system/lib/libc"],
       srcDirs := #["system/lib/standalone"], extraCflags := muslFlags ++ mtFlags },
-    -- 37. libjsmath
-    { name := "libjsmath", fileName := "libjsmath.a", srcDirs := #["system/lib/jsmath"] },
+    -- 37. libjsmath (matches tools/system_libs.py:2318-2326)
+    { name := "libjsmath", fileName := "libjsmath.a",
+      srcFiles := #["system/lib/jsmath.c"], extraCflags := #["-Os"] },
     -- 38. libstubs
     { name := "libstubs", fileName := s!"libstubs{dbgSuf}.a",
       includes := #["system/lib/libc/musl/src/include"],
       srcFiles := #["system/lib/libc/emscripten_syscall_stubs.c", "system/lib/libc/emscripten_libc_stubs.c"],
       extraCflags := dbgFlags },
-    -- 39. libopenmp
+    -- 39. libopenmp (matches tools/system_libs.py:2335-2371)
     { name := "libopenmp", fileName := "libopenmp.a",
-      neverForce := true, srcDirs := #["system/lib/openmp"], extraCflags := #["-O3", "-pthread"] }
+      neverForce := true, isCxx := true,
+      includes := #[
+        "system/lib/openmp/src",
+        "system/lib/openmp/src/i18n",
+        "system/lib/openmp/src/thirdparty/ittnotify",
+        "system/lib/openmp/prebuilt"
+      ],
+      srcFiles := #[
+        "system/lib/openmp/src/kmp_adt.cpp", "system/lib/openmp/src/kmp_alloc.cpp",
+        "system/lib/openmp/src/kmp_atomic.cpp", "system/lib/openmp/src/kmp_csupport.cpp",
+        "system/lib/openmp/src/kmp_debug.cpp", "system/lib/openmp/src/kmp_device_env.cpp",
+        "system/lib/openmp/src/kmp_itt.cpp", "system/lib/openmp/src/kmp_invoke_microtask.cpp",
+        "system/lib/openmp/src/kmp_environment.cpp", "system/lib/openmp/src/kmp_error.cpp",
+        "system/lib/openmp/src/kmp_global.cpp", "system/lib/openmp/src/kmp_i18n.cpp",
+        "system/lib/openmp/src/kmp_io.cpp", "system/lib/openmp/src/kmp_runtime.cpp",
+        "system/lib/openmp/src/kmp_settings.cpp", "system/lib/openmp/src/kmp_str.cpp",
+        "system/lib/openmp/src/kmp_tasking.cpp", "system/lib/openmp/src/kmp_threadprivate.cpp",
+        "system/lib/openmp/src/kmp_traits.cpp", "system/lib/openmp/src/kmp_utility.cpp",
+        "system/lib/openmp/src/kmp_barrier.cpp", "system/lib/openmp/src/kmp_wait_release.cpp",
+        "system/lib/openmp/src/kmp_affinity.cpp", "system/lib/openmp/src/kmp_dispatch.cpp",
+        "system/lib/openmp/src/kmp_lock.cpp", "system/lib/openmp/src/kmp_sched.cpp",
+        "system/lib/openmp/src/kmp_collapse.cpp", "system/lib/openmp/src/z_Linux_util.cpp",
+        "system/lib/openmp/src/kmp_gsupport.cpp", "system/lib/openmp/src/kmp_taskdeps.cpp",
+        "system/lib/openmp/src/kmp_cancel.cpp", "system/lib/openmp/src/kmp_ftn_cdecl.cpp",
+        "system/lib/openmp/src/kmp_ftn_extra.cpp", "system/lib/openmp/src/kmp_version.cpp",
+        "system/lib/openmp/src/z_Linux_asm.S"
+      ],
+      extraCflags := #[
+        "-O3", "-DNDEBUG", "-pthread", "-D_GNU_SOURCE",
+        "-U_GLIBCXX_ASSERTIONS", "-D_GLIBCXX_NO_ASSERTIONS",
+        "-fno-exceptions", "-fno-rtti"
+      ] }
   ]
 
   let mut m : Std.HashMap String SysLibSpec := {}
@@ -560,7 +632,7 @@ private def cleanBuildEnv : EnvOverlay := #[
   ("EMCC_FORCE_STDLIBS", none), ("EMMAKEN_JUST_CONFIGURE", none)
 ]
 
-/-- Collect C/C++ source files for a `SysLibSpec` relative to `emscriptenRoot`. -/
+/-- Collect C/C++ source files for a `SysLibSpec` relative to `emscriptenRoot`, failing closed on missing files/dirs. -/
 private partial def collectSourceFiles (cfg : Config) (spec : SysLibSpec) : IO (Array System.FilePath) := do
   let exclSet := Std.HashSet.ofList spec.excludes.toList
   let mut out : Array System.FilePath := #[]
@@ -568,15 +640,18 @@ private partial def collectSourceFiles (cfg : Config) (spec : SysLibSpec) : IO (
     let p := cfg.pathFromRoot f
     if ← isRegularFile p then
       out := out.push p
+    else
+      throw (IO.userError s!"missing source file '{f}' for system library '{spec.name}' (expected at {p})")
   for d in spec.srcDirs do
     let dp := cfg.pathFromRoot d
-    if ← dp.pathExists then
-      let entries ← dp.readDir
-      for e in entries do
-        if (← isRegularFile e.path) && !exclSet.contains e.fileName then
-          let ext := getFileSuffix e.fileName
-          if ext == ".c" || ext == ".S" || ext == ".s" || (spec.isCxx && (ext == ".cpp" || ext == ".cc")) then
-            out := out.push e.path
+    if !(← dp.pathExists) then
+      throw (IO.userError s!"missing source directory '{d}' for system library '{spec.name}' (expected at {dp})")
+    let entries ← dp.readDir
+    for e in entries do
+      if (← isRegularFile e.path) && !exclSet.contains e.fileName then
+        let ext := getFileSuffix e.fileName
+        if ext == ".c" || ext == ".S" || ext == ".s" || (spec.isCxx && (ext == ".cpp" || ext == ".cc")) then
+          out := out.push e.path
   return out
 
 /--
@@ -590,12 +665,7 @@ def buildSystemLib (cfg : Config) (cache : Cache) (s : SettingsManager) (opts : 
     ensureSysroot cfg cache
     let sources ← collectSourceFiles cfg spec
     if sources.isEmpty then
-      -- Create empty archive if no local sources matched
-      if spec.ext == ".a" then
-        checkCall cfg (cfg.llvmTool "llvm-ar") #["rcs", outPath.toString] none cleanBuildEnv
-      else
-        throw (IO.userError s!"no source files found for system library '{spec.name}'")
-      return
+      throw (IO.userError s!"no source files found for system library '{spec.name}' under {cfg.emscriptenRoot}")
 
     let targetTriple := if s.getBool "MEMORY64" then "wasm64-unknown-emscripten" else "wasm32-unknown-emscripten"
     let mut baseFlags : Array String := #[
@@ -603,6 +673,7 @@ def buildSystemLib (cfg : Config) (cache : Cache) (s : SettingsManager) (opts : 
       "--sysroot=" ++ cache.getSysroot.toString,
       "-DEMSCRIPTEN", "-D__EMSCRIPTEN__",
       "-Xclang", "-iwithsysroot/include/compat",
+      "-mllvm", "-disable-lsr",
       "-O2", "-g", "-fno-unroll-loops", "-Wno-everything"
     ]
     if let some lto := opts.lto then
@@ -639,10 +710,14 @@ def buildSystemLib (cfg : Config) (cache : Cache) (s : SettingsManager) (opts : 
             if strContainsSubstr patched blockAnchor then
               patched := patched.replace blockAnchor
                 "  unsigned char* block = emscripten_builtin_malloc(size);\n  if (!block) {\n    return EAGAIN;\n  }\n  memset(block, 0, zero_size);"
-              let mboxAnchor := "  _emscripten_thread_mailbox_init(new);\n"
-              if strContainsSubstr patched mboxAnchor && !strContainsSubstr patched "if (!new->mailbox)" then
-                patched := patched.replace mboxAnchor
-                  "  _emscripten_thread_mailbox_init(new);\n  if (!new->mailbox) {\n    emscripten_builtin_free(block);\n    return EAGAIN;\n  }\n"
+            else if !strContainsSubstr patched "if (!block)" then
+              IO.eprintln s!"emcc: warning: built-in NULL-block patch anchor did not match in {src}"
+            let mboxAnchor := "  _emscripten_thread_mailbox_init(new);\n"
+            if strContainsSubstr patched mboxAnchor && !strContainsSubstr patched "if (!new->mailbox)" then
+              patched := patched.replace mboxAnchor
+                "  _emscripten_thread_mailbox_init(new);\n  if (!new->mailbox) {\n    emscripten_builtin_free(block);\n    return EAGAIN;\n  }\n"
+            else if !strContainsSubstr patched "if (!new->mailbox)" then
+              IO.eprintln s!"emcc: warning: built-in NULL-mailbox patch anchor did not match in {src}"
             if patched != rawTxt then
               let patchedFile := tmpDir / "pthread_create_patched.c"
               IO.FS.writeFile patchedFile patched

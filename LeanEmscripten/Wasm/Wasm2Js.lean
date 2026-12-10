@@ -478,8 +478,10 @@ private def compileFuncToJs (m : WasmModule) (funcIdx : Nat) (body : FuncBody)
       lines := lines.push s!"  l{li} = {v};"
     | .localTee li =>
       let (v, s1) := pop1 stack
-      lines := lines.push s!"  l{li} = {v};"
-      stack := s1.push s!"l{li}"
+      let (t, c') := nextTmp tmpCounter; tmpCounter := c'
+      lines := lines.push s!"  var {t} = {v};"
+      lines := lines.push s!"  l{li} = {t};"
+      stack := s1.push t
     | .globalGet gi =>
       let gName := globalNames[gi]?.getD s!"g{gi}"
       let (t, c') := nextTmp tmpCounter; tmpCounter := c'

@@ -6,6 +6,7 @@ namespace LeanEmscripten.Js
 inductive TokKind where
   | ident   (name : String)
   | number  (raw : String) (val : Float)
+  | invalidNum (raw : String)
   | str     (val : String) (quote : Char)
   | template (raw : String)         -- full backtick template literal raw body (with ${...} evaluated at eval-time)
   | regex   (pattern : String) (flags : String)

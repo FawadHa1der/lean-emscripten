@@ -563,4 +563,78 @@ theorem utils_prod_sound :
       rw [this, Nat.add_mul_div_right _ _ ha, Nat.div_eq_of_lt (by omega : a - 1 < a), Nat.zero_add]
     rw [hdiv, Nat.mul_comm]
 
+-- ============================================================================
+-- Theorem 44 & 45: Production `parseRadixDigit?`, `parseRadixNat?`, `parseIntAuto`
+-- ============================================================================
+
+/-- **Theorem 44 (Production `parseRadixDigit?` Strict Radix Bound)**:
+Every digit decoded by production `LeanEmscripten.parseRadixDigit? radix c` is strictly less
+than `radix`. -/
+theorem parseRadixDigit_lt (radix : Nat) (c : Char) (d : Nat)
+    (h : parseRadixDigit? radix c = some d) : d < radix := by
+  unfold parseRadixDigit? at h
+  dsimp only at h
+  cases hd :
+    (if '0'.toNat <= c.toNat && c.toNat <= '9'.toNat then some (c.toNat - '0'.toNat)
+     else if 'a'.toNat <= c.toNat && c.toNat <= 'f'.toNat then some (c.toNat - 'a'.toNat + 10)
+     else if 'A'.toNat <= c.toNat && c.toNat <= 'F'.toNat then some (c.toNat - 'A'.toNat + 10)
+     else none) with
+  | none => rw [hd] at h; cases h
+  | some d' =>
+    rw [hd] at h
+    dsimp only at h
+    split at h
+    · cases h; assumption
+    · cases h
+
+private theorem parseRadixFold_none (radix : Nat) (cs : List Char) :
+    cs.foldl (init := (none : Option Nat)) (fun acc c =>
+      acc.bind fun v => (parseRadixDigit? radix c).map fun d => v * radix + d) = none := by
+  induction cs with
+  | nil => rfl
+  | cons _ rest ih => exact ih
+
+/-- **Theorem 45 (Production `parseRadixNat?` Positional-Value & Fail-Closed Soundness)**:
+Directly on production `LeanEmscripten.parseRadixNat?`:
+(a) Empty digit lists fail closed (`none`);
+(b) Single digits decode via `parseRadixDigit?`;
+(c) Positional step law: appending a digit `c` to any non-empty digit list `cs` shifts the
+    decoded value by `* radix + d` (or propagates `none` if either `cs` or `c` is invalid);
+(d) Exact kernel evaluation of ES6 octal (`022` base 8 = `18`, `755` base 8 = `493`),
+    binary (`101010` base 2 = `42`), hex (`ff` base 16 = `255`), and rejection of out-of-radix
+    digits (`89` base 8 = `none`, `12` base 2 = `none`). -/
+theorem parseRadixNat_prod_sound :
+    (∀ radix : Nat, parseRadixNat? radix [] = none) ∧
+    (∀ (radix : Nat) (c : Char), parseRadixNat? radix [c] = parseRadixDigit? radix c) ∧
+    (∀ (radix : Nat) (cs : List Char) (c : Char), cs ≠ [] →
+      parseRadixNat? radix (cs ++ [c]) =
+        (parseRadixNat? radix cs).bind fun v =>
+          (parseRadixDigit? radix c).map fun d => v * radix + d) ∧
+    (parseRadixNat? 8 ['0', '2', '2'] = some 18) ∧
+    (parseRadixNat? 8 ['7', '5', '5'] = some 493) ∧
+    (parseRadixNat? 2 ['1', '0', '1', '0', '1', '0'] = some 42) ∧
+    (parseRadixNat? 16 ['f', 'f'] = some 255) ∧
+    (parseRadixNat? 8 ['8', '9'] = none) ∧
+    (parseRadixNat? 2 ['1', '2'] = none) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro radix; rfl
+  · intro radix c
+    simp only [parseRadixNat?, List.isEmpty_cons, Bool.false_eq_true, ↓reduceIte,
+      List.foldl_cons, List.foldl_nil, Option.bind_some]
+    cases h : parseRadixDigit? radix c with
+    | none => rfl
+    | some d => simp
+  · intro radix cs c hne
+    have hcsEmpty : cs.isEmpty = false := by
+      cases cs with
+      | nil => exact absurd rfl hne
+      | cons _ _ => rfl
+    have happEmpty : (cs ++ [c]).isEmpty = false := by
+      cases cs with
+      | nil => exact absurd rfl hne
+      | cons _ _ => rfl
+    simp only [parseRadixNat?, hcsEmpty, happEmpty, Bool.false_eq_true, ↓reduceIte,
+      List.foldl_append, List.foldl_cons, List.foldl_nil]
+  all_goals decide
+
 end LeanEmscripten.Proofs

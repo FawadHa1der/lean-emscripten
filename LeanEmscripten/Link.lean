@@ -75,6 +75,15 @@ def phaseLinkerSetup (s : SettingsManager) (fm : FeatureMatrix) (opts : EmccOpti
   if oformat == .wasm then
     if !cur.userSettings.contains "STANDALONE_WASM" && !cur.getBool "SIDE_MODULE" then
       cur := cur.setRaw "STANDALONE_WASM" (.int 1)
+  if oformat == .html && opts.shellHtml.isNone && !cur.getBool "MINIMAL_RUNTIME" then
+    let rtm := cur.getList "EXPORTED_RUNTIME_METHODS"
+    if !rtm.contains "requestFullscreen" then
+      cur := cur.setRaw "EXPORTED_RUNTIME_METHODS" (.list (rtm.push "requestFullscreen"))
+
+  -- Opting out of WARN_ON_UNDEFINED_SYMBOLS implies ERROR_ON_UNDEFINED_SYMBOLS=0 (`tools/link.py:1148-1149`)
+  if cur.userSettings.contains "WARN_ON_UNDEFINED_SYMBOLS" && !cur.getBool "WARN_ON_UNDEFINED_SYMBOLS" then
+    if !cur.userSettings.contains "ERROR_ON_UNDEFINED_SYMBOLS" then
+      cur := cur.setRaw "ERROR_ON_UNDEFINED_SYMBOLS" (.int 0)
 
   -- MODULARIZE=instance implies EXPORT_ES6=1 (tools/link.py:935)
   if cur.getStr "MODULARIZE" == "instance" && !cur.userSettings.contains "EXPORT_ES6" then
@@ -469,27 +478,32 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
     wasmMod := ctorRes.wasmModule
 
   -- 3. Pure Lean `wasm-metadce` + JS heap transforms + import/export minification + `--js-transform`!
+  -- Every AST pass fails closed on JS parse errors (matching upstream acorn stopping the link!).
+  let unwrapJsPass {α : Type} (res : Except String α) : IO α :=
+    match res with
+    | .ok v => pure v
+    | .error e => throw (IO.userError s!"JS optimizer error: {e}")
   if let some jsPath := jsTarget then
     let mut jsCode ← IO.FS.readFile jsPath
     if s.getBool "SHARED_MEMORY" && s.getBool "ALLOW_MEMORY_GROWTH" && s.getInt "GROWABLE_ARRAYBUFFERS" != 2 then
-      jsCode := Js.runHeapTransform jsCode .growableHeap
+      jsCode ← unwrapJsPass (Js.runHeapTransformChecked jsCode .growableHeap)
     if s.getBool "CAN_ADDRESS_2GB" then
-      jsCode := Js.runHeapTransform jsCode .unsignPointers
+      jsCode ← unwrapJsPass (Js.runHeapTransformChecked jsCode .unsignPointers)
     if s.getBool "SAFE_HEAP" then
-      jsCode := Js.runHeapTransform jsCode .safeHeap
+      jsCode ← unwrapJsPass (Js.runHeapTransformChecked jsCode .safeHeap)
     if s.getBool "USE_ASAN" then
-      jsCode := Js.runHeapTransform jsCode .asanify
+      jsCode ← unwrapJsPass (Js.runHeapTransformChecked jsCode .asanify)
     if s.getBool "SUPPORT_BIG_ENDIAN" then
-      jsCode := Js.runHeapTransform jsCode .littleEndianHeap
+      jsCode ← unwrapJsPass (Js.runHeapTransformChecked jsCode .littleEndianHeap)
     if (optLevel >= 3 || shrinkLevel >= 1) && !s.getBool "MAIN_MODULE" && !s.getBool "LINKABLE" then
       let wasmExports := wasmMod.exports.map (·.name)
       let wasmImports := wasmMod.imports.map fun imp => (imp.module, imp.field)
       let rootExports := Std.HashSet.ofList (s.getList "EXPORTED_FUNCTIONS").toList
-      let graph := Js.emitDceGraph jsCode wasmExports wasmImports rootExports
+      let graph ← unwrapJsPass (Js.emitDceGraphChecked jsCode wasmExports wasmImports rootExports)
       let dceRes := Wasm.runMetaDce wasmMod graph
       wasmMod := dceRes.wasmModule
-      jsCode := Js.applyDceGraphRemovals jsCode dceRes.unusedNodes
-      jsCode := Js.runJsDce jsCode false
+      jsCode ← unwrapJsPass (Js.applyDceGraphRemovalsChecked jsCode dceRes.unusedNodes)
+      jsCode ← unwrapJsPass (Js.runJsDceChecked jsCode false)
 
     -- 3b. Import/export minification AFTER MetaDCE so DCE sees real names!
     if doMinifyNames then
@@ -528,12 +542,14 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
       for ep in externPaths do
         if ← isRegularFile ep then
           externSources := externSources.push (← IO.FS.readFile ep)
+        else
+          throw (IO.userError s!"Closure externs file not found: {ep}")
       let externNames := Js.parseClosureExterns externSources
-      jsCode := Js.runClosureOptimize jsCode (closureLevel >= 2) externNames
+      jsCode ← unwrapJsPass (Js.runClosureOptimizeChecked jsCode (closureLevel >= 2) externNames)
       jsCode := Js.minifyJsWhitespace jsCode
     else if (optLevel >= 2 || shrinkLevel >= 1) && debugLevel == 0 && !opts.noMinify then
       -- Match upstream Emscripten 7.0.x: compress/simplify AST and strip whitespace without mangling local names unless --closure 1
-      jsCode := Js.simplifyJsAst jsCode false
+      jsCode ← unwrapJsPass (Js.simplifyJsAstChecked jsCode false)
       jsCode := Js.minifyJsWhitespace jsCode
     IO.FS.writeFile jsPath jsCode
 

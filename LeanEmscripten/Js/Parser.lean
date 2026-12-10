@@ -260,6 +260,8 @@ partial def parsePrimaryExpr : ParseM JsExpr := do
   match t.kind with
   | .number raw val =>
     let _ ← advance; return .num val raw
+  | .invalidNum raw =>
+    throw s!"invalid JS numeric literal '{raw}' at line {t.line}"
   | .str s _ =>
     let _ ← advance; return .str s
   | .regex pat flags =>

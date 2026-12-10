@@ -187,13 +187,13 @@ def lexJs (src : String) : Array Token := Id.run do
       if c == '0' && i + 1 < n && (cs[i + 1]! == 'x' || cs[i + 1]! == 'X') then
         rawChars := rawChars.push '0' |>.push cs[i + 1]!
         i := i + 2
-        while i < n && (isHexDigit cs[i]! || cs[i]! == '_') do
+        while i < n && (cs[i]!.isAlphanum || cs[i]! == '_') do
           if cs[i]! != '_' then rawChars := rawChars.push cs[i]!
           i := i + 1
       else if c == '0' && i + 1 < n && (cs[i + 1]! == 'b' || cs[i + 1]! == 'B' || cs[i + 1]! == 'o' || cs[i + 1]! == 'O') then
         rawChars := rawChars.push '0' |>.push cs[i + 1]!
         i := i + 2
-        while i < n && (cs[i]!.isDigit || cs[i]! == '_') do
+        while i < n && (cs[i]!.isAlphanum || cs[i]! == '_') do
           if cs[i]! != '_' then rawChars := rawChars.push cs[i]!
           i := i + 1
       else
@@ -214,15 +214,13 @@ def lexJs (src : String) : Array Token := Id.run do
           while i < n && (cs[i]!.isDigit || cs[i]! == '_') do
             if cs[i]! != '_' then rawChars := rawChars.push cs[i]!
             i := i + 1
-      if i < n && cs[i]! == 'n' then
-        rawChars := rawChars.push 'n'; i := i + 1
+        if i < n && cs[i]! == 'n' then
+          rawChars := rawChars.push 'n'; i := i + 1
       let raw := String.ofList rawChars.toList
-      let cleanNum := if raw.endsWith "n" then strDropEnd raw 1 else raw
-      let val : Float :=
-        match parseIntAuto cleanNum with
-        | some iv => Float.ofInt iv
-        | none => (parseFloat? cleanNum).getD 0.0
-      let k := TokKind.number raw val
+      let k :=
+        match parseJsNumber? raw with
+        | some val => TokKind.number raw val
+        | none => TokKind.invalidNum raw
       toks := toks.push { kind := k, startPos := startPos, endPos := i, line := startLine }
       prevKind := some k
       continue

@@ -162,6 +162,8 @@ def makeInvokeWrapper (sig : String) : String := Id.run do
 def maybeDisableFilesystem (s : SettingsManager) (imports : Array String) : SettingsManager := Id.run do
   if !s.getBool "FILESYSTEM" || s.getBool "FORCE_FILESYSTEM" || s.getBool "MAIN_MODULE" || s.getBool "WASMFS" then
     return s
+  if (s.getList "EXPORTED_RUNTIME_METHODS").contains "FS" then
+    return s
   let fsSyscalls : Array String := #[
     "__syscall_openat", "__syscall_stat64", "__syscall_lstat64", "__syscall_fstat64",
     "__syscall_newfstatat", "__syscall_unlinkat", "__syscall_mkdirat", "__syscall_rmdir",
@@ -169,6 +171,7 @@ def maybeDisableFilesystem (s : SettingsManager) (imports : Array String) : Sett
     "__syscall_chdir", "__syscall_getcwd", "__syscall_getdents64", "__syscall_readlinkat",
     "__syscall_symlink", "__syscall_symlinkat", "__syscall_truncate64", "__syscall_ftruncate64",
     "__syscall_ioctl", "__syscall_fcntl64", "__syscall_dup", "__syscall_dup3",
+    "__syscall_umask",
     "fd_read", "fd_pread", "fd_pwrite", "fd_seek", "fd_close", "fd_sync"
   ]
   let needsFs := imports.any fun imp => fsSyscalls.contains imp
@@ -705,7 +708,9 @@ def runEmscript (cfg : Config) (cache : Cache) (s : SettingsManager)
       strContainsSubstr post s!"var {mangled}="
     if !isDefined then
       seenUndef := seenUndef.insert imp
-      if cur.getBool "WARN_ON_UNDEFINED_SYMBOLS" || !cur.getBool "ERROR_ON_UNDEFINED_SYMBOLS" then
+      if cur.getBool "ERROR_ON_UNDEFINED_SYMBOLS" && !cur.getBool "MAIN_MODULE" && !cur.getBool "SIDE_MODULE" then
+        throw (IO.userError s!"undefined symbol: {imp} (referenced by root reference (e.g. compiled C/C++ code))")
+      if cur.getBool "WARN_ON_UNDEFINED_SYMBOLS" then
         IO.eprintln s!"warning: undefined symbol: {imp} (referenced by root reference (e.g. compiled C/C++ code))"
       undefStubs := undefStubs.push s!"var {mangled} = () => \{ abort(\"missing function: {imp}\"); };"
   if !undefStubs.isEmpty then

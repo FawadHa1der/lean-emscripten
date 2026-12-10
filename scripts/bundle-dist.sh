@@ -74,10 +74,17 @@ cp -a "$ROOT_DIR/cmake/." "$PREFIX/cmake/"
 mkdir -p "$PREFIX/share/emscripten/cmake"
 cp -a "$ROOT_DIR/cmake/." "$PREFIX/share/emscripten/cmake/"
 
-# 3. Runtime JS, C/C++ standard library sources, HTML shells, and data tables (ZERO Python scripts!)
+# 3. Runtime JS, C/C++ standard library sources, HTML shells, version marker, and data tables (ZERO Python scripts!)
 cp -a "$ASSETS_SRC/src" "$PREFIX/share/emscripten/src"
 cp -a "$ASSETS_SRC/system" "$PREFIX/share/emscripten/system"
 cp -a "$ASSETS_SRC/html" "$PREFIX/share/emscripten/html"
+if [ -f "$ASSETS_SRC/emscripten-version.txt" ]; then
+  cp -f "$ASSETS_SRC/emscripten-version.txt" "$PREFIX/share/emscripten/emscripten-version.txt"
+fi
+if [ -f "$ASSETS_SRC/media/powered_by_logo_shell.png" ]; then
+  mkdir -p "$PREFIX/share/emscripten/media"
+  cp -f "$ASSETS_SRC/media/powered_by_logo_shell.png" "$PREFIX/share/emscripten/media/powered_by_logo_shell.png"
+fi
 if [ -f "$ASSETS_SRC/tools/native_sigs.py" ]; then
   cp -f "$ASSETS_SRC/tools/native_sigs.py" "$PREFIX/share/emscripten/tools/native_sigs.py"
 fi

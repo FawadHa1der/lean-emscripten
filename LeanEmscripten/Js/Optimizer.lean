@@ -160,11 +160,15 @@ partial def transformStmtHeap (kind : HeapTransformKind) (s : JsStmt) : JsStmt :
   | other => other
 end
 
+/-- Apply a heap instrumentation pass directly to JS source code, failing closed on parse error. -/
+def runHeapTransformChecked (jsCode : String) (kind : HeapTransformKind) : Except String String :=
+  match parseJsProgram jsCode with
+  | .ok prog => .ok (printProgram { stmts := prog.stmts.map (transformStmtHeap kind) } false)
+  | .error e => .error s!"heap transform ({repr kind}) failed to parse JS: {e}"
+
 /-- Apply a heap instrumentation pass directly to JS source code. -/
 def runHeapTransform (jsCode : String) (kind : HeapTransformKind) : String :=
-  match parseJsProgram jsCode with
-  | .ok prog => printProgram { stmts := prog.stmts.map (transformStmtHeap kind) } false
-  | .error _ => jsCode
+  (runHeapTransformChecked jsCode kind).toOption.getD jsCode
 
 -- ============================================================================
 -- Pure Lean `minifyLocals` AST alpha-renaming pass (port of acorn-optimizer.mjs)
@@ -544,9 +548,11 @@ private def jsConstTruthy? : JsExpr → Option Bool
 
 private def jsIntLit? : JsExpr → Option Int
   | .num _ raw =>
-    if raw.endsWith "n" || raw.contains '.' || raw.contains 'e' || raw.contains 'E' || raw.startsWith "0x" || raw.startsWith "0X" then
+    if raw.endsWith "n" || raw.contains '.' then
       none
-    else raw.toInt?
+    else if (raw.contains 'e' || raw.contains 'E') && !(raw.startsWith "0x" || raw.startsWith "0X") then
+      none
+    else parseIntAuto raw
   | _ => none
 
 private def mkIntExpr (v : Int) : JsExpr :=
@@ -726,11 +732,15 @@ end
 def simplifyJsProgram (prog : JsProgram) : JsProgram :=
   { stmts := simplifyJsStmts prog.stmts }
 
+/-- Run Pure Lean AST constant-folding, dead-branch, and unreachable-statement simplification, failing closed on parse error. -/
+def simplifyJsAstChecked (jsCode : String) (minify : Bool := false) : Except String String :=
+  match parseJsProgram jsCode with
+  | .error e => .error s!"simplifyJsAst failed to parse JS: {e}"
+  | .ok prog => .ok (printProgram (simplifyJsProgram prog) minify)
+
 /-- Run Pure Lean AST constant-folding, dead-branch, and unreachable-statement simplification on JS source. -/
 def simplifyJsAst (jsCode : String) (minify : Bool := false) : String :=
-  match parseJsProgram jsCode with
-  | .error _ => jsCode
-  | .ok prog => printProgram (simplifyJsProgram prog) minify
+  (simplifyJsAstChecked jsCode minify).toOption.getD jsCode
 
 /--
 Collect all identifier names referenced in a `JsStmt` (including `${...}` template interpolations),
@@ -1191,18 +1201,40 @@ def mangleInternalProps (prog : JsProgram) (protectedProps : Std.HashSet String 
   if pm.isEmpty then return prog
   return { stmts := prog.stmts.map (renamePropsStmt pm) }
 
+/-- Fail-closed `runJsDce`: returns `.error` if JS fails to parse. -/
+def runJsDceChecked (jsCode : String) (aggressive : Bool := true) : Except String String :=
+  match parseJsProgram jsCode with
+  | .error e => .error s!"JSDCE failed to parse JS: {e}"
+  | .ok prog =>
+    let simp := simplifyJsProgram prog
+    let dced := runJsDceProgram simp aggressive
+    .ok (printProgram dced false)
+
 /--
 Pure Lean replacement for `acorn-optimizer.mjs` `JSDCE` / `AJSDCE`.
 Iteratively eliminates unreferenced top-level function and pure `var` declarations
 while preserving roots (`Module`, `wasmImports`, `wasmExports`, `exports`, etc.).
 -/
 def runJsDce (jsCode : String) (aggressive : Bool := true) : String :=
+  (runJsDceChecked jsCode aggressive).toOption.getD jsCode
+
+/-- Fail-closed whole-JS optimizer & minifier (`--closure 1/2`). -/
+def runClosureOptimizeChecked (jsCode : String) (aggressive : Bool := true)
+    (externs : Std.HashSet String := {}) : Except String String :=
   match parseJsProgram jsCode with
-  | .error _ => jsCode
+  | .error e => .error s!"Closure JS optimizer failed to parse JS: {e}"
   | .ok prog =>
-    let simp := simplifyJsProgram prog
-    let dced := runJsDceProgram simp aggressive
-    printProgram dced false
+    let p1 := simplifyJsProgram prog
+    let p2 := inlineSmallJsHelpers p1 externs
+    let p3 := runJsDceProgram p2 aggressive externs
+    let p4 : JsProgram := { stmts := p3.stmts.map (fun st => minifyFuncLocals st {} externs) }
+    let p5 := if aggressive then mangleInternalProps p4 externs else p4
+    let p6 := simplifyJsProgram p5
+    let printed := printProgram p6 true
+    -- Verify the minified AST round-trips cleanly through our JS parser
+    match parseJsProgram printed with
+    | .ok _ => .ok printed
+    | .error _ => .ok (printProgram p3 false)
 
 /--
 Pure Lean whole-JS optimizer & minifier (replaces Google Closure Compiler `--closure 1` / `--closure 2`
@@ -1216,28 +1248,14 @@ inside the zero-Node/zero-Java LLVM-only sandbox!):
 -/
 def runClosureOptimize (jsCode : String) (aggressive : Bool := true)
     (externs : Std.HashSet String := {}) : String :=
-  match parseJsProgram jsCode with
-  | .error _ => jsCode
-  | .ok prog =>
-    let p1 := simplifyJsProgram prog
-    let p2 := inlineSmallJsHelpers p1 externs
-    let p3 := runJsDceProgram p2 aggressive externs
-    let p4 : JsProgram := { stmts := p3.stmts.map (fun st => minifyFuncLocals st {} externs) }
-    let p5 := if aggressive then mangleInternalProps p4 externs else p4
-    let p6 := simplifyJsProgram p5
-    let printed := printProgram p6 true
-    -- Verify the minified AST round-trips cleanly through our JS parser
-    match parseJsProgram printed with
-    | .ok _ => printed
-    | .error _ => printProgram p3 false
+  (runClosureOptimizeChecked jsCode aggressive externs).toOption.getD jsCode
 
-/--
-Pure Lean replacement for `acorn-optimizer.mjs:emitDCEGraph`.
-Constructs the combined JS<->Wasm reachability graph from emitted JS glue and explicit roots
-so our Pure Lean `Wasm.runMetaDce` can perform cross-boundary JS+Wasm dead-code elimination!
--/
-def emitDceGraph (jsCode : String) (wasmExports : Array String)
-    (wasmImports : Array (String × String)) (rootExports : Std.HashSet String) : Array Wasm.DceGraphNode := Id.run do
+/-- Fail-closed `emitDceGraph`: returns `.error` if emitted JS fails to parse. -/
+def emitDceGraphChecked (jsCode : String) (wasmExports : Array String)
+    (wasmImports : Array (String × String)) (rootExports : Std.HashSet String) : Except String (Array Wasm.DceGraphNode) := do
+  let prog ← match parseJsProgram jsCode with
+    | .ok p => .ok p
+    | .error e => .error s!"emitDCEGraph failed to parse JS: {e}"
   let mut nodes : Array Wasm.DceGraphNode := #[]
   -- Create export nodes
   let mut exportNodeNames : Std.HashMap String String := {}
@@ -1259,67 +1277,77 @@ def emitDceGraph (jsCode : String) (wasmExports : Array String)
     nodes := nodes.push { name := nName, «import» := some (modNm, fld), reaches := reaches }
 
   -- Scan top-level JS defs AND top-level executable statements for edges between JS defs and Wasm exports
-  match parseJsProgram jsCode with
-  | .ok prog =>
-    let mut defNames : Std.HashSet String := {}
-    for st in prog.stmts do
-      if let some nm := topLevelDeclName? st then defNames := defNames.insert nm
-    let mut topLevelReaches : Array String := #[]
-    let mut topLevelSeen : Std.HashSet String := {}
-    for st in prog.stmts do
-      let ids := collectStmtIdents st
-      match topLevelDeclName? st with
-      | some nm =>
-        let mut reaches : Array String := #[]
-        for id in ids.toList do
-          if id != nm then
-            if defNames.contains id then reaches := reaches.push ("emcc$def$" ++ id)
-            let dem := demangleCSymbol id
-            if let some en := exportNodeNames.get? dem then reaches := reaches.push en
-            else if let some en := exportNodeNames.get? id then reaches := reaches.push en
-        let isRoot := !isRemovableDecl st || dcePinnedRoots.contains nm ||
-                      nm.startsWith "dynCall_" || nm.startsWith "invoke_"
-        nodes := nodes.push { name := "emcc$def$" ++ nm, root := isRoot, reaches := reaches }
-      | none =>
-        for id in ids.toList do
-          if defNames.contains id then
-            let target := "emcc$def$" ++ id
-            if !topLevelSeen.contains target then
-              topLevelSeen := topLevelSeen.insert target
-              topLevelReaches := topLevelReaches.push target
+  let mut defNames : Std.HashSet String := {}
+  for st in prog.stmts do
+    if let some nm := topLevelDeclName? st then defNames := defNames.insert nm
+  let mut topLevelReaches : Array String := #[]
+  let mut topLevelSeen : Std.HashSet String := {}
+  for st in prog.stmts do
+    let ids := collectStmtIdents st
+    match topLevelDeclName? st with
+    | some nm =>
+      let mut reaches : Array String := #[]
+      for id in ids.toList do
+        if id != nm then
+          if defNames.contains id then reaches := reaches.push ("emcc$def$" ++ id)
           let dem := demangleCSymbol id
-          if let some en := exportNodeNames.get? dem then
-            if !topLevelSeen.contains en then
-              topLevelSeen := topLevelSeen.insert en
-              topLevelReaches := topLevelReaches.push en
-          else if let some en := exportNodeNames.get? id then
-            if !topLevelSeen.contains en then
-              topLevelSeen := topLevelSeen.insert en
-              topLevelReaches := topLevelReaches.push en
-    if !topLevelReaches.isEmpty then
-      nodes := nodes.push { name := "emcc$js_toplevel", root := true, reaches := topLevelReaches }
-  | .error _ => pure ()
+          if let some en := exportNodeNames.get? dem then reaches := reaches.push en
+          else if let some en := exportNodeNames.get? id then reaches := reaches.push en
+      let isRoot := !isRemovableDecl st || dcePinnedRoots.contains nm ||
+                    nm.startsWith "dynCall_" || nm.startsWith "invoke_"
+      nodes := nodes.push { name := "emcc$def$" ++ nm, root := isRoot, reaches := reaches }
+    | none =>
+      for id in ids.toList do
+        if defNames.contains id then
+          let target := "emcc$def$" ++ id
+          if !topLevelSeen.contains target then
+            topLevelSeen := topLevelSeen.insert target
+            topLevelReaches := topLevelReaches.push target
+        let dem := demangleCSymbol id
+        if let some en := exportNodeNames.get? dem then
+          if !topLevelSeen.contains en then
+            topLevelSeen := topLevelSeen.insert en
+            topLevelReaches := topLevelReaches.push en
+        else if let some en := exportNodeNames.get? id then
+          if !topLevelSeen.contains en then
+            topLevelSeen := topLevelSeen.insert en
+            topLevelReaches := topLevelReaches.push en
+  if !topLevelReaches.isEmpty then
+    nodes := nodes.push { name := "emcc$js_toplevel", root := true, reaches := topLevelReaches }
   return nodes
+
+/--
+Pure Lean replacement for `acorn-optimizer.mjs:emitDCEGraph`.
+Constructs the combined JS<->Wasm reachability graph from emitted JS glue and explicit roots
+so our Pure Lean `Wasm.runMetaDce` can perform cross-boundary JS+Wasm dead-code elimination!
+-/
+def emitDceGraph (jsCode : String) (wasmExports : Array String)
+    (wasmImports : Array (String × String)) (rootExports : Std.HashSet String) : Array Wasm.DceGraphNode :=
+  (emitDceGraphChecked jsCode wasmExports wasmImports rootExports).toOption.getD #[]
+
+/-- Fail-closed `applyDceGraphRemovals`. -/
+def applyDceGraphRemovalsChecked (jsCode : String) (unusedNodes : Array String) : Except String String :=
+  let deadDefs : Std.HashSet String := Id.run do
+    let mut s : Std.HashSet String := {}
+    for n in unusedNodes do
+      if n.startsWith "emcc$def$" then s := s.insert (strDrop n 9)
+    return s
+  if deadDefs.isEmpty then .ok jsCode
+  else match parseJsProgram jsCode with
+    | .error e => .error s!"applyDCEGraphRemovals failed to parse JS: {e}"
+    | .ok prog =>
+      let kept := prog.stmts.filter fun st =>
+        match topLevelDeclName? st with
+        | some nm => !deadDefs.contains nm
+        | none => true
+      .ok (printProgram { stmts := kept } false)
 
 /--
 Pure Lean replacement for `acorn-optimizer.mjs:applyDCEGraphRemovals`.
 Removes top-level JS defs reported unused by `Wasm.runMetaDce`.
 -/
 def applyDceGraphRemovals (jsCode : String) (unusedNodes : Array String) : String :=
-  let deadDefs : Std.HashSet String := Id.run do
-    let mut s : Std.HashSet String := {}
-    for n in unusedNodes do
-      if n.startsWith "emcc$def$" then s := s.insert (strDrop n 9)
-    return s
-  if deadDefs.isEmpty then jsCode
-  else match parseJsProgram jsCode with
-    | .error _ => jsCode
-    | .ok prog =>
-      let kept := prog.stmts.filter fun st =>
-        match topLevelDeclName? st with
-        | some nm => !deadDefs.contains nm
-        | none => true
-      printProgram { stmts := kept } false
+  (applyDceGraphRemovalsChecked jsCode unusedNodes).toOption.getD jsCode
 
 /-- Apply sorted non-overlapping `(startPos, endPos, replacement)` byte-offset edits to a JS source string. -/
 private def applySourceEdits (src : String) (edits : Array (Nat × Nat × String)) : String := Id.run do

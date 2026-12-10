@@ -701,14 +701,19 @@ def eliminateUnusedLocals (ft : FuncType) (body : FuncBody) : FuncBody := Id.run
   return { body with locals := packed, instrs := newInstrs }
 
 /--
-Size-aware safe leaf/straight-line small-function inliner (`-O2`/`-O3`/`-Os`/`-Oz`):
-- Multi-caller functions are ONLY inlined when ultra-tiny (`<= 4` instrs, 0 extra locals, `<= 2` params)
-  so inlining never bloats hot callers.
-- Single-caller non-exported, non-address-taken functions are inlined up to `maxSingleCallerInstrs`
-  (strictly shrinks total binary size once `gcDeadFunctions` removes the now-dead callee!).
+Size-aware safe function inliner (`-O2`/`-O3`/`-Os`/`-Oz`):
+- Multi-caller functions are ONLY inlined when ultra-tiny and straight-line (`<= 4` instrs,
+  0 extra locals, `<= 2` params) so inlining never bloats hot callers.
+- Single-caller non-exported, non-address-taken, non-recursive functions are inlined up to
+  `maxSingleCallerInstrs` (and `maxSingleCallerLocals`), INCLUDING structured control flow
+  (`block`/`loop`/`if`/`else`/`br`/`br_if`/`br_table`/`return`) by wrapping CFG bodies in a
+  typed `block <resultType> ... end` and rewriting `return` at nesting depth `d` to `br d`
+  (excluding EH instructions and tail calls `return_call*`).
 Returns `(updatedModule, modifiedDefinedFuncIndices)`.
 -/
-def inlineSmallFunctionsTracked (m : WasmModule) (maxSingleCallerInstrs : Nat := 28) : WasmModule × Std.HashSet Nat := Id.run do
+def inlineSmallFunctionsTracked (m : WasmModule) (maxSingleCallerInstrs : Nat := 28)
+    (allowSingleCallerCfg : Bool := true) (maxSingleCallerLocals : Nat := 24)
+    (maxCallerInstrs : Nat := 8000) (maxCallerLocals : Nat := 128) : WasmModule × Std.HashSet Nat := Id.run do
   let nImp := m.numImportedFuncs
   let isZeroable : ValType → Bool
     | .i32 | .i64 | .f32 | .f64 => true
@@ -744,36 +749,62 @@ def inlineSmallFunctionsTracked (m : WasmModule) (maxSingleCallerInstrs : Nat :=
     if ex.kind == .func then exportedFuncs := exportedFuncs.insert ex.index
   if let some s := m.start then exportedFuncs := exportedFuncs.insert s
 
-  -- Identify safe straight-line leaf candidates
-  let mut inlineable : Std.HashMap Nat (FuncType × FuncBody) := {}
+  -- Identify safe candidates: `(ft, body, hasCfg, numBodyLocals)`
+  let mut inlineable : Std.HashMap Nat (FuncType × FuncBody × Bool × Nat) := {}
   for ci in [:m.codes.size] do
     let fIdx := nImp + ci
     if exportedFuncs.contains fIdx then continue
     let body := m.codes[ci]!
     if body.instrs.size == 0 then continue
+    match body.instrs[body.instrs.size - 1]! with
+    | .simple 0x0b => pure ()
+    | _ => continue
     let bodyOps := body.instrs.size - 1 -- excluding final `end`
     let isSingleCaller := !addrTaken.contains fIdx && callCount.getD fIdx 0 == 1
     let some ft := m.getFunctionType? fIdx | continue
+    let numBodyLocals := body.locals.foldl (fun acc ld => acc + ld.count) 0
     let isUltraTiny := bodyOps <= 4 && body.locals.isEmpty && ft.params.size <= 2
-    if !isUltraTiny && !(isSingleCaller && bodyOps <= maxSingleCallerInstrs) then continue
+    if !isUltraTiny && !(isSingleCaller && bodyOps <= maxSingleCallerInstrs && numBodyLocals <= maxSingleCallerLocals) then
+      continue
     if ft.results.size > 1 then continue
     if !ft.params.all isZeroable || !body.locals.all (fun ld => isZeroable ld.valType) then continue
+    let canUseCfg := allowSingleCallerCfg && isSingleCaller
     let mut safe := true
-    for k in [:body.instrs.size] do
+    let mut hasCfg := false
+    let mut depth : Nat := 0
+    for k in [:bodyOps] do
       let ins := body.instrs[k]!
-      let isLast := k + 1 == body.instrs.size
       match ins with
-      | .simple 0x0b => if !isLast then safe := false
-      | .block _ | .loop _ | .«if» _ | .tryLegacy _ | .tryTable _ _
-      | .br _ | .brIf _ | .brTable _ _ | .simple 0x0f | .simple 0x05
-      | .returnCall _ | .returnCallIndirect _ _ | .callRef _ | .returnCallRef _
-      | .brOnNull _ | .brOnNonNull _ | .gcBrOnCast ..
-      | .throw _ | .rethrow _ | .delegate _ =>
+      | .block _ | .loop _ | .«if» _ =>
+        if !canUseCfg then safe := false
+        else hasCfg := true; depth := depth + 1
+      | .simple 0x05 => -- else
+        if !canUseCfg || depth == 0 then safe := false
+        else hasCfg := true
+      | .simple 0x0b => -- nested end
+        if !canUseCfg || depth == 0 then safe := false
+        else depth := depth - 1
+      | .br l | .brIf l | .brOnNull l | .brOnNonNull l =>
+        if !canUseCfg || l > depth then safe := false
+        else hasCfg := true
+      | .brTable targets defT =>
+        if !canUseCfg || defT > depth || targets.any (· > depth) then safe := false
+        else hasCfg := true
+      | .gcBrOnCast _ _ l _ _ =>
+        if !canUseCfg || l > depth then safe := false
+        else hasCfg := true
+      | .simple 0x0f => -- return -> rewritten to `br depth` inside wrapper block
+        if !canUseCfg then safe := false
+        else hasCfg := true
+      | .tryLegacy _ | .tryTable _ _ | .catchLegacy _
+      | .throw _ | .rethrow _ | .delegate _
+      | .simple 0x19 | .simple 0x0a -- catch_all, throw_ref
+      | .returnCall _ | .returnCallIndirect _ _ | .callRef _ | .returnCallRef _ =>
         safe := false
       | .call c => if c == fIdx then safe := false
       | _ => pure ()
-    if safe then
-      inlineable := inlineable.insert fIdx (ft, body)
+    if safe && depth == 0 then
+      inlineable := inlineable.insert fIdx (ft, body, hasCfg, numBodyLocals)
 
   if inlineable.isEmpty then return (m, {})
 
@@ -794,35 +825,70 @@ def inlineSmallFunctionsTracked (m : WasmModule) (maxSingleCallerInstrs : Nat :=
       let mut nextLocal := callerFt.params.size + flatLocs.size
       let mut out : Array Instr := Array.mkEmpty body.instrs.size
       let mut inlinedCount : Nat := 0
+      -- Track loop nesting in `caller`: outside any `loop`, freshly allocated locals are
+      -- guaranteed zero by Wasm function entry and can execute at most once per activation.
+      let mut blockIsLoop : Array Bool := #[]
+      let mut loopDepth : Nat := 0
       for ins in body.instrs do
         match ins with
+        | .loop _ =>
+          blockIsLoop := blockIsLoop.push true
+          loopDepth := loopDepth + 1
+          out := out.push ins
+        | .block _ | .«if» _ | .tryLegacy _ | .tryTable _ _ =>
+          blockIsLoop := blockIsLoop.push false
+          out := out.push ins
+        | .simple 0x0b | .delegate _ =>
+          if h : blockIsLoop.size > 0 then
+            if blockIsLoop[blockIsLoop.size - 1] then loopDepth := loopDepth - 1
+            blockIsLoop := blockIsLoop.pop
+          out := out.push ins
         | .call callee =>
-          if callee != callerIdx && inlinedCount < 16 then
-            if let some (cft, cbody) := inlineable.get? callee then
-              let base := nextLocal
-              for pt in cft.params do
-                flatLocs := flatLocs.push pt
-                nextLocal := nextLocal + 1
-              let mut nonParamLocals : Array (Nat × ValType) := #[]
-              for ld in cbody.locals do
-                for _ in [:ld.count] do
-                  flatLocs := flatLocs.push ld.valType
-                  nonParamLocals := nonParamLocals.push (nextLocal, ld.valType)
+          if callee != callerIdx && inlinedCount < 64 then
+            if let some (cft, cbody, hasCfg, cbodyLocals) := inlineable.get? callee then
+              if out.size + cbody.instrs.size <= maxCallerInstrs &&
+                 nextLocal + cft.params.size + cbodyLocals <= maxCallerLocals then
+                let base := nextLocal
+                for pt in cft.params do
+                  flatLocs := flatLocs.push pt
                   nextLocal := nextLocal + 1
-              for pi in (List.range cft.params.size).reverse do
-                out := out.push (.localSet (base + pi))
-              for (lIdx, lVt) in nonParamLocals do
-                out := out.push (zeroInstrFor lVt) |>.push (.localSet lIdx)
-              for k in [:cbody.instrs.size - 1] do
-                let ciIns := cbody.instrs[k]!
-                let remapped := match ciIns with
-                  | .localGet l => .localGet (l + base)
-                  | .localSet l => .localSet (l + base)
-                  | .localTee l => .localTee (l + base)
-                  | other => other
-                out := out.push remapped
-              inlinedCount := inlinedCount + 1
-              continue
+                let mut nonParamLocals : Array (Nat × ValType) := #[]
+                for ld in cbody.locals do
+                  for _ in [:ld.count] do
+                    flatLocs := flatLocs.push ld.valType
+                    nonParamLocals := nonParamLocals.push (nextLocal, ld.valType)
+                    nextLocal := nextLocal + 1
+                for pi in (List.range cft.params.size).reverse do
+                  out := out.push (.localSet (base + pi))
+                if loopDepth > 0 then
+                  for (lIdx, lVt) in nonParamLocals do
+                    out := out.push (zeroInstrFor lVt) |>.push (.localSet lIdx)
+                if hasCfg then
+                  let wrapperBt : BlockType :=
+                    match cft.results[0]? with
+                    | some vt => .valType vt
+                    | none => .empty
+                  out := out.push (.block wrapperBt)
+                let mut depth : Nat := 0
+                for k in [:cbody.instrs.size - 1] do
+                  let ciIns := cbody.instrs[k]!
+                  match ciIns with
+                  | .block _ | .loop _ | .«if» _ =>
+                    depth := depth + 1
+                    out := out.push ciIns
+                  | .simple 0x0b =>
+                    depth := depth - 1
+                    out := out.push ciIns
+                  | .simple 0x0f =>
+                    out := out.push (.br depth)
+                  | .localGet l => out := out.push (.localGet (l + base))
+                  | .localSet l => out := out.push (.localSet (l + base))
+                  | .localTee l => out := out.push (.localTee (l + base))
+                  | other => out := out.push other
+                if hasCfg then
+                  out := out.push (.simple 0x0b)
+                inlinedCount := inlinedCount + 1
+                continue
           out := out.push ins
         | _ => out := out.push ins
       if inlinedCount > 0 then modified := modified.insert ci
@@ -830,7 +896,7 @@ def inlineSmallFunctionsTracked (m : WasmModule) (maxSingleCallerInstrs : Nat :=
 
   return ({ m with codes := newCodes }, modified)
 
-/-- Safe leaf/straight-line small-function inliner (`-O2`/`-O3`/`-Os`/`-Oz`). -/
+/-- Safe leaf/structured-CFG small-function inliner (`-O2`/`-O3`/`-Os`/`-Oz`). -/
 def inlineSmallFunctions (m : WasmModule) (maxCalleeInstrs : Nat := 28) : WasmModule :=
   (inlineSmallFunctionsTracked m maxCalleeInstrs).1
 
@@ -1800,12 +1866,21 @@ def optimizeWasmModule (m : WasmModule) (opts : WasmOptOptions) : WasmModule × 
       mod := gcDeadFunctions mod
       mod := mergeDuplicateFunctions mod
 
-    -- Size-aware inlining (ultra-tiny multi-caller + single-caller) with targeted cleanup ONLY on modified callers
+    -- Size-aware inlining (ultra-tiny multi-caller + single-caller structured-CFG) with targeted
+    -- cleanup ONLY on modified callers; multi-round collapses helper chains (`A -> redArg -> lam`).
     if deepOpt then
-      let maxSingle := if opts.shrinkLevel >= 1 then 20 else 28
-      let (mInl, modifiedSet) := inlineSmallFunctionsTracked mod maxSingle
-      mod := mInl
-      if !modifiedSet.isEmpty then
+      let allowCfg := !opts.asyncify
+      let maxRounds := if opts.asyncify then 1 else 3
+      let maxSingle :=
+        if opts.asyncify then 28
+        else if opts.shrinkLevel >= 1 then 200
+        else 400
+      let mut anyInlined := false
+      for _ in [:maxRounds] do
+        let (mInl, modifiedSet) := inlineSmallFunctionsTracked mod maxSingle allowCfg
+        if modifiedSet.isEmpty then break
+        anyInlined := true
+        mod := mInl
         let ar2 := buildModuleArities mod
         let nImp2 := mod.numImportedFuncs
         let mut cleaned := mod.codes
@@ -1816,7 +1891,8 @@ def optimizeWasmModule (m : WasmModule) (opts : WasmOptOptions) : WasmModule × 
         mod := { mod with codes := cleaned }
         if !opts.asyncify then
           mod := gcDeadFunctions mod
-          mod := mergeDuplicateFunctions mod
+      if anyInlined && !opts.asyncify then
+        mod := mergeDuplicateFunctions mod
 
     -- Unused-type GC + call-frequency function reordering for minimal ULEB128 call encoding
     if deepOpt && !opts.asyncify then

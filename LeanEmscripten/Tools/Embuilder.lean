@@ -53,6 +53,8 @@ def runEmbuilder (cfg0 : Config) (args : Array String) : IO UInt32 := do
     return 1
 
   let op := positional[0]!
+  if op == "build" || op == "rebuild" then
+    cfg.checkEmscriptenAssetsVersion
   let targets := positional.extract 1 positional.size
   let cache ← Cache.create cfg
   let mut s ← SettingsManager.load cfg.emscriptenRoot

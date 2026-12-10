@@ -1357,6 +1357,149 @@ def testFormalizationHardening (r : TestRunner) : IO Unit := do
   r.check "Ports icu has 128-char SHA-512 checksum" icuOk
   r.check "Ports libmodplug has 128-char SHA-512 checksum" modplugOk
 
+/-- Section 10: Regression tests for GitHub Issues #1 through #7. -/
+def testIssues1To7Regression (r : TestRunner) : IO Unit := do
+  let cfg ← Config.load
+  let cache ← Cache.create cfg
+  let baseSm ← SettingsManager.load cfg.emscriptenRoot
+
+  -- Issue #1: `-lnodefs.js` must NOT pull in `libnodepath.js` unless `NODERAWFS=1`
+  let sNodeFs := baseSm
+    |>.setRaw "JS_LIBRARIES" (.list #["libnodefs.js"])
+    |>.setRaw "NODERAWFS" (.int 0)
+  let libsNodeFs := (Js.calculateLibraries sNodeFs (cfg.pathFromRoot "src")).map (fun p => pathBasename p.toString)
+  r.check "Issue #1: -lnodefs.js links libnodefs.js without libnodepath.js"
+    (libsNodeFs.contains "libnodefs.js" && !libsNodeFs.contains "libnodepath.js")
+  let sNodeRaw := baseSm |>.setRaw "NODERAWFS" (.int 1)
+  let libsNodeRaw := (Js.calculateLibraries sNodeRaw (cfg.pathFromRoot "src")).map (fun p => pathBasename p.toString)
+  r.check "Issue #1: NODERAWFS=1 still links libnodepath.js"
+    (libsNodeRaw.contains "libnodepath.js")
+
+  -- Issue #3: JS numeric literals (`0o`, `0b`, `0x`, `.5`, `5.`, invalid numbers fail closed)
+  r.checkEq "Issue #3: parseIntAuto 0o022 = 18" (parseIntAuto "0o022") (some 18)
+  r.checkEq "Issue #3: parseIntAuto 0b101 = 5" (parseIntAuto "0b101") (some 5)
+  r.checkEq "Issue #3: parseIntAuto 0o89 = none" (parseIntAuto "0o89") none
+  r.checkEq "Issue #3: parseIntAuto 0b12 = none" (parseIntAuto "0b12") none
+  r.checkEq "Issue #3: parseJsNumber? 0o022 = 18.0" (parseJsNumber? "0o022") (some 18.0)
+  r.checkEq "Issue #3: parseJsNumber? 0b101 = 5.0" (parseJsNumber? "0b101") (some 5.0)
+  r.checkEq "Issue #3: parseJsNumber? .5 = 0.5" (parseJsNumber? ".5") (some 0.5)
+  r.checkEq "Issue #3: parseJsNumber? 5. = 5.0" (parseJsNumber? "5.") (some 5.0)
+  r.checkEq "Issue #3: parseJsNumber? 5.e2 = 500.0" (parseJsNumber? "5.e2") (some 500.0)
+  r.checkEq "Issue #3: parseJsNumber? 0o89 = none" (parseJsNumber? "0o89") none
+  r.checkEq "Issue #3: parseFloat? '.' = none" (parseFloat? ".") none
+  r.checkEq "Issue #3: parseFloat? '.e2' = none" (parseFloat? ".e2") none
+  let badParse := match Js.parseJsProgram "var x = 0o89;" with
+    | .error _ => true | .ok _ => false
+  r.check "Issue #3: parseJsProgram rejects malformed numeric literal 0o89" badParse
+  let evalNumOk ← do
+    let env ← Js.JsScope.mkRoot
+    Js.installStdJsBuiltins env
+    let v ← Js.evalJsExprStr env "(0o022 === 18) && ((0o666 & ~0o022) === 420) && (0b101 === 5) && (.5 + 5. === 5.5)"
+    pure v.isTruthy
+  r.check "Issue #3: JS evaluator evaluates 0o022, 0o666 & ~0o022, 0b101, .5 + 5. accurately" evalNumOk
+
+  -- Issue #4: Fail-closed JS AST optimizer passes reject malformed JS instead of returning input unchanged
+  let badJs := "function broken( { return 1;"
+  r.check "Issue #4: simplifyJsAstChecked fails closed on parse error"
+    (match Js.simplifyJsAstChecked badJs with | .error _ => true | .ok _ => false)
+  r.check "Issue #4: runJsDceChecked fails closed on parse error"
+    (match Js.runJsDceChecked badJs with | .error _ => true | .ok _ => false)
+  r.check "Issue #4: runHeapTransformChecked fails closed on parse error"
+    (match Js.runHeapTransformChecked badJs .growableHeap with | .error _ => true | .ok _ => false)
+  r.check "Issue #4: runClosureOptimizeChecked fails closed on parse error"
+    (match Js.runClosureOptimizeChecked badJs with | .error _ => true | .ok _ => false)
+
+  -- Issue #5: Compile flag parity (-mllvm -disable-lsr unconditional, -fignore-exceptions, no -mthread-model single)
+  let sComp := baseSm |>.setRaw "DISABLE_EXCEPTION_CATCHING" (.int 1)
+  let optsO0 : EmccOptions := {}
+  let llvmO0 := getLlvmBackendFlags sComp
+  r.check "Issue #5: getLlvmBackendFlags passes -mllvm -disable-lsr at -O0"
+    (llvmO0.contains "-mllvm" && llvmO0.contains "-disable-lsr")
+  let cflagsC := getCflags cfg cache sComp optsO0 false #[]
+  r.check "Issue #5: getCflags includes -mllvm -disable-lsr and omits -mthread-model"
+    (cflagsC.contains "-disable-lsr" && !cflagsC.contains "-mthread-model")
+  r.check "Issue #5: getCflags omits -fvisibility=default for non-PIC builds"
+    (!cflagsC.contains "-fvisibility=default")
+  let cflagsCxx := getCflags cfg cache sComp optsO0 true #[]
+  r.check "Issue #5: getCflags includes -fignore-exceptions for C++ without exceptions"
+    (cflagsCxx.contains "-fignore-exceptions")
+
+  -- Issue #6: Single-caller structured-CFG inlining (if/else/return -> block/br) + 3-tier locality-preserving reorder
+  let cfgCallee : Wasm.FuncBody := {
+    locals := #[{ count := 1, valType := .i32 }]
+    instrs := #[
+      .localGet 0,
+      .«if» .empty,
+        .localGet 0, .i32Const 10, .simple 0x6a, .localSet 1,
+        .localGet 1, .simple 0x0f, -- early return inside `if`!
+      .simple 0x0b,
+      .i32Const 7,
+      .simple 0x0b
+    ]
+  }
+  let cfgCaller : Wasm.FuncBody := {
+    locals := #[]
+    instrs := #[.localGet 0, .call 1, .i32Const 1, .simple 0x6a, .simple 0x0b]
+  }
+  let cfgMod : Wasm.WasmModule := {
+    types := #[{ params := #[.i32], results := #[.i32] }]
+    funcTypes := #[0, 0]
+    codes := #[cfgCaller, cfgCallee]
+    exports := #[{ name := "entry", kind := .func, index := 0 }]
+  }
+  let (cfgInl, cfgModSet) := Wasm.inlineSmallFunctionsTracked cfgMod 200 true
+  let cfgGc := Wasm.gcDeadFunctions cfgInl
+  r.check "Issue #6: single-caller structured-CFG callee is inlined and GC'd (2 -> 1 func)"
+    (cfgModSet.contains 0 && cfgGc.codes.size == 1 &&
+     !(cfgGc.codes[0]!.instrs.any fun ins => match ins with | .call _ => true | _ => false))
+  r.check "Issue #6: single-caller structured-CFG inlined module passes wasm-validate"
+    (← validateWasmBytes (Wasm.encodeModule cfgGc))
+
+  -- Tier-2 locality preservation in reorderFunctionsByFrequency:
+  -- 140 funcs: fn 139 called 10x (Tier 1), others 0x.
+  -- Among Tier 2 funcs (indices >= 128), relative order must be ascending original index!
+  let mut t2Types : Array Nat := #[]
+  let mut t2Codes : Array Wasm.FuncBody := #[]
+  let mut t2Entry : Array Wasm.Instr := #[]
+  for _ in [:10] do t2Entry := t2Entry.push (.call 139)
+  t2Entry := t2Entry.push (.simple 0x0b)
+  t2Types := t2Types.push 0
+  t2Codes := t2Codes.push { locals := #[], instrs := t2Entry }
+  for k in [1:140] do
+    t2Types := t2Types.push 0
+    t2Codes := t2Codes.push { locals := #[], instrs := #[.i32Const (Int.ofNat k), .simple 0x1a, .simple 0x0b] }
+  let t2Mod : Wasm.WasmModule := {
+    types := #[{ params := #[], results := #[] }]
+    funcTypes := t2Types
+    codes := t2Codes
+    exports := #[{ name := "main", kind := .func, index := 0 }]
+  }
+  let t2Opt := Wasm.reorderFunctionsByFrequency t2Mod
+  let t2Preserved := Id.run do
+    let mut prev : Int := -1
+    for ci in [128:140] do
+      let ins0 : Option Wasm.Instr := t2Opt.codes[ci]!.instrs[0]?
+      match ins0 with
+      | some (.i32Const v) =>
+        if v <= prev then return false
+        prev := v
+      | _ => return false
+    return true
+  r.check "Issue #6: reorderFunctionsByFrequency preserves wasm-ld link order in Tier 2" t2Preserved
+  r.check "Issue #6: 3-tier reorderFunctionsByFrequency passes wasm-validate"
+    (← validateWasmBytes (Wasm.encodeModule t2Opt))
+
+  -- Issue #7: readEmscriptenAssetsVersion parses quoted emscripten-version.txt & detects absence
+  let vDir ← IO.FS.createTempDir
+  try
+    r.checkEq "Issue #7: missing emscripten-version.txt returns none"
+      (← readEmscriptenAssetsVersion vDir) none
+    IO.FS.writeFile (vDir / "emscripten-version.txt") "\"7.0.3\"\n"
+    r.checkEq "Issue #7: quoted emscripten-version.txt reads 7.0.3"
+      (← readEmscriptenAssetsVersion vDir) (some "7.0.3")
+  finally
+    removeRecursive vDir
+
 def main : IO UInt32 := do
   let r : TestRunner := { passed := ← IO.mkRef 0, failed := ← IO.mkRef 0 }
   testEncodings r
@@ -1368,6 +1511,7 @@ def main : IO UInt32 := do
   testCompanionTools r
   testWasmSizePasses r
   testFormalizationHardening r
+  testIssues1To7Regression r
   let p ← r.passed.get
   let f ← r.failed.get
   IO.println s!"LeanEmscripten tests: {p} passed, {f} failed"

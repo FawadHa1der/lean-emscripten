@@ -3,11 +3,15 @@ set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="$REPO_ROOT/bin"
-UPSTREAM_EMCC="/home/antigravity/.emsdk/upstream/emscripten/emcc"
-UPSTREAM_EMXX="/home/antigravity/.emsdk/upstream/emscripten/em++"
-LLVM_BIN="/home/antigravity/.emsdk/upstream/bin"
-if [[ -x "/home/antigravity/.emsdk/node/24.19.0_64bit/bin/node" ]]; then
-  NODE_BIN="/home/antigravity/.emsdk/node/24.19.0_64bit/bin/node"
+EMSDK_DIR="${EMSDK:-/home/antigravity/.emsdk}"
+EMSCRIPTEN_DIR="${EMSCRIPTEN_ROOT:-$EMSDK_DIR/upstream/emscripten}"
+UPSTREAM_EMCC="$EMSCRIPTEN_DIR/emcc"
+UPSTREAM_EMXX="$EMSCRIPTEN_DIR/em++"
+LLVM_BIN="${EM_LLVM_ROOT:-$EMSDK_DIR/upstream/bin}"
+if [[ -n "${EMSDK_NODE:-}" && -x "${EMSDK_NODE}" ]]; then
+  NODE_BIN="$EMSDK_NODE"
+elif [[ -x "$EMSDK_DIR/node/24.19.0_64bit/bin/node" ]]; then
+  NODE_BIN="$EMSDK_DIR/node/24.19.0_64bit/bin/node"
 else
   NODE_BIN="$(command -v node)"
 fi
@@ -1149,8 +1153,8 @@ run_isolated() {
     EM_BINARYEN_ROOT="/nonexistent/binaryen" \
     EMSDK_NODE="/nonexistent/node" \
     EMSDK_PYTHON="/nonexistent/python3" \
-    EM_CACHE="/home/antigravity/.emsdk/upstream/emscripten/cache" \
-    EMSCRIPTEN_ROOT="/home/antigravity/.emsdk/upstream/emscripten" \
+    EM_CACHE="${EM_CACHE:-$EMSCRIPTEN_DIR/cache}" \
+    EMSCRIPTEN_ROOT="$EMSCRIPTEN_DIR" \
     "$@"
 }
 
@@ -2154,6 +2158,366 @@ EOF
   fi
 else
   fail "G7 bundle-dist.sh" "$(tail -n 6 "$T11/bundle.log" | tr '\n' ' ')"
+fi
+
+# ---------------------------------------------------------------------------
+# 12. GitHub Issues #1-#7 Regression Suite (Browser, HTML, Numeric, Fail-Closed, Compile Parity, Opt, Version)
+# ---------------------------------------------------------------------------
+echo ""
+echo "[12/12] Issues #1-#7 Regression Suite (Browser NODEFS, HTML Shell, 0o022, Fail-Closed, .o Parity, CFG Inline, Version)"
+T12="$WORKDIR/t12"
+mkdir -p "$T12"
+
+# Issue #1: `-lnodefs.js` must NOT pull in `libnodepath.js` / `require('node:path')` in browser/Web Worker!
+cat > "$T12/i1.c" <<'EOF'
+#include <stdio.h>
+int main(void) {
+  puts("HELLO_BROWSER_NODEFS");
+  return 0;
+}
+EOF
+if "$BIN/emcc" -O2 "$T12/i1.c" -lnodefs.js -sEXPORTED_RUNTIME_METHODS=FS,NODEFS -o "$T12/i1.js" >"$T12/i1.log" 2>&1; then
+  if grep -q "require('node:path')" "$T12/i1.js" || grep -q 'require("node:path")' "$T12/i1.js"; then
+    fail "Issue #1: -lnodefs.js avoids node:path require" "found require('node:path') in output JS"
+  else
+    pass "Issue #1: -lnodefs.js does not emit require('node:path')"
+  fi
+  # Execute in a clean browser-like VM context with NO `require` and NO `process`!
+  I1_VM_OUT="$("$NODE_BIN" -e "
+    const fs = require('fs');
+    const vm = require('vm');
+    const code = fs.readFileSync(process.argv[1], 'utf8');
+    const wasmBytes = fs.readFileSync(process.argv[2]);
+    const logs = [];
+    const ctx = {
+      console, setTimeout, clearTimeout, URL, TextDecoder, TextEncoder,
+      Uint8Array, Int8Array, Uint16Array, Int16Array, Uint32Array, Int32Array,
+      Float32Array, Float64Array, BigInt64Array, BigUint64Array, ArrayBuffer, DataView,
+      WebAssembly, Math, Number, String, Boolean, Object, Array, Error, TypeError, RangeError,
+      Promise, Map, Set, Symbol, RegExp, Date, JSON, parseInt, parseFloat, isNaN, isFinite,
+      performance: { now: () => 0 },
+      crypto: { getRandomValues: (a) => a },
+      fetch: async () => new Response(wasmBytes, { status: 200, headers: { 'content-type': 'application/wasm' } }),
+      Module: {
+        print: (s) => logs.push(s),
+        printErr: (s) => logs.push('ERR:' + s),
+        postRun: [() => { console.log(logs.join('|')); }]
+      }
+    };
+    ctx.self = ctx;
+    ctx.window = ctx;
+    ctx.globalThis = ctx;
+    vm.runInNewContext(code, ctx);
+  " "$T12/i1.js" "$T12/i1.wasm" 2>&1)"
+  check_eq "Issue #1: -lnodefs.js runs cleanly in browser-like VM without require/process" "$I1_VM_OUT" "HELLO_BROWSER_NODEFS"
+else
+  fail "Issue #1: -lnodefs.js compile" "$(tail -n 6 "$T12/i1.log" | tr '\n' ' ')"
+fi
+
+if "$BIN/emcc" -O2 "$T12/i1.c" -lnodefs.js -sENVIRONMENT=web -o "$T12/i1_web.js" >"$T12/i1_web.log" 2>&1; then
+  if grep -q "require('node:path')" "$T12/i1_web.js" || grep -q 'require("node:path")' "$T12/i1_web.js"; then
+    fail "Issue #1: -lnodefs.js -sENVIRONMENT=web avoids node:path" "found require('node:path')"
+  else
+    pass "Issue #1: -lnodefs.js -sENVIRONMENT=web clean"
+  fi
+else
+  fail "Issue #1: -lnodefs.js -sENVIRONMENT=web compile" "$(tail -n 6 "$T12/i1_web.log" | tr '\n' ' ')"
+fi
+
+# Issue #2: HTML shell preprocessing (`#if`/`#else`/`#endif`, `{{{ EXPORT_NAME }}}`, `{{{ SHELL_CSS }}}`, `{{{ SHELL_LOGO }}}`)
+if "$BIN/emcc" -O1 "$T12/i1.c" -o "$T12/page.html" >"$T12/i2_html.log" 2>&1; then
+  if grep -Eq '^[[:space:]]*#(if|else|endif)\b|\{\{\{' "$T12/page.html"; then
+    fail "Issue #2: default shell.html has no raw #if or {{{ placeholders" "$(grep -En '^[[:space:]]*#(if|else|endif)\b|\{\{\{' "$T12/page.html" | head -n 3)"
+  else
+    pass "Issue #2: default shell.html preprocessed with zero raw #if or {{{ placeholders"
+  fi
+  if grep -q "data:image/png;base64," "$T12/page.html"; then
+    pass "Issue #2: default shell.html embeds base64 SHELL_LOGO PNG"
+  else
+    fail "Issue #2: default shell.html embeds base64 SHELL_LOGO PNG" "missing data:image/png;base64,"
+  fi
+  I2_JS_CHECK="$("$NODE_BIN" -e "
+    const fs = require('fs');
+    const html = fs.readFileSync(process.argv[1], 'utf8');
+    let count = 0;
+    for (const m of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)) {
+      if (m[1].trim().length > 0) { new Function(m[1]); count++; }
+    }
+    console.log('PARSED_' + count);
+  " "$T12/page.html" 2>&1)"
+  if [[ "$I2_JS_CHECK" == PARSED_* && "$I2_JS_CHECK" != "PARSED_0" ]]; then
+    pass "Issue #2: all inline <script> blocks in page.html parse cleanly ($I2_JS_CHECK)"
+  else
+    fail "Issue #2: page.html inline <script> parse" "$I2_JS_CHECK"
+  fi
+else
+  fail "Issue #2: default page.html compile" "$(tail -n 6 "$T12/i2_html.log" | tr '\n' ' ')"
+fi
+
+if "$BIN/emcc" -O1 -sMODULARIZE=1 -sEXPORT_NAME=MyCustomMod "$T12/i1.c" -o "$T12/mod.html" >"$T12/i2_mod.log" 2>&1; then
+  if ! grep -Eq '^[[:space:]]*#(if|else|endif)\b|\{\{\{' "$T12/mod.html" && grep -q "MyCustomMod" "$T12/mod.html"; then
+    pass "Issue #2: MODULARIZE HTML expands EXPORT_NAME=MyCustomMod with zero raw directives"
+  else
+    fail "Issue #2: MODULARIZE HTML" "raw directives or missing MyCustomMod"
+  fi
+else
+  fail "Issue #2: MODULARIZE HTML compile" "$(tail -n 6 "$T12/i2_mod.log" | tr '\n' ' ')"
+fi
+
+# Real headless Chromium smoke check for Issue #1 and Issue #2 when Chrome is available
+if [[ -x "/usr/bin/google-chrome" ]]; then
+  cat > "$T12/chrome_nodefs.html" <<'EOF'
+<!doctype html><html><body><div id="out">PENDING</div>
+<script>
+var Module = {
+  print: function(s) { document.getElementById('out').textContent = s; }
+};
+</script>
+<script src="i1.js"></script>
+</body></html>
+EOF
+  python3 -u -m http.server 0 --directory "$T12" >"$T12/http.log" 2>&1 &
+  HTTP_PID=$!
+  sleep 0.5
+  HTTP_PORT=$(python3 -c '
+import re, sys
+s = open(sys.argv[1]).read()
+m = re.search(r"port (\d+)", s)
+print(m.group(1) if m else "")
+' "$T12/http.log" 2>/dev/null || true)
+  if [[ -n "$HTTP_PORT" ]]; then
+    DOM_I1="$(timeout 15 /usr/bin/google-chrome --headless=new --no-sandbox --disable-gpu --virtual-time-budget=3000 --dump-dom "http://127.0.0.1:$HTTP_PORT/chrome_nodefs.html" 2>"$T12/chrome1.err" || true)"
+    if grep -q "HELLO_BROWSER_NODEFS" <<<"$DOM_I1"; then
+      pass "Issue #1: real headless Chromium executed -lnodefs.js build cleanly"
+    else
+      fail "Issue #1: headless Chromium -lnodefs.js" "$(tail -n 5 "$T12/chrome1.err" | tr '\n' ' ')"
+    fi
+    DOM_I2="$(timeout 15 /usr/bin/google-chrome --headless=new --no-sandbox --disable-gpu --enable-logging=stderr --v=0 --virtual-time-budget=3000 --dump-dom "http://127.0.0.1:$HTTP_PORT/page.html" 2>"$T12/chrome2.err" || true)"
+    if grep -q "HELLO_BROWSER_NODEFS" "$T12/chrome2.err" && ! grep -Eq "Uncaught|SyntaxError|ReferenceError" "$T12/chrome2.err"; then
+      pass "Issue #2: real headless Chromium executed default page.html shell cleanly with zero JS errors"
+    else
+      fail "Issue #2: headless Chromium page.html" "$(grep -E 'CONSOLE|Error' "$T12/chrome2.err" | tail -n 5 | tr '\n' ' ')"
+    fi
+  fi
+  kill "$HTTP_PID" 2>/dev/null || true
+  wait "$HTTP_PID" 2>/dev/null || true
+fi
+
+# Issue #3: JS numeric literals (`0o022` umask, `0b101`, `.5`, `5.`) preserved end-to-end
+cat > "$T12/i3_umask.c" <<'EOF'
+#include <stdio.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <emscripten.h>
+int main(void) {
+  mode_t old = umask(0022);
+  umask(old);
+  EM_ASM({
+    FS.mkdir('/host');
+    FS.mount(NODEFS, { root: UTF8ToString($0) }, '/host');
+  }, "/tmp");
+  printf("UMASK=%03o\n", (unsigned)old);
+  return 0;
+}
+EOF
+cat > "$T12/i3_pre.js" <<'EOF'
+var _i3_oct = 0o022;
+var _i3_bin = 0b101010;
+var _i3_f1 = .5;
+var _i3_f2 = 5.;
+Module['i3Check'] = function() { return [_i3_oct, _i3_bin, _i3_f1, _i3_f2].join(','); };
+EOF
+if "$BIN/emcc" -O2 "$T12/i3_umask.c" -lnodefs.js --pre-js "$T12/i3_pre.js" \
+    -sEXPORTED_RUNTIME_METHODS=FS,NODEFS,UTF8ToString -o "$T12/i3_umask.js" >"$T12/i3.log" 2>&1; then
+  I3_RUN="$("$NODE_BIN" "$T12/i3_umask.js" 2>&1)"
+  check_eq "Issue #3: default FS umask is 0o022 (not 000!)" "$I3_RUN" "UMASK=022"
+  I3_NODEFS_DIR="$T12/nodefs_host"
+  mkdir -p "$I3_NODEFS_DIR"
+  cat > "$T12/i3_file.c" <<'EOF'
+#include <stdio.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <emscripten.h>
+int main(int argc, char** argv) {
+  EM_ASM({
+    FS.mkdir('/m');
+    FS.mount(NODEFS, { root: UTF8ToString($0) }, '/m');
+  }, argv[1]);
+  int fd = open("/m/created.txt", O_CREAT | O_WRONLY | O_TRUNC, 0666);
+  if (fd >= 0) { write(fd, "ok", 2); close(fd); }
+  return 0;
+}
+EOF
+  if "$BIN/emcc" -O2 "$T12/i3_file.c" -lnodefs.js -sEXPORTED_RUNTIME_METHODS=FS,NODEFS,UTF8ToString -o "$T12/i3_file.js" >"$T12/i3f.log" 2>&1; then
+    (umask 0000 && "$NODE_BIN" "$T12/i3_file.js" "$I3_NODEFS_DIR") >/dev/null 2>&1 || true
+    FILE_MODE="$(stat -c '%a' "$I3_NODEFS_DIR/created.txt" 2>/dev/null || echo missing)"
+    check_eq "Issue #3: NODEFS created file respects 0o022 umask under host umask 0000 (mode 644, not 666)" "$FILE_MODE" "644"
+  else
+    fail "Issue #3: NODEFS file mode compile" "$(tail -n 6 "$T12/i3f.log" | tr '\n' ' ')"
+  fi
+  # Verify 0o022, 0b101010, .5, 5. survive -O2 JS AST optimizer intact
+  if "$BIN/emcc" -O2 -sMODULARIZE=1 "$T12/i1.c" --pre-js "$T12/i3_pre.js" -o "$T12/i3_lits.js" >"$T12/i3l.log" 2>&1; then
+    I3_LIT="$("$NODE_BIN" -e "require(process.argv[1])().then(m => console.log(m.i3Check()))" "$T12/i3_lits.js" 2>&1 | tail -n 1)"
+    check_eq "Issue #3: 0o022, 0b101010, .5, 5. preserved through -O2 JS optimizer" "$I3_LIT" "18,42,0.5,5"
+  else
+    fail "Issue #3: JS numeric literals -O2 compile" "$(tail -n 6 "$T12/i3l.log" | tr '\n' ' ')"
+  fi
+else
+  fail "Issue #3: umask compile" "$(tail -n 6 "$T12/i3.log" | tr '\n' ' ')"
+fi
+
+# Issue #4: Fail closed on missing JS lib, bad JS syntax at -O2, unknown EXPORTED_RUNTIME_METHODS, undefined data symbol
+if "$BIN/emcc" -O1 "$T12/i1.c" --js-library "$T12/no_such_library.js" -o "$T12/i4_a.js" >"$T12/i4_a.log" 2>&1; then
+  fail "Issue #4a: missing --js-library must fail closed" "exited 0 unexpectedly"
+else
+  pass "Issue #4a: missing --js-library fails closed"
+fi
+
+echo "function broken( { return 1;" > "$T12/bad_pre.js"
+if "$BIN/emcc" -O2 "$T12/i1.c" --pre-js "$T12/bad_pre.js" -o "$T12/i4_b.js" >"$T12/i4_b.log" 2>&1; then
+  fail "Issue #4b: malformed --pre-js at -O2 must fail closed" "exited 0 unexpectedly"
+else
+  pass "Issue #4b: malformed --pre-js at -O2 fails closed"
+fi
+
+if "$BIN/emcc" -O1 "$T12/i1.c" -sEXPORTED_RUNTIME_METHODS=noSuchMethod -o "$T12/i4_c.js" >"$T12/i4_c.log" 2>&1; then
+  fail "Issue #4c: unknown EXPORTED_RUNTIME_METHODS must fail closed" "exited 0 unexpectedly"
+else
+  if grep -q "undefined exported symbol" "$T12/i4_c.log"; then
+    pass "Issue #4c: unknown EXPORTED_RUNTIME_METHODS fails closed with upstream diagnostic"
+  else
+    fail "Issue #4c: unknown EXPORTED_RUNTIME_METHODS diagnostic" "$(cat "$T12/i4_c.log")"
+  fi
+fi
+
+cat > "$T12/i4_undef_data.c" <<'EOF'
+#include <stdio.h>
+extern int missing_global_data;
+int main(void) { printf("%d\n", missing_global_data); return 0; }
+EOF
+if "$BIN/emcc" -O1 -sERROR_ON_UNDEFINED_SYMBOLS=0 "$T12/i4_undef_data.c" -o "$T12/i4_d.js" >"$T12/i4_d.log" 2>&1; then
+  fail "Issue #4d: undefined data symbol under ERROR_ON_UNDEFINED_SYMBOLS=0 must fail (--import-undefined, not --allow-undefined)" "exited 0 unexpectedly"
+else
+  pass "Issue #4d: undefined data symbol fails closed under ERROR_ON_UNDEFINED_SYMBOLS=0 (--import-undefined)"
+fi
+
+cat > "$T12/i4_undef_fn.c" <<'EOF'
+extern int js_future_fn(int);
+int main(void) { return js_future_fn(1); }
+EOF
+if "$BIN/emcc" -O1 -sERROR_ON_UNDEFINED_SYMBOLS=0 -sWARN_ON_UNDEFINED_SYMBOLS=0 "$T12/i4_undef_fn.c" -o "$T12/i4_e.js" >"$T12/i4_e.log" 2>&1; then
+  pass "Issue #4e: undefined function symbol allowed under ERROR_ON_UNDEFINED_SYMBOLS=0 (--import-undefined)"
+else
+  fail "Issue #4e: undefined function symbol under ERROR_ON_UNDEFINED_SYMBOLS=0" "$(tail -n 6 "$T12/i4_e.log" | tr '\n' ' ')"
+fi
+
+# Issue #5: Compile flag parity & byte-for-byte identical `.o` vs upstream Emscripten 7.0.3!
+cat > "$T12/i5_loop.c" <<'EOF'
+#include <stdint.h>
+uint64_t sum_strides(const uint64_t* arr, int n, int stride) {
+  uint64_t acc = 0;
+  for (int i = 0; i < n; i++) {
+    acc = acc * 1315423911ULL + arr[i * stride];
+  }
+  return acc;
+}
+EOF
+cat > "$T12/i5_cxx.cpp" <<'EOF'
+#include <vector>
+#include <numeric>
+int cxx_sum(int n) {
+  std::vector<int> v(n);
+  std::iota(v.begin(), v.end(), 1);
+  return std::accumulate(v.begin(), v.end(), 0);
+}
+EOF
+if "$BIN/emcc" -O2 -c "$T12/i5_loop.c" -o "$T12/i5_lean.o" >"$T12/i5_lc.log" 2>&1 && \
+   "$UPSTREAM_EMCC" -O2 -c "$T12/i5_loop.c" -o "$T12/i5_up.o" >"$T12/i5_uc.log" 2>&1; then
+  if cmp -s "$T12/i5_lean.o" "$T12/i5_up.o"; then
+    pass "Issue #5: C -O2 .o is byte-for-byte identical to upstream Emscripten 7.0.3"
+  else
+    fail "Issue #5: C -O2 .o parity" "bytes differ between lean-emscripten and stock 7.0.3"
+  fi
+else
+  fail "Issue #5: C -O2 compile" "$(tail -n 4 "$T12/i5_lc.log" "$T12/i5_uc.log" | tr '\n' ' ')"
+fi
+
+if "$BIN/em++" -O2 -c "$T12/i5_cxx.cpp" -o "$T12/i5_lean_cxx.o" >"$T12/i5_lcxx.log" 2>&1 && \
+   "$UPSTREAM_EMXX" -O2 -c "$T12/i5_cxx.cpp" -o "$T12/i5_up_cxx.o" >"$T12/i5_ucxx.log" 2>&1; then
+  if cmp -s "$T12/i5_lean_cxx.o" "$T12/i5_up_cxx.o"; then
+    pass "Issue #5: C++ -O2 .o is byte-for-byte identical to upstream Emscripten 7.0.3"
+  else
+    fail "Issue #5: C++ -O2 .o parity" "bytes differ between lean-emscripten and stock 7.0.3"
+  fi
+else
+  fail "Issue #5: C++ -O2 compile" "$(tail -n 4 "$T12/i5_lcxx.log" "$T12/i5_ucxx.log" | tr '\n' ' ')"
+fi
+
+# Issue #6: Recursive function with single-caller structured-CFG helper chain executes accurately & passes wasm-validate
+cat > "$T12/i6_cfg.c" <<'EOF'
+#include <stdio.h>
+__attribute__((noinline))
+static int helper_leaf(int x) {
+  if (x <= 1) return x + 3;
+  if (x % 2 == 0) return x / 2 + 1;
+  return x * 3 - 1;
+}
+__attribute__((noinline))
+static int helper_mid(int x) {
+  if (x < 0) return -helper_leaf(-x);
+  return helper_leaf(x) + (x & 7);
+}
+static int rec_eval(int depth, int acc) {
+  if (depth == 0) return acc;
+  return rec_eval(depth - 1, (acc + helper_mid(depth)) & 0x7fffffff);
+}
+int main(void) {
+  printf("CFG_REC=%d\n", rec_eval(100, 7));
+  return 0;
+}
+EOF
+if "$BIN/emcc" -O3 "$T12/i6_cfg.c" -o "$T12/i6_cfg.js" >"$T12/i6.log" 2>&1; then
+  run_check "Issue #6: structured-CFG inlined wasm passes wasm-validate" "$WASM_VALIDATE" "$T12/i6_cfg.wasm"
+  if "$UPSTREAM_EMCC" -O3 "$T12/i6_cfg.c" -o "$T12/i6_ref.js" >"$T12/i6_ref.log" 2>&1; then
+    check_eq "Issue #6: structured-CFG inlined recursion matches upstream stdout" \
+      "$("$NODE_BIN" "$T12/i6_cfg.js" 2>&1)" "$("$NODE_BIN" "$T12/i6_ref.js" 2>&1)"
+  fi
+else
+  fail "Issue #6: structured-CFG compile" "$(tail -n 6 "$T12/i6.log" | tr '\n' ' ')"
+fi
+
+# Issue #7: Check Emscripten runtime assets version (`emscripten-version.txt`)
+BAD_ASSETS="$T12/bad_assets"
+mkdir -p "$BAD_ASSETS"
+ln -s "$EMSCRIPTEN_DIR/src" "$BAD_ASSETS/src"
+ln -s "$EMSCRIPTEN_DIR/system" "$BAD_ASSETS/system"
+ln -s "$EMSCRIPTEN_DIR/html" "$BAD_ASSETS/html"
+ln -s "$EMSCRIPTEN_DIR/media" "$BAD_ASSETS/media"
+printf '"6.9.9"\n' > "$BAD_ASSETS/emscripten-version.txt"
+if EMSCRIPTEN_ROOT="$BAD_ASSETS" EM_CACHE="${EM_CACHE:-$EMSCRIPTEN_DIR/cache}" "$BIN/emcc" -O0 "$T12/i1.c" -o "$T12/i7_bad.js" >"$T12/i7_bad.log" 2>&1; then
+  fail "Issue #7: mismatched emscripten-version.txt must fail closed" "exited 0 unexpectedly"
+else
+  if grep -q "version mismatch" "$T12/i7_bad.log"; then
+    pass "Issue #7: mismatched emscripten-version.txt fails closed"
+  else
+    fail "Issue #7: mismatched version error text" "$(cat "$T12/i7_bad.log")"
+  fi
+fi
+if EMSCRIPTEN_ROOT="$BAD_ASSETS" EM_CACHE="${EM_CACHE:-$EMSCRIPTEN_DIR/cache}" EMCC_IGNORE_VERSION_MISMATCH=1 "$BIN/emcc" -O0 "$T12/i1.c" -o "$T12/i7_ok.js" >"$T12/i7_ok.log" 2>&1; then
+  if grep -q "warning:" "$T12/i7_ok.log"; then
+    pass "Issue #7: EMCC_IGNORE_VERSION_MISMATCH=1 overrides with explicit warning"
+  else
+    fail "Issue #7: EMCC_IGNORE_VERSION_MISMATCH=1 warning" "$(cat "$T12/i7_ok.log")"
+  fi
+else
+  fail "Issue #7: EMCC_IGNORE_VERSION_MISMATCH=1 override" "$(tail -n 6 "$T12/i7_ok.log" | tr '\n' ' ')"
+fi
+rm -f "$BAD_ASSETS/emscripten-version.txt"
+if EMSCRIPTEN_ROOT="$BAD_ASSETS" EM_CACHE="${EM_CACHE:-$EMSCRIPTEN_DIR/cache}" "$BIN/emcc" --check >"$T12/i7_miss.log" 2>&1; then
+  fail "Issue #7: missing emscripten-version.txt must fail closed" "exited 0 unexpectedly"
+else
+  pass "Issue #7: missing emscripten-version.txt fails closed"
 fi
 
 echo ""
