@@ -1581,4 +1581,116 @@ theorem wasm2js_localTee_no_mutable_alias (li : Nat) (v : String) (tmpCounter : 
     rw [ht, hl] at hh
     cases hh
 
+-- ============================================================================
+-- Cold-Cache `libc-mt.a` Fix (`SystemLibs.lean`): `pthread_create.c` Mailbox Guard
+-- ============================================================================
+
+/-- **Theorem 130 (`patchPthreadCreate` Never Injects `new->mailbox` When Header Is Non-Pointer)**:
+For **every** `pthread_create.c` source `rawTxt` and **every** `pthread_impl.h` header `hdr`,
+whenever `pthreadMailboxIsPointer hdr = false` (e.g. Emscripten ≥ 7.0.2 where `mailbox` is an
+embedded `em_thread_mailbox` value struct), `patchPthreadCreate rawTxt (some hdr)` behaves
+identically to `patchPthreadCreate rawTxt none` and skips the `new->mailbox` rewrite branch. -/
+theorem patchPthreadCreate_eq_none_of_not_pointer (rawTxt hdr : String)
+    (h : pthreadMailboxIsPointer hdr = false) :
+    patchPthreadCreate rawTxt (some hdr) = patchPthreadCreate rawTxt none := by
+  simp [patchPthreadCreate, h]
+
+/-- **Theorem 131 (`patchPthreadCreate` Exact No-Op & Zero Warnings on Emscripten ≥ 7.0.2)**:
+For **every** `rawTxt : String` and `hdr : Option String`:
+when `rawTxt` already guards `block` (`if (!block)` present, unchecked `blockAnchor` absent)
+and `hdr` does not declare `mailbox` as a pointer, `patchPthreadCreate rawTxt hdr` returns
+`(rawTxt, #[])` — leaving `pthread_create.c` byte-identical with zero warnings. -/
+theorem patchPthreadCreate_no_op_when_upstream_fixed (rawTxt : String) (hdr : Option String)
+    (hNoAnchor : strContainsSubstr rawTxt
+      "  unsigned char* block = emscripten_builtin_malloc(size);\n  memset(block, 0, zero_size);" = false)
+    (hHasGuard : strContainsSubstr rawTxt "if (!block)" = true)
+    (hNotPtr : (match hdr with | some h => pthreadMailboxIsPointer h | none => false) = false) :
+    patchPthreadCreate rawTxt hdr = (rawTxt, #[]) := by
+  cases hdr with
+  | none => simp [patchPthreadCreate, hNoAnchor, hHasGuard]
+  | some h => simp [patchPthreadCreate, hNoAnchor, hHasGuard, hNotPtr]
+
+/-- **Theorem 132 (`patchPthreadCreate` Leaves Source Untouched Without Anchor or Pointer Mailbox)**:
+For **every** `rawTxt : String` and `hdr : Option String` where neither the unchecked 7.0.0
+`blockAnchor` is present nor `hdr` declares a pointer `mailbox`, `(patchPthreadCreate rawTxt hdr).1 = rawTxt`
+(even if `"if (!block)"` is absent, only a warning is recorded and no ill-typed C is injected). -/
+theorem patchPthreadCreate_source_unchanged_without_anchor_or_ptr (rawTxt : String)
+    (hdr : Option String)
+    (hNoAnchor : strContainsSubstr rawTxt
+      "  unsigned char* block = emscripten_builtin_malloc(size);\n  memset(block, 0, zero_size);" = false)
+    (hNotPtr : (match hdr with | some h => pthreadMailboxIsPointer h | none => false) = false) :
+    (patchPthreadCreate rawTxt hdr).1 = rawTxt := by
+  unfold patchPthreadCreate
+  cases hdr with
+  | none =>
+    simp only [hNoAnchor, Bool.false_eq_true, ↓reduceIte, Bool.not_false]
+    split <;> rfl
+  | some h =>
+    simp only [hNoAnchor, hNotPtr, Bool.false_eq_true, ↓reduceIte, Bool.not_false]
+    split <;> rfl
+
+private theorem mem_strip_of_mem (cs : List Char) (c : Char)
+    (h : c ∈ stripCCommentsAndTrimEnd.strip cs) : c ∈ cs := by
+  induction cs with
+  | nil => simp [stripCCommentsAndTrimEnd.strip] at h
+  | cons a rest ih =>
+    rw [stripCCommentsAndTrimEnd.strip.eq_def] at h
+    split at h
+    · simp at h
+    · simp at h
+    · next _ a' rest' _ _ heq =>
+      cases heq
+      simp only [List.mem_cons] at h ⊢
+      rcases h with rfl | h'
+      · exact Or.inl rfl
+      · exact Or.inr (ih h')
+    · simp at h
+
+private theorem mem_dropEndWs_of_mem (cs : List Char) (c : Char)
+    (h : c ∈ stripCCommentsAndTrimEnd.dropEndWs cs) : c ∈ cs := by
+  induction cs with
+  | nil => simp [stripCCommentsAndTrimEnd.dropEndWs] at h
+  | cons a rest ih =>
+    unfold stripCCommentsAndTrimEnd.dropEndWs at h
+    split at h
+    · exact List.mem_cons_of_mem _ (ih h)
+    · exact h
+
+/-- **Theorem 133 (`pthreadMailboxCharsIsPointer` Never Fires on Any Star-Free Line)**:
+For **every** line `cs : List Char` containing no `'*'` (such as Emscripten ≥ 7.0.2's embedded
+`em_thread_mailbox mailbox;` with arbitrary indentation or comments), `pthreadMailboxCharsIsPointer cs = false`. -/
+theorem pthreadMailboxCharsIsPointer_false_of_no_star (cs : List Char) (hNoStar : '*' ∉ cs) :
+    pthreadMailboxCharsIsPointer cs = false := by
+  unfold pthreadMailboxCharsIsPointer
+  dsimp only
+  have hNotMem : '*' ∉ stripCCommentsAndTrimEnd cs := by
+    intro hmem
+    unfold stripCCommentsAndTrimEnd at hmem
+    rw [List.mem_reverse] at hmem
+    have h1 := mem_dropEndWs_of_mem _ '*' hmem
+    rw [List.mem_reverse] at h1
+    exact hNoStar (mem_strip_of_mem cs '*' h1)
+  have hCont : (stripCCommentsAndTrimEnd cs).contains '*' = false := by
+    cases hc : (stripCCommentsAndTrimEnd cs).contains '*' with
+    | false => rfl
+    | true => exact False.elim (hNotMem (List.mem_of_elem_eq_true hc))
+  rw [hCont, Bool.and_false]
+
+/-- **Theorem 134 (`pthreadMailboxLineIsPointer` & `pthreadMailboxIsPointer` Emscripten 7.0.0 vs 7.0.3 Specs)**:
+Kernel-verified concrete classification of `pthread_impl.h` lines and full multi-line `struct pthread`
+headers: returns `false` on Emscripten 7.0.3's embedded `em_thread_mailbox mailbox;` (even with
+`/* * */` comments), `false` on commented pointer lines and unrelated `*_mailbox` pointers, and `true`
+on Emscripten 7.0.0's pointer declarations (`em_task_queue* mailbox;`, `struct em_task_queue *mailbox;`). -/
+theorem pthreadMailbox_emsdk_specs :
+    pthreadMailboxLineIsPointer "\tem_thread_mailbox mailbox;" = false ∧
+    pthreadMailboxLineIsPointer "  em_thread_mailbox mailbox; /* * */" = false ∧
+    pthreadMailboxLineIsPointer "  // struct em_task_queue* mailbox;" = false ∧
+    pthreadMailboxLineIsPointer "  /* struct em_task_queue* mailbox; */" = false ∧
+    pthreadMailboxLineIsPointer "  int *my_mailbox;" = false ∧
+    pthreadMailboxLineIsPointer "  em_task_queue* mailbox;" = true ∧
+    pthreadMailboxLineIsPointer "\tstruct em_task_queue *mailbox;" = true ∧
+    pthreadMailboxIsPointer "struct pthread {\n\tvoid* tls_base;\n\tem_thread_mailbox mailbox;\n};\n" = false ∧
+    pthreadMailboxIsPointer "struct pthread {\n\tvoid* tls_base;\n\tem_task_queue* mailbox;\n};\n" = true := by
+  decide
+
 end LeanEmscripten.Proofs

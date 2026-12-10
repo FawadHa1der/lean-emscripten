@@ -658,6 +658,77 @@ private partial def collectSourceFiles (cfg : Config) (spec : SysLibSpec) : IO (
           out := out.push e.path
   return out
 
+/-- Strip C line (`//...`) and block (`/*...`) comment tails from a single line and trim trailing
+ASCII whitespace (`' '`, `'\t'`, `'\r'`). Pure `List Char` for kernel-level proof reduction. -/
+def stripCCommentsAndTrimEnd (cs : List Char) : List Char :=
+  let rec strip : List Char → List Char
+    | '/' :: '/' :: _ => []
+    | '/' :: '*' :: _ => []
+    | c :: rest => c :: strip rest
+    | [] => []
+  let rec dropEndWs : List Char → List Char
+    | c :: rest =>
+      if c == ' ' || c == '\t' || c == '\r' then dropEndWs rest else c :: rest
+    | [] => []
+  (dropEndWs (strip cs).reverse).reverse
+
+/-- Check a single `List Char` line of `pthread_impl.h` for a pointer-typed `mailbox;` field
+declaration (Emscripten ≤ 7.0.1, e.g. `em_task_queue* mailbox;`). Returns `false` for embedded
+value-struct declarations (Emscripten ≥ 7.0.2, e.g. `em_thread_mailbox mailbox;`), comments,
+and unrelated fields. -/
+def pthreadMailboxCharsIsPointer (cs : List Char) : Bool :=
+  let cleaned := stripCCommentsAndTrimEnd cs
+  let r := cleaned.reverse
+  let endsMailbox :=
+    ";xobliam ".toList.isPrefixOf r || ";xobliam*".toList.isPrefixOf r
+  endsMailbox && cleaned.contains '*'
+
+/-- String wrapper around `pthreadMailboxCharsIsPointer`. -/
+def pthreadMailboxLineIsPointer (rawLine : String) : Bool :=
+  pthreadMailboxCharsIsPointer rawLine.toList
+
+/-- Returns `true` iff `pthread_impl.h` declares `struct pthread`'s `mailbox` field as a pointer
+rather than an embedded `em_thread_mailbox` struct by value. -/
+def pthreadMailboxIsPointer (pthreadImplTxt : String) : Bool :=
+  (pthreadImplTxt.toList.splitOn '\n').any pthreadMailboxCharsIsPointer
+
+/-- Pure QED64 Patch 0049 / emscripten#28402 backport helper for `pthread_create.c`.
+- Injects `if (!block) { return EAGAIN; }` only when the unchecked `emscripten_builtin_malloc` +
+  `memset` sequence is present (Emscripten ≤ 7.0.1). On Emscripten ≥ 7.0.2 `if (!block)` is already
+  upstream, so no patch or warning is emitted.
+- Injects `if (!new->mailbox) { emscripten_builtin_free(block); return EAGAIN; }` ONLY when
+  `pthreadImplTxt` positively declares `mailbox` as a pointer (`pthreadMailboxIsPointer`). On
+  Emscripten ≥ 7.0.2 `struct pthread::mailbox` is an embedded `em_thread_mailbox` struct by value,
+  so `!new->mailbox` is a hard C compile error (`invalid argument type 'em_thread_mailbox'`). -/
+def patchPthreadCreate (rawTxt : String) (pthreadImplTxt : Option String := none)
+    : String × Array String :=
+  let blockAnchor :=
+    "  unsigned char* block = emscripten_builtin_malloc(size);\n  memset(block, 0, zero_size);"
+  let (afterBlock, w1) :=
+    if strContainsSubstr rawTxt blockAnchor then
+      (rawTxt.replace blockAnchor
+        "  unsigned char* block = emscripten_builtin_malloc(size);\n  if (!block) {\n    return EAGAIN;\n  }\n  memset(block, 0, zero_size);",
+       #[])
+    else if !strContainsSubstr rawTxt "if (!block)" then
+      (rawTxt, #["emcc: warning: built-in NULL-block patch anchor did not match"])
+    else
+      (rawTxt, #[])
+  let mboxIsPtr := match pthreadImplTxt with
+    | some hdr => pthreadMailboxIsPointer hdr
+    | none => false
+  if !mboxIsPtr then
+    (afterBlock, w1)
+  else
+    let mboxAnchor := "  _emscripten_thread_mailbox_init(new);\n"
+    if strContainsSubstr afterBlock mboxAnchor && !strContainsSubstr afterBlock "if (!new->mailbox)" then
+      (afterBlock.replace mboxAnchor
+        "  _emscripten_thread_mailbox_init(new);\n  if (!new->mailbox) {\n    emscripten_builtin_free(block);\n    return EAGAIN;\n  }\n",
+       w1)
+    else if !strContainsSubstr afterBlock "if (!new->mailbox)" then
+      (afterBlock, w1.push "emcc: warning: built-in NULL-mailbox patch anchor did not match")
+    else
+      (afterBlock, w1)
+
 /--
 Ensure a single `SysLibSpec` exists in `cache`, building it on-demand from `system/` C/C++
 sources with LLVM `clang`/`clang++` + `llvm-ar` if not already cached!
@@ -705,23 +776,21 @@ def buildSystemLib (cfg : Config) (cache : Cache) (s : SettingsManager) (opts : 
           let stem := unsuffixedBasename src.toString
           let objPath := tmpDir / s!"{stem}_{idx}.o"
           -- Apply upstream emscripten#28402 / QED64 Patch 0049 NULL-block & NULL-mailbox guards on a temp copy
+          -- (only when required by the installed Emscripten source; Emscripten >= 7.0.2 already has
+          -- `if (!block)` and embeds `em_thread_mailbox mailbox;` by value rather than as a pointer).
           let mut actualSrc := src
           let mut perFileFlags : Array String := #[]
           if pathBasename src.toString == "pthread_create.c" then
             let rawTxt ← IO.FS.readFile src
-            let mut patched := rawTxt
-            let blockAnchor := "  unsigned char* block = emscripten_builtin_malloc(size);\n  memset(block, 0, zero_size);"
-            if strContainsSubstr patched blockAnchor then
-              patched := patched.replace blockAnchor
-                "  unsigned char* block = emscripten_builtin_malloc(size);\n  if (!block) {\n    return EAGAIN;\n  }\n  memset(block, 0, zero_size);"
-            else if !strContainsSubstr patched "if (!block)" then
-              IO.eprintln s!"emcc: warning: built-in NULL-block patch anchor did not match in {src}"
-            let mboxAnchor := "  _emscripten_thread_mailbox_init(new);\n"
-            if strContainsSubstr patched mboxAnchor && !strContainsSubstr patched "if (!new->mailbox)" then
-              patched := patched.replace mboxAnchor
-                "  _emscripten_thread_mailbox_init(new);\n  if (!new->mailbox) {\n    emscripten_builtin_free(block);\n    return EAGAIN;\n  }\n"
-            else if !strContainsSubstr patched "if (!new->mailbox)" then
-              IO.eprintln s!"emcc: warning: built-in NULL-mailbox patch anchor did not match in {src}"
+            let pthreadImplPath := cfg.pathFromRoot "system/lib/libc/musl/src/internal/pthread_impl.h"
+            let pthreadImplTxt? ←
+              if ← isRegularFile pthreadImplPath then
+                pure (some (← IO.FS.readFile pthreadImplPath))
+              else
+                pure none
+            let (patched, warnings) := patchPthreadCreate rawTxt pthreadImplTxt?
+            for w in warnings do
+              IO.eprintln s!"{w} in {src}"
             if patched != rawTxt then
               let patchedFile := tmpDir / "pthread_create_patched.c"
               IO.FS.writeFile patchedFile patched
