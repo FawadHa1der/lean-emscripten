@@ -1530,6 +1530,53 @@ def testIssues1To7Regression (r : TestRunner) : IO Unit := do
   r.check "Cold-cache libc-mt: Emscripten 7.0.0 injects if (!new->mailbox)" (strContainsSubstr out700 "if (!new->mailbox)")
   r.checkEq "Cold-cache libc-mt: Emscripten 7.0.0 emits zero warnings" warn700 #[]
 
+  -- Parallel system library compilation (`Process.lean`): bounds, EMCC_CORES, determinism, live pool
+  r.checkEq "Parallel: parseEmccCores none falls back to detected cores" (parseEmccCores none 8) 8
+  r.checkEq "Parallel: parseEmccCores none with 0 detected clamps to 1" (parseEmccCores none 0) 1
+  r.checkEq "Parallel: parseEmccCores respects valid EMCC_CORES" (parseEmccCores (some " 4\n") 16) 4
+  r.checkEq "Parallel: parseEmccCores ignores EMCC_CORES=0" (parseEmccCores (some "0") 6) 6
+  r.checkEq "Parallel: parseEmccCores ignores invalid EMCC_CORES" (parseEmccCores (some "abc") 6) 6
+  r.checkEq "Parallel: effectiveWorkerCount caps at numCommands" (effectiveWorkerCount 16 3) 3
+  r.checkEq "Parallel: effectiveWorkerCount caps at maxJobs" (effectiveWorkerCount 4 100) 4
+  r.checkEq "Parallel: effectiveWorkerCount handles 0 commands" (effectiveWorkerCount 4 0) 0
+  r.checkEq "Parallel: effectiveWorkerCount clamps 0 maxJobs to 1" (effectiveWorkerCount 0 5) 1
+  r.checkEq "Parallel: firstJobFailure? picks lowest index regardless of order"
+    (firstJobFailure? #[(7, "late"), (2, "earliest"), (5, "mid")]) (some (2, "earliest"))
+  r.checkEq "Parallel: firstJobFailure? empty returns none"
+    (firstJobFailure? (#[] : Array (Nat × String))) none
+  -- Live runCommandsParallel: empty, multi-job success creating unique files, and fail-fast error
+  let parCfg ← Config.load
+  let parDir ← IO.FS.createTempDir
+  try
+    runCommandsParallel parCfg #[] 4
+    let mut parJobs : Array SubprocJob := #[]
+    for i in [:8] do
+      let outFile := parDir / s!"out_{i}.txt"
+      parJobs := parJobs.push {
+        cmd := "/bin/sh"
+        args := #["-c", s!"printf 'ok_{i}' > '{outFile}'"]
+      }
+    runCommandsParallel parCfg parJobs 4
+    let mut allCreated := true
+    for i in [:8] do
+      let txt ← IO.FS.readFile (parDir / s!"out_{i}.txt")
+      if txt != s!"ok_{i}" then allCreated := false
+    r.check "Parallel: runCommandsParallel executes all 8 concurrent jobs cleanly" allCreated
+    -- Error path: one job fails, runCommandsParallel throws cleanly without dangling children
+    let errJobs : Array SubprocJob := #[
+      { cmd := "/bin/sh", args := #["-c", "true"] },
+      { cmd := "/bin/sh", args := #["-c", "exit 7"] },
+      { cmd := "/bin/sh", args := #["-c", "true"] }
+    ]
+    let mut caughtErr := false
+    try
+      runCommandsParallel parCfg errJobs 3
+    catch e =>
+      caughtErr := strContainsSubstr e.toString "returned 7"
+    r.check "Parallel: runCommandsParallel reports failing exit code cleanly" caughtErr
+  finally
+    removeRecursive parDir
+
 def main : IO UInt32 := do
   let r : TestRunner := { passed := ← IO.mkRef 0, failed := ← IO.mkRef 0 }
   testEncodings r

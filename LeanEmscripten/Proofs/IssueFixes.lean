@@ -1693,4 +1693,143 @@ theorem pthreadMailbox_emsdk_specs :
     pthreadMailboxIsPointer "struct pthread {\n\tvoid* tls_base;\n\tem_task_queue* mailbox;\n};\n" = true := by
   decide
 
+-- ============================================================================
+-- Parallel System Library Compilation (`Process.lean`): Bounds & Determinism
+-- ============================================================================
+
+/-- **Theorem 135 (`parsePositiveNat?` Strictly Positive)**:
+Whenever `parsePositiveNat? s = some n`, `n` is guaranteed to satisfy `1 ≤ n` (never zero). -/
+theorem parsePositiveNat_pos (s : String) (n : Nat) (h : parsePositiveNat? s = some n) :
+    1 ≤ n := by
+  unfold parsePositiveNat? at h
+  cases hm : s.trimAscii.toString.toNat? with
+  | none => rw [hm] at h; cases h
+  | some k =>
+    rw [hm] at h
+    by_cases hge : k ≥ 1
+    · simp only [hge, ↓reduceIte, Option.some.injEq] at h
+      omega
+    · simp only [hge, ↓reduceIte] at h
+      cases h
+
+/-- **Theorem 136 (`parseEmccCores` Always Positive — Never Deadlocks with 0 Workers)**:
+For **every** `EMCC_CORES` env value (unset, `"0"`, malformed, or valid) and **every**
+`detectedCores : Nat` (even `0`), `1 ≤ parseEmccCores envVal detectedCores`. -/
+theorem parseEmccCores_pos (envVal : Option String) (detected : Nat) :
+    1 ≤ parseEmccCores envVal detected := by
+  unfold parseEmccCores
+  cases envVal with
+  | none => exact Nat.le_max_left 1 detected
+  | some s =>
+    simp only [Option.bind_some]
+    cases hp : parsePositiveNat? s with
+    | none => exact Nat.le_max_left 1 detected
+    | some n => exact parsePositiveNat_pos s n hp
+
+/-- **Theorem 137 (`effectiveWorkerCount` Exact Concurrency Bounds)**:
+For **every** `maxJobs` and `numCommands`:
+(a) Never spawns more workers than commands (`≤ numCommands`);
+(b) Respects any positive concurrency cap (`1 ≤ maxJobs → ≤ maxJobs`);
+(c) Always spawns at least 1 worker when commands exist (`1 ≤ numCommands → 1 ≤ ...`);
+(d) Spawns 0 workers when there are no commands (`numCommands = 0 → 0`). -/
+theorem effectiveWorkerCount_bounds (maxJobs numCommands : Nat) :
+    effectiveWorkerCount maxJobs numCommands ≤ numCommands ∧
+    (1 ≤ maxJobs → effectiveWorkerCount maxJobs numCommands ≤ maxJobs) ∧
+    (1 ≤ numCommands → 1 ≤ effectiveWorkerCount maxJobs numCommands) ∧
+    effectiveWorkerCount maxJobs 0 = 0 := by
+  unfold effectiveWorkerCount
+  refine ⟨?_, ?_, ?_, ?_⟩ <;> omega
+
+/-- **Theorem 138 (`firstJobFailure?` Deterministic Lowest-Index Failure Selection)**:
+For **every** array of concurrent worker failures `failures : Array (Nat × α)` in arbitrary
+completion order:
+(a) `firstJobFailure? failures = none ↔ failures.isEmpty = true`;
+(b) Whenever `firstJobFailure? failures = some best`, `best` is an actual recorded failure in
+    `failures` whose job index `best.1` is `≤ f.1` for every failure `f` in `failures`. -/
+theorem firstJobFailure_spec {α : Type} (failures : Array (Nat × α)) :
+    (firstJobFailure? failures = none ↔ failures.isEmpty = true) ∧
+    (∀ best, firstJobFailure? failures = some best →
+      best ∈ failures.toList ∧ ∀ f ∈ failures.toList, best.1 ≤ f.1) := by
+  unfold firstJobFailure?
+  rw [← Array.foldl_toList]
+  have hgen : ∀ (xs : List (Nat × α)) (init : Option (Nat × α)),
+      let res := xs.foldl (fun best cur => match best with | none => some cur | some b => if cur.1 < b.1 then some cur else some b) init
+      (res = none ↔ init = none ∧ xs = []) ∧
+      (∀ best, res = some best →
+        (init = some best ∨ best ∈ xs) ∧
+        (∀ b, init = some b → best.1 ≤ b.1) ∧
+        (∀ f ∈ xs, best.1 ≤ f.1)) := by
+    intro xs
+    induction xs with
+    | nil =>
+      intro init
+      refine ⟨by cases init <;> simp, ?_⟩
+      intro best h
+      simp only [List.foldl_nil] at h
+      refine ⟨Or.inl h, fun b hb => by rw [hb] at h; cases h; exact Nat.le_refl _, fun _ hf => nomatch hf⟩
+    | cons x rest ih =>
+      intro init
+      dsimp only [List.foldl_cons]
+      have hrec := ih (match init with | none => some x | some b => if x.1 < b.1 then some x else some b)
+      constructor
+      · constructor
+        · intro h
+          have ⟨h1, _⟩ := hrec.1.mp h
+          cases init with
+          | none => cases h1
+          | some b =>
+            by_cases hlt : x.1 < b.1
+            · simp only [hlt, ↓reduceIte] at h1; cases h1
+            · simp only [hlt, ↓reduceIte] at h1; cases h1
+        · intro ⟨_, hnil⟩; cases hnil
+      · intro best hbest
+        have ⟨hmem, hleInit, hleRest⟩ := hrec.2 best hbest
+        cases init with
+        | none =>
+          have hleX : best.1 ≤ x.1 := hleInit x rfl
+          refine ⟨?_, (fun _ hb => nomatch hb), ?_⟩
+          · rcases hmem with h1 | h2
+            · cases h1; exact Or.inr List.mem_cons_self
+            · exact Or.inr (List.mem_cons_of_mem _ h2)
+          · intro f hf
+            rcases List.mem_cons.mp hf with rfl | hfr
+            · exact hleX
+            · exact hleRest f hfr
+        | some b =>
+          dsimp only at hmem hleInit
+          by_cases hlt : x.1 < b.1
+          · simp only [hlt, ↓reduceIte] at hmem hleInit
+            have hleX : best.1 ≤ x.1 := hleInit x rfl
+            refine ⟨?_, (fun b' hb' => by cases hb'; exact Nat.le_trans hleX (Nat.le_of_lt hlt)), ?_⟩
+            · rcases hmem with h1 | h2
+              · cases h1; exact Or.inr List.mem_cons_self
+              · exact Or.inr (List.mem_cons_of_mem _ h2)
+            · intro f hf
+              rcases List.mem_cons.mp hf with rfl | hfr
+              · exact hleX
+              · exact hleRest f hfr
+          · simp only [hlt, ↓reduceIte] at hmem hleInit
+            have hleB : best.1 ≤ b.1 := hleInit b rfl
+            refine ⟨?_, (fun b' hb' => by cases hb'; exact hleB), ?_⟩
+            · rcases hmem with h1 | h2
+              · exact Or.inl h1
+              · exact Or.inr (List.mem_cons_of_mem _ h2)
+            · intro f hf
+              rcases List.mem_cons.mp hf with rfl | hfr
+              · exact Nat.le_trans hleB (Nat.le_of_not_lt hlt)
+              · exact hleRest f hfr
+  have h := hgen failures.toList none
+  refine ⟨?_, ?_⟩
+  · constructor
+    · intro hnone
+      have ⟨_, hnil⟩ := h.1.mp hnone
+      cases failures with | mk l => simp [Array.isEmpty]; exact hnil
+    · intro hempty
+      apply h.1.mpr
+      refine ⟨rfl, ?_⟩
+      cases failures with | mk l => simpa [Array.isEmpty] using hempty
+  · intro best hbest
+    have ⟨hmem, _, hle⟩ := h.2 best hbest
+    exact ⟨hmem.resolve_left (by simp), hle⟩
+
 end LeanEmscripten.Proofs
