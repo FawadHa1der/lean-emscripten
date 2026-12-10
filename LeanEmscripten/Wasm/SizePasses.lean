@@ -747,10 +747,25 @@ def stackForwardSingleUseLocals (ar : ModuleArities) (ft : FuncType) (body : Fun
       out := out.push instrs[idx]!
   return { body with instrs := out }
 
+/-- Comparator for `packAndReorderLocals`: canonical `(ValType.toByte, origIdx)` when `needsFreqOrder = false`
+(<=128 locals, preserving LZ77 cross-function locality), frequency-ordered only when `>128` locals exist. -/
+def localSortLess (needsFreqOrder : Bool) (typeTotals : Std.HashMap ValType Nat)
+    (a b : Nat × ValType × Nat) : Bool :=
+  if needsFreqOrder then
+    let ta := typeTotals.getD a.2.1 0
+    let tb := typeTotals.getD b.2.1 0
+    if a.2.1 != b.2.1 then
+      if ta != tb then ta > tb else a.2.1.toByte > b.2.1.toByte
+    else if a.2.2 != b.2.2 then a.2.2 > b.2.2
+    else a.1 < b.1
+  else
+    if a.2.1 != b.2.1 then a.2.1.toByte > b.2.1.toByte
+    else a.1 < b.1
+
 /--
 Drop unused non-parameter locals, group surviving locals by `ValType` (minimizing `LocalDecl` runs
-from ~3–12 runs down to 1 run per distinct type!), and order hottest locals first so frequent
-accesses use 1-byte ULEB128 indices `< 128`.
+from ~3–12 runs down to 1 run per distinct type!), and use canonical declaration order when all
+locals fit in 1-byte ULEB128 (`<= 128`) or frequency order only when `> 128` locals exist.
 -/
 def packAndReorderLocals (ft : FuncType) (body : FuncBody) : FuncBody := Id.run do
   let nParams := ft.params.size
@@ -779,15 +794,8 @@ def packAndReorderLocals (ft : FuncType) (body : FuncBody) : FuncBody := Id.run 
       surviving := surviving.push (nParams + li, vt, cnt)
       typeTotals := typeTotals.insert vt (typeTotals.getD vt 0 + cnt)
 
-  -- Sort grouped by ValType (hottest ValType group first so hottest locals get indices < 128!),
-  -- then descending frequency within each ValType group, then original index for determinism.
-  let sorted := surviving.qsort fun a b =>
-    let ta := typeTotals.getD a.2.1 0
-    let tb := typeTotals.getD b.2.1 0
-    if a.2.1 != b.2.1 then
-      if ta != tb then ta > tb else a.2.1.toByte > b.2.1.toByte
-    else if a.2.2 != b.2.2 then a.2.2 > b.2.2
-    else a.1 < b.1
+  let needsFreqOrder := nParams + surviving.size > 128
+  let sorted := surviving.qsort (localSortLess needsFreqOrder typeTotals)
 
   let mut remap : Array Nat := Array.replicate flatLocals.size 0
   let mut changed := surviving.size != flatLocals.size || body.locals.size > typeTotals.size
@@ -815,10 +823,16 @@ def packAndReorderLocals (ft : FuncType) (body : FuncBody) : FuncBody := Id.run 
 -- Pass 5: Function Reordering by Direct Call Frequency (`reorder-functions`)
 -- ============================================================================
 
+/-- Pure 3-tier ULEB128 locality-preserving index partition:
+given `tierOf : Nat → UInt8` partitioning `{0..nDef-1}` into Tier 0 (`tier1`, in rank order),
+Tier 1 (filtered ascending from `0..nDef-1`), and Tier 2 (filtered ascending from `0..nDef-1`). -/
+def assembleThreeTierOrder (tier1 : List Nat) (nDef : Nat) (isTier1 isTier2 : Nat → Bool) : List Nat :=
+  tier1 ++ (List.range nDef).filter isTier1 ++ (List.range nDef).filter isTier2
+
 /--
-Pure bijection over defined function indices `{nImp .. nImp + nDef - 1}` sorting by descending
-direct call count (`call` / `return_call`), placing the hottest 128 functions at 1-byte ULEB128
-indices and the next 16k at 2-byte ULEB128 indices. Remaps all references and the `name` section.
+Pure bijection over defined function indices `{nImp .. nImp + nDef - 1}` placing the hottest
+`< 128` functions at 1-byte ULEB128 indices and preserving exact `wasm-ld` link order within
+Tier 2 (`128..16383`, 2-byte ULEB128) and Tier 3 (`>= 16384`, 3-byte ULEB128).
 -/
 def reorderFunctionsByFrequency (m : WasmModule) : WasmModule := Id.run do
   let nDef := m.codes.size
@@ -843,19 +857,39 @@ def reorderFunctionsByFrequency (m : WasmModule) : WasmModule := Id.run do
           let ci := f - nImp
           if ci < nDef then counts := counts.set! ci (counts[ci]! + 1)
 
-  -- Build `(oldDefIdx, callCount)` and sort descending by callCount (tie-break: original order)
+  -- 3-tier ULEB128 locality-preserving permutation:
+  --   Tier 1 (`0 <= nImp + newCi < 128`, 1-byte ULEB128): top `k1` hottest functions descending by count.
+  --   Tier 2 (`128 <= nImp + newCi < 16384`, 2-byte ULEB128): next `k2 - k1` hottest functions in ORIGINAL
+  --     `wasm-ld` link order (preserves 100% of 2-byte ULEB128 savings AND compilation-unit LZ77 locality!).
+  --   Tier 3 (`nImp + newCi >= 16384`, 3-byte ULEB128): remaining functions in ORIGINAL `wasm-ld` link order.
   let mut order : Array (Nat × Nat) := Array.mkEmpty nDef
   for ci in [:nDef] do
     order := order.push (ci, counts[ci]!)
   let sorted := order.qsort fun a b =>
     if a.2 != b.2 then a.2 > b.2 else a.1 < b.1
 
+  let tier1Cap := if nImp < 128 then 128 - nImp else 0
+  let tier2Cap := if nImp < 16384 then 16384 - nImp - tier1Cap else 0
+  let k1 := min nDef tier1Cap
+  let k2 := min nDef (tier1Cap + tier2Cap)
+
+  let mut tierOf : Array UInt8 := Array.replicate nDef 2
+  for r in [:k1] do
+    tierOf := tierOf.set! sorted[r]!.1 0
+  for r in [k1:k2] do
+    tierOf := tierOf.set! sorted[r]!.1 1
+
+  let tier1List := (sorted.extract 0 k1).toList.map (·.1)
+  let finalOrder := (assembleThreeTierOrder tier1List nDef
+    (fun ci => tierOf[ci]?.getD 2 == 1)
+    (fun ci => tierOf[ci]?.getD 2 == 2)).toArray
+
   let mut oldToNewDef : Array Nat := Array.replicate nDef 0
   let mut anyMoved := false
   let mut newFuncTypes : Array Nat := Array.mkEmpty nDef
   let mut newCodes : Array FuncBody := Array.mkEmpty nDef
   for newCi in [:nDef] do
-    let oldCi := sorted[newCi]!.1
+    let oldCi := finalOrder[newCi]!
     oldToNewDef := oldToNewDef.set! oldCi newCi
     if oldCi != newCi then anyMoved := true
     newFuncTypes := newFuncTypes.push m.funcTypes[oldCi]!

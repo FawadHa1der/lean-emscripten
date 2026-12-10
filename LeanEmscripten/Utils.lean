@@ -88,9 +88,29 @@ def replaceOrAppendSuffix (path newSuffix : String) : String :=
 def isUnsignedInt (s : String) : Bool :=
   !s.isEmpty && s.all Char.isDigit
 
-/-- Parse decimal or `0x`-prefixed hexadecimal signed integer. -/
+/-- Decode a single ASCII digit in `radix ∈ {2, 8, 10, 16}`. -/
+def parseRadixDigit? (radix : Nat) (c : Char) : Option Nat :=
+  let n := c.toNat
+  let d? : Option Nat :=
+    if '0'.toNat <= n && n <= '9'.toNat then some (n - '0'.toNat)
+    else if 'a'.toNat <= n && n <= 'f'.toNat then some (n - 'a'.toNat + 10)
+    else if 'A'.toNat <= n && n <= 'F'.toNat then some (n - 'A'.toNat + 10)
+    else none
+  match d? with
+  | some d => if d < radix then some d else none
+  | none => none
+
+/-- Parse a non-empty list of digits in `radix` (`2`, `8`, `10`, or `16`). -/
+def parseRadixNat? (radix : Nat) (cs : List Char) : Option Nat :=
+  if cs.isEmpty then none
+  else
+    cs.foldl (init := some 0) fun acc c =>
+      acc.bind fun v =>
+        (parseRadixDigit? radix c).map fun d => v * radix + d
+
+/-- Parse decimal, `0x`/`0X` hex, `0o`/`0O` octal, or `0b`/`0B` binary signed integer (ignoring `_` separators). -/
 def parseIntAuto (s : String) : Option Int :=
-  let t := strTrim s
+  let t := (strTrim s).replace "_" ""
   if t.isEmpty then none
   else
     let (neg, rest) : Bool × String :=
@@ -99,28 +119,44 @@ def parseIntAuto (s : String) : Option Int :=
       else (false, t)
     let natOpt : Option Nat :=
       if rest.startsWith "0x" || rest.startsWith "0X" then
-        let hex := strDrop rest 2
-        if hex.isEmpty then none
-        else
-          hex.toList.foldl (init := some 0) fun acc c =>
-            acc.bind fun v =>
-              let n := c.toNat
-              if '0'.toNat <= n && n <= '9'.toNat then some (v * 16 + (n - '0'.toNat))
-              else if 'a'.toNat <= n && n <= 'f'.toNat then some (v * 16 + (n - 'a'.toNat + 10))
-              else if 'A'.toNat <= n && n <= 'F'.toNat then some (v * 16 + (n - 'A'.toNat + 10))
-              else none
+        parseRadixNat? 16 (strDrop rest 2).toList
+      else if rest.startsWith "0o" || rest.startsWith "0O" then
+        parseRadixNat? 8 (strDrop rest 2).toList
+      else if rest.startsWith "0b" || rest.startsWith "0B" then
+        parseRadixNat? 2 (strDrop rest 2).toList
       else
-        rest.toNat?
+        parseRadixNat? 10 rest.toList
     natOpt.map fun n => if neg then -(n : Int) else (n : Int)
 
-/-- Parse a floating-point literal (e.g. `"0.2"`, `"1.5"`, `"-3.14"`, `"1e5"`). -/
+/-- Parse any valid JS/JSON floating-point literal (e.g. `"0.2"`, `".5"`, `"5."`, `"5.e2"`, `"-3.14"`, `"1e+5"`, `"1_000.5"`). -/
 def parseFloat? (s : String) : Option Float :=
-  let t := strTrim s
-  if t.isEmpty then none
+  let t0 := (strTrim s).replace "_" ""
+  if t0.isEmpty then none
   else
-    match Lean.Json.parse t with
-    | .ok (.num n) => some n.toFloat
-    | _ => none
+    let t1 := if t0.startsWith "+" then strDrop t0 1 else t0
+    if !t1.any Char.isDigit || t1.startsWith ".e" || t1.startsWith ".E" ||
+       t1.startsWith "-.e" || t1.startsWith "-.E" then none
+    else
+      let t2 :=
+        if t1.startsWith "." then "0" ++ t1
+        else if t1.startsWith "-." then "-0." ++ strDrop t1 2
+        else t1
+      let t3 := (t2.replace ".e" ".0e").replace ".E" ".0E"
+      let norm := if t3.endsWith "." then t3 ++ "0" else t3
+      match Lean.Json.parse norm with
+      | .ok (.num n) => some n.toFloat
+      | _ => none
+
+/-- Parse any valid ECMAScript numeric literal (`0x`, `0o`, `0b`, decimal, `.5`, `5.`, `1e+5`, `_`, BigInt `n`). -/
+def parseJsNumber? (raw : String) : Option Float :=
+  let clean := (if raw.endsWith "n" then strDropEnd raw 1 else raw).replace "_" ""
+  if clean.isEmpty then none
+  else
+    match parseIntAuto clean with
+    | some iv => some (Float.ofInt iv)
+    | none =>
+      if raw.endsWith "n" then none
+      else parseFloat? clean
 
 /-- Expand Emscripten byte-size suffixes (`B`, `KB`, `MB`, `GB`, `TB`, case-insensitive). -/
 def expandByteSizeSuffixes (value : String) : String :=

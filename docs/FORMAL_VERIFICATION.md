@@ -1,39 +1,40 @@
 # Formal Verification Architecture & Engineering Boundaries
 
-`lean-emscripten` includes **105 machine-checked public theorems** across 6 proof modules, compiled and verified automatically by the Lean 4 kernel (`v4.36.0`) on every `lake build`:
+`lean-emscripten` includes **129 machine-checked public theorems** across 7 proof modules, compiled and verified automatically by the Lean 4 kernel (`v4.36.0`) on every `lake build`:
 
 - **Zero `sorry` / `admit`**
 - **Zero compiler warnings**
 - **Zero `native_decide` / `bv_decide` / `Lean.ofReduceBool` / `Lean.trustCompiler`** — **standard Lean kernel axioms only** (`propext`, `Classical.choice`, `Quot.sound`)
-- **69 of the 105 theorems prove properties directly over production `lean-emscripten` functions** (not duplicated shadow models)
+- **93 of the 129 theorems prove properties directly over production `lean-emscripten` functions** (not duplicated shadow models)
 
 ---
 
-## Proof Suite Inventory (105 Public Theorems)
+## Proof Suite Inventory (129 Public Theorems)
 
 | Module | Public Theorems | Scope |
 |---|---|---|
 | [`LeanEmscripten/Proofs.lean`](../LeanEmscripten/Proofs.lean) | **36** | Core binary codecs (ULEB128, SLEB128, VLQ, Base64, MiniLZ4, Wasm header/custom-section framing, section/extern/valtype tag bijections), `alignMemory`, data-segment zero-trimming memory equivalence, Wasm peepholes & constant folding, integer comparison negation (with explicit IEEE-754 NaN exclusion for floats), low-memory offset folding, associative `i32.add` reassociation, zero-local elimination, stack-neutral local forwarding, duplicate-function merging, `ulebByteLen` frequency-reordering optimality, Asyncify state machine & $N$-frame unwind/rewind, JS constant folding & dead-branch/post-return soundness, `MEMORY64=2` bounds check, MetaDCE reachability monotonicity |
-| [`LeanEmscripten/Proofs/Encodings.lean`](../LeanEmscripten/Proofs/Encodings.lean) | **13** | Direct production `ByteArray` round-trips for `decodeUleb`/`encodeUleb` and `decodeSleb`/`encodeSleb` with arbitrary prefix/suffix slices; exact `ulebByteLen` & `slebByteLen` byte-length characterization; disjointness of non-negative SLEB128 first bytes from Wasm `BlockType` tags (`0x40`, `ValType`); direct production `decodeVlq`/`encodeVlq`, `Base64` alphabet bijection, and `Utils` alignment proofs |
+| [`LeanEmscripten/Proofs/Encodings.lean`](../LeanEmscripten/Proofs/Encodings.lean) | **15** | Direct production `ByteArray` round-trips for `decodeUleb`/`encodeUleb` and `decodeSleb`/`encodeSleb` with arbitrary prefix/suffix slices; exact `ulebByteLen` & `slebByteLen` byte-length characterization; disjointness of non-negative SLEB128 first bytes from Wasm `BlockType` tags (`0x40`, `ValType`); direct production `decodeVlq`/`encodeVlq`, `Base64` alphabet bijection, `Utils` alignment, and `parseRadixDigit?`/`parseRadixNat?` radix soundness proofs |
 | [`LeanEmscripten/Proofs/WasmBinary.lean`](../LeanEmscripten/Proofs/WasmBinary.lean) | **12** | Direct production binary parser↔encoder round-trips (`readByte`, `readBytes`, `readUleb`, `readSleb`, `readLE32`, `readLE64`, `readValType`/`pushValType` incl. WasmGC typed refs, `readLimits`/`pushLimits`, `readBlockType`/`pushBlockType`, single- & multi-memory `readMemArg`/`pushMemArg`, `readInstr`/`encodeInstr` across **44 instruction constructors** covering MVP, EH, tail calls, refs, all 6 WasmGC `0xfb`, all 11 bulk/table `0xfc`, all 5 SIMD128 `0xfd`, and `0xfe` atomics, plus `readString`/`pushString` exact UTF-8 byte framing) |
 | [`LeanEmscripten/Proofs/WasmPasses.lean`](../LeanEmscripten/Proofs/WasmPasses.lean) | **23** | Direct production Wasm optimization & finalization passes: `packLocalDecls` (4 theorems: exact local-sequence preservation, strict positive counts, adjacent distinctness, size bound `≤ vts.size`); `remapBlockType`/`remapInstrTypes` functor identity & composition laws; `dedupTypes` WasmGC & trivial-module preservation; `stripOptSections` semantic-section preservation, debug/metadata completeness & idempotence; `legalizeFuncType` zero-`i64` guarantee, exact arity expansion, identity on `i64`-free types & idempotence; `rewriteImportModules` functor laws & module-shape preservation; `instrStackArity` control-flow conservatism (`block`/`loop`/`if`/`else`/`end`/`br`/`br_if`/`br_table`/`return`/`unreachable`); `trimZeroDataSegments` non-data section preservation |
 | [`LeanEmscripten/Proofs/ConfigAndPorts.lean`](../LeanEmscripten/Proofs/ConfigAndPorts.lean) | **14** | Direct production `FeatureMatrix` proofs (`disable` overrides `enable`, `enable` override when not disabled, `WASM2JS` disables growable ArrayBuffers, 4-platform browser/Node version monotonicity, no dead features, `autoEnableFeatures` no-op); compile-time kernel audit of **all 29 official + contrib `Ports.allOfficialPorts`** (exact count 29, pairwise distinct names, non-empty name + `https://` URL + 128-char lowercase hex SHA-512 on every port, dependency closure, strict topological ordering, and **global transitive DAG acyclicity** `¬ PortTransDep a a`); direct `SystemLibs` ABI mutual exclusion (`mtSuffixAndFlags`, `ehSuffixAndFlags`, `sjljSuffixAndFlags`) |
 | [`LeanEmscripten/Proofs/JsAndCompiler.lean`](../LeanEmscripten/Proofs/JsAndCompiler.lean) | **7** | Direct production `Js.minInitChars`/`minLaterChars` validity & injectivity; `Js.shortIdent` identifier validity and **global collision-freedom** (`Js.shortIdent a = Js.shortIdent b → a = b` across all `Nat`); `Js.jsReservedNames` zero duplicates & complete 40-keyword ES6 coverage; `Wasm.shortIdent` validity & **global collision-freedom** (`Wasm.shortIdent a = Wasm.shortIdent b → a = b`); `ResponseFile.escapeResponseChars` universal POSIX double-quote round-trip & `escapeResponseArg` quoting/empty-arg invariants |
+| [`LeanEmscripten/Proofs/IssueFixes.lean`](../LeanEmscripten/Proofs/IssueFixes.lean) | **22** | Direct production regression-prevention theorems covering Issues #1–#7 and `Wasm2Js`: `defaultJsLibraryNames`/`resolveUserJsLibrary`/`calculateLibraries` browser safety (`libnodepath.js` excluded without `NODERAWFS=1`, included under `NODERAWFS=1`, `-lnodefs.js` strictly distinct from `libnodepath.js`), `expandTraditionalHtmlPlaceholders` fail-closed missing-`{{{ SCRIPT }}}`/missing-`shell.css` checks, `parseRadixNat?` universal invalid-digit rejection, `maybeDisableFilesystem` `umask`/`FS` preservation, all 6 fail-closed JS AST optimizer passes (`*Checked`), `wasmLdUndefSymbolFlags`/`demangleExportSyms` linker policy, `usableSystemLibrarySpecs`/`getUsableSystemLibraries` 39-library uniqueness + non-empty `libc_optz`/`libsockets`/`libsockets_proxy`/`libjsmath`/`libopenmp` + `libc`–`libsockets` disjointness, `getLlvmBackendFlags`/`getCflags` unconditional `-mllvm -disable-lsr`, `-fignore-exceptions`, zero `-mthread-model`, and non-PIC `-fvisibility=default` exclusion, `localSortLess` canonical frequency-independence, `assembleThreeTierOrder` bijection & link-order preservation, `checkInlineCalleeBody` EH/tail-call/self-recursion/CFG rejection, `wrapInlinedBodyOps` `return`-elimination & disjoint-local safety, `checkAssetsVersionDecision` fail-closed/override soundness, and `Wasm.emitLocalTeeStep` fresh-temporary non-aliasing |
 
 ---
 
 ## Running Verification & Axiom Audit
 
-Because all 6 proof modules are imported by [`LeanEmscripten.lean`](../LeanEmscripten.lean), every standard build checks every theorem automatically:
+Because all 7 proof modules are imported by [`LeanEmscripten.lean`](../LeanEmscripten.lean), every standard build checks every theorem automatically:
 
 ```bash
-# 1. Build entire toolchain + kernel-check all 105 theorems
+# 1. Build entire toolchain + kernel-check all 129 theorems
 lake build
 
 # 2. Verify zero sorry / native_decide / bv_decide in proof files
 rg '\bsorry\b|\badmit\b|native_decide|bv_decide|^axiom ' LeanEmscripten/Proofs.lean LeanEmscripten/Proofs/
 
-# 3. Run #print axioms audit across all 105 public theorems (must show ONLY propext / Classical.choice / Quot.sound)
+# 3. Run #print axioms audit across all 129 public theorems (must show ONLY propext / Classical.choice / Quot.sound)
 python3 - << 'EOF'
 import glob, re, subprocess
 files = ["LeanEmscripten/Proofs.lean"] + sorted(glob.glob("LeanEmscripten/Proofs/*.lean"))

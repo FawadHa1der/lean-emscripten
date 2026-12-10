@@ -61,3 +61,4 @@ import LeanEmscripten.Proofs.WasmBinary
 import LeanEmscripten.Proofs.WasmPasses
 import LeanEmscripten.Proofs.ConfigAndPorts
 import LeanEmscripten.Proofs.JsAndCompiler
+import LeanEmscripten.Proofs.IssueFixes

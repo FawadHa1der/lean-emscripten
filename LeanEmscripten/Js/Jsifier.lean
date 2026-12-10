@@ -666,13 +666,41 @@ def runJsify (s : SettingsManager) (srcDir : System.FilePath) : IO (String × Fo
     env.objSet addedLibObj sym (.bool true)
   env.define "addedLibraryItems" addedLibObj
 
+  -- Validate `EXPORTED_RUNTIME_METHODS` against valid runtime elements + loaded JS library symbols (src/modules.mjs:673-729)
+  let validRuntimeElements : Std.HashSet String := Id.run do
+    let mut set : Std.HashSet String := Std.HashSet.ofList [
+      "run", "out", "err", "callMain", "abort", "wasmExports", "wasmMemory", "wasmTable",
+      "HEAP8", "HEAPU8", "HEAP16", "HEAPU16", "HEAP32", "HEAPU32",
+      "HEAPF32", "HEAPF64", "HEAP64", "HEAPU64",
+      "HEAP_DATA_VIEW", "WasmSourceMap", "writeStackCookie", "checkStackCookie",
+      "getCompilerSetting", "prettyPrint", "addRunDependency", "removeRunDependency",
+      "stackSave", "stackRestore", "stackAlloc"
+    ]
+    for (sym, entry) in libMap.toList do
+      if sym.startsWith "$" && !entry.isInternal then
+        set := set.insert (strDrop sym 1)
+      else if !sym.startsWith "$" && !entry.isInternal then
+        set := set.insert sym
+    for sym in librarySymbols do
+      set := set.insert sym
+    for sym in extraExports do
+      set := set.insert sym
+    return set
+  for rtSym in s.getList "EXPORTED_RUNTIME_METHODS" do
+    let jsName := if rtSym.startsWith "$" then strDrop rtSym 1 else rtSym
+    let isKnown :=
+      validRuntimeElements.contains jsName ||
+      jsName.startsWith "dynCall_"
+    if !isKnown then
+      throw (IO.userError s!"undefined exported symbol: \"{rtSym}\" in EXPORTED_RUNTIME_METHODS")
+
   -- Register `exportJSSymbols()` helper used by `postamble.js` / `postamble_minimal.js`
   let emittedSet := Std.HashSet.ofList librarySymbols.toList
   let _ ← env.defineNative "exportJSSymbols" fun _ _ _ => do
     let mut lines : Array String := #[]
     for rtSym in s.getList "EXPORTED_RUNTIME_METHODS" do
       let jsName := if rtSym.startsWith "$" then strDrop rtSym 1 else rtSym
-      if emittedSet.contains jsName || isJsIdentifier jsName then
+      if emittedSet.contains jsName || validRuntimeElements.contains jsName || jsName.startsWith "dynCall_" || isJsIdentifier jsName then
         lines := lines.push s!"if (typeof {jsName} != 'undefined') Module['{jsName}'] = {jsName};"
     for expSym in extraExports do
       lines := lines.push s!"Module['{expSym}'] = {expSym};"

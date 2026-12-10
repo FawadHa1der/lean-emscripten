@@ -32,105 +32,96 @@ def mangleCSymbolName (f : String) : String :=
   let base := if f == "__main_argc_argv" then "main" else f
   if base.startsWith "$" then strDrop base 1 else "_" ++ base
 
-/-- Compute exact ordered list of JS library files to load (port of `src/modules.mjs:calculateLibraries`). -/
-def calculateLibraries (s : SettingsManager) (srcDir : System.FilePath) : Array System.FilePath := Id.run do
-  let sysLibDir := srcDir / "lib"
-  let mut libs : Array String := #[]
-
+/-- Compute the default Emscripten JS library filenames selected by `s` (before user `JS_LIBRARIES`). -/
+def defaultJsLibraryNames (s : SettingsManager) : Array String :=
   if s.getBool "BOOTSTRAPPING_STRUCT_INFO" then
-    libs := #["libbootstrap.js", "libstrings.js", "libint53.js"]
+    #["libbootstrap.js", "libstrings.js", "libint53.js"]
   else
-    libs := #[
-      "libint53.js", "libcore.js", "libsigs.js", "libccall.js",
-      "libaddfunction.js", "libgetvalue.js", "libmath.js", "libpath.js",
-      "libstrings.js", "libhtml5.js", "libstack_trace.js", "libwasi.js",
-      "libeventloop.js", "libpromise.js", "libsyscall_shared.js"
+    Array.flatten #[
+      #[
+        "libint53.js", "libcore.js", "libsigs.js", "libccall.js",
+        "libaddfunction.js", "libgetvalue.js", "libmath.js", "libpath.js",
+        "libstrings.js", "libhtml5.js", "libstack_trace.js", "libwasi.js",
+        "libeventloop.js", "libpromise.js", "libsyscall_shared.js"
+      ],
+      if s.getBool "LINK_AS_CXX" then
+        if s.getBool "DISABLE_EXCEPTION_THROWING" && !s.getBool "WASM_EXCEPTIONS" then
+          #["libexceptions_stub.js"]
+        else
+          #["libexceptions.js"]
+      else #[],
+      if !s.getBool "WASM_EXCEPTIONS" then #["libunwind.js"] else #[],
+      if !s.getBool "MINIMAL_RUNTIME" then #["libbrowser.js", "libwget.js"] else #[],
+      if !s.getBool "STANDALONE_WASM" then #["libtime.js"] else #[],
+      if s.getBool "SUPPORT_BASE64_EMBEDDING" || s.getBool "ENVIRONMENT_MAY_BE_SHELL" then #["libbase64.js"] else #[],
+      if s.getBool "AUTODEBUG" then #["libautodebug.js"] else #[],
+      if !s.getBool "WASMFS" then #["libsyscall.js"] else #[],
+      if s.getBool "MAIN_MODULE" then #["libdylink.js"] else #[],
+      if s.getBool "FILESYSTEM" then
+        #["libfs_shared.js"] ++
+          if s.getBool "WASMFS" then
+            #[
+              "libwasmfs.js", "libwasmfs_js_file.js", "libwasmfs_jsimpl.js",
+              "libwasmfs_fetch.js", "libwasmfs_node.js", "libwasmfs_opfs.js"
+            ]
+          else
+            #["libfs.js", "libmemfs.js", "libtty.js", "libpipefs.js", "libsockfs.js", "libepoll.js"] ++
+              (if s.getBool "NODERAWSOCKETS" then #["libsockfs_node.js"] else #[]) ++
+              (if s.getBool "NODERAWFS" then #["libnodefs.js", "libnoderawfs.js", "libnodepath.js"] else #[])
+      else #[],
+      if s.getBool "AUTO_JS_LIBRARIES" then
+        #[
+          "libwebgl.js", "libhtml5_webgl.js", "libopenal.js", "libglut.js",
+          "libxlib.js", "libegl.js", "libuuid.js", "libglew.js",
+          "libidbstore.js", "libasync.js"
+        ] ++ (if s.getInt "USE_SDL" != 2 then #["libsdl.js"] else #[])
+      else
+        (if s.getBool "ASYNCIFY" then #["libasync.js"] else #[]) ++
+          (if s.getInt "USE_SDL" == 1 then #["libsdl.js"] else #[]) ++
+          (if s.getInt "USE_SDL" == 2 then #["libegl.js", "libwebgl.js", "libhtml5_webgl.js"] else #[]),
+      if s.getBool "USE_GLFW" then #["libglfw.js"] else #[],
+      if s.getBool "LZ4" then #["liblz4.js"] else #[],
+      if s.getBool "SHARED_MEMORY" then #["libatomic.js"] else #[],
+      if s.getInt "MAX_WEBGL_VERSION" >= 2 then #["libwebgl.js", "libwebgl2.js"] else #[],
+      if s.getBool "GL_EXPLICIT_UNIFORM_LOCATION" || s.getBool "GL_EXPLICIT_UNIFORM_BINDING" then #["libc_preprocessor.js"] else #[],
+      if s.getBool "LEGACY_GL_EMULATION" then #["libglemu.js"] else #[],
+      if !s.getBool "STRICT" then #["liblegacy.js"] else #[],
+      if s.getBool "SUPPORT_BIG_ENDIAN" then #["liblittle_endian_heap.js"] else #[],
+      if s.getBool "PTHREADS" then #["libpthread.js"] else #["libpthread_stub.js"],
+      if s.getBool "WASM_WORKERS" || (s.getBool "SHARED_MEMORY" && !s.getBool "PTHREADS") then #["libwasm_worker.js"] else #[],
+      if s.getBool "AUDIO_WORKLET" then #["libwebaudio.js"] else #[],
+      if s.getBool "FETCH" then #["libfetch.js"] else #[],
+      if s.getBool "EMBIND" then #["libembind_shared.js", "libemval.js", "libembind.js"] else #[]
     ]
-    if s.getBool "LINK_AS_CXX" then
-      if s.getBool "DISABLE_EXCEPTION_THROWING" && !s.getBool "WASM_EXCEPTIONS" then
-        libs := libs.push "libexceptions_stub.js"
-      else
-        libs := libs.push "libexceptions.js"
-    if !s.getBool "WASM_EXCEPTIONS" then
-      libs := libs.push "libunwind.js"
-    if !s.getBool "MINIMAL_RUNTIME" then
-      libs := libs.push "libbrowser.js" |>.push "libwget.js"
-    if !s.getBool "STANDALONE_WASM" then
-      libs := libs.push "libtime.js"
-    if s.getBool "SUPPORT_BASE64_EMBEDDING" || s.getBool "ENVIRONMENT_MAY_BE_SHELL" then
-      libs := libs.push "libbase64.js"
-    if s.getBool "AUTODEBUG" then
-      libs := libs.push "libautodebug.js"
-    if !s.getBool "WASMFS" then
-      libs := libs.push "libsyscall.js"
-    if s.getBool "MAIN_MODULE" then
-      libs := libs.push "libdylink.js"
-    if s.getBool "FILESYSTEM" then
-      libs := libs.push "libfs_shared.js"
-      if s.getBool "WASMFS" then
-        libs := libs ++ #[
-          "libwasmfs.js", "libwasmfs_js_file.js", "libwasmfs_jsimpl.js",
-          "libwasmfs_fetch.js", "libwasmfs_node.js", "libwasmfs_opfs.js"
-        ]
-      else
-        libs := libs ++ #["libfs.js", "libmemfs.js", "libtty.js", "libpipefs.js", "libsockfs.js", "libepoll.js"]
-        if s.getBool "NODERAWSOCKETS" then libs := libs.push "libsockfs_node.js"
-        if s.getBool "NODERAWFS" then
-          libs := libs ++ #["libnodefs.js", "libnoderawfs.js", "libnodepath.js"]
-    if s.getBool "AUTO_JS_LIBRARIES" then
-      libs := libs ++ #[
-        "libwebgl.js", "libhtml5_webgl.js", "libopenal.js", "libglut.js",
-        "libxlib.js", "libegl.js", "libuuid.js", "libglew.js",
-        "libidbstore.js", "libasync.js"
-      ]
-      if s.getInt "USE_SDL" != 2 then libs := libs.push "libsdl.js"
-    else
-      if s.getBool "ASYNCIFY" then libs := libs.push "libasync.js"
-      if s.getInt "USE_SDL" == 1 then libs := libs.push "libsdl.js"
-      if s.getInt "USE_SDL" == 2 then libs := libs ++ #["libegl.js", "libwebgl.js", "libhtml5_webgl.js"]
-    if s.getBool "USE_GLFW" then libs := libs.push "libglfw.js"
-    if s.getBool "LZ4" then libs := libs.push "liblz4.js"
-    if s.getBool "SHARED_MEMORY" then libs := libs.push "libatomic.js"
-    if s.getInt "MAX_WEBGL_VERSION" >= 2 then
-      libs := libs.push "libwebgl.js" |>.push "libwebgl2.js"
-    if s.getBool "GL_EXPLICIT_UNIFORM_LOCATION" || s.getBool "GL_EXPLICIT_UNIFORM_BINDING" then
-      libs := libs.push "libc_preprocessor.js"
-    if s.getBool "LEGACY_GL_EMULATION" then libs := libs.push "libglemu.js"
-    if !s.getBool "STRICT" then libs := libs.push "liblegacy.js"
-    if s.getBool "SUPPORT_BIG_ENDIAN" then libs := libs.push "liblittle_endian_heap.js"
-    if s.getBool "PTHREADS" then libs := libs.push "libpthread.js"
-    else libs := libs.push "libpthread_stub.js"
-    if s.getBool "WASM_WORKERS" || (s.getBool "SHARED_MEMORY" && !s.getBool "PTHREADS") then
-      libs := libs.push "libwasm_worker.js"
-    if s.getBool "AUDIO_WORKLET" then libs := libs.push "libwebaudio.js"
-    if s.getBool "FETCH" then libs := libs.push "libfetch.js"
-    if s.getBool "EMBIND" then libs := libs ++ #["libembind_shared.js", "libemval.js", "libembind.js"]
 
-  let mut resolved : Array System.FilePath := libs.map fun (f : String) => sysLibDir / f
-  -- Append user/extra JS_LIBRARIES (supporting short system names like `-lnodefs.js`, `-lworkerfs.js`, `library_idbfs.js`)
-  let shortSysJsLibs : Std.HashSet String := Std.HashSet.ofList [
-    "nodefs.js", "noderawfs.js", "nodepath.js", "workerfs.js", "idbfs.js",
-    "proxyfs.js", "fetchfs.js", "opfs.js", "case_insensitive_fs.js",
-    "websocket.js", "webgl.js", "webgl2.js", "html5.js", "html5_webgl.js",
-    "openal.js", "sdl.js", "glfw.js", "glut.js", "xlib.js", "egl.js",
-    "glew.js", "uuid.js", "lz4.js", "idbstore.js", "fetch.js", "webaudio.js",
-    "webgpu.js", "glemu.js", "legacy.js", "pthread.js", "wasm_worker.js",
-    "embind.js", "emval.js", "async.js", "jspi.js", "browser.js", "wget.js"
-  ]
-  for userLib in s.getList "JS_LIBRARIES" do
-    let fp := System.FilePath.mk userLib
-    let full :=
-      if fp.isAbsolute then fp
-      else if !userLib.contains '/' then
-        if userLib.startsWith "library_" then sysLibDir / ("lib" ++ strDrop userLib 8)
-        else if userLib.startsWith "lib" then sysLibDir / userLib
-        else if shortSysJsLibs.contains userLib then sysLibDir / ("lib" ++ userLib)
-        else fp
-      else fp
-    resolved := resolved.push full
-    if pathBasename full.toString == "libnodefs.js" then
-      resolved := resolved.push (sysLibDir / "libnodepath.js")
-  return dedupPreserveOrder resolved
+/-- Short system JS library names recognized via `-l<name>` (mapped to `src/lib/lib<name>`). -/
+def shortSysJsLibNames : List String := [
+  "nodefs.js", "noderawfs.js", "nodepath.js", "workerfs.js", "idbfs.js",
+  "proxyfs.js", "fetchfs.js", "opfs.js", "case_insensitive_fs.js",
+  "websocket.js", "webgl.js", "webgl2.js", "html5.js", "html5_webgl.js",
+  "openal.js", "sdl.js", "glfw.js", "glut.js", "xlib.js", "egl.js",
+  "glew.js", "uuid.js", "lz4.js", "idbstore.js", "fetch.js", "webaudio.js",
+  "webgpu.js", "glemu.js", "legacy.js", "pthread.js", "wasm_worker.js",
+  "embind.js", "emval.js", "async.js", "jspi.js", "browser.js", "wget.js"
+]
+
+/-- Resolve a single user `JS_LIBRARIES` entry (`-lnodefs.js`, `library_idbfs.js`, or custom path). -/
+def resolveUserJsLibrary (sysLibDir : System.FilePath) (userLib : String) : System.FilePath :=
+  let fp := System.FilePath.mk userLib
+  if fp.isAbsolute then fp
+  else if !userLib.contains '/' then
+    if userLib.startsWith "library_" then sysLibDir / ("lib" ++ strDrop userLib 8)
+    else if userLib.startsWith "lib" then sysLibDir / userLib
+    else if shortSysJsLibNames.contains userLib then sysLibDir / ("lib" ++ userLib)
+    else fp
+  else fp
+
+/-- Compute exact ordered list of JS library files to load (port of `src/modules.mjs:calculateLibraries`). -/
+def calculateLibraries (s : SettingsManager) (srcDir : System.FilePath) : Array System.FilePath :=
+  let sysLibDir := srcDir / "lib"
+  let basePaths := (defaultJsLibraryNames s).map fun (f : String) => sysLibDir / f
+  let userPaths := (s.getList "JS_LIBRARIES").map (resolveUserJsLibrary sysLibDir)
+  dedupPreserveOrder (basePaths ++ userPaths)
 
 /-- Split a JS library property key like `foo__deps` into `("foo", some "deps")`. -/
 def splitDecorator (key : String) : String × Option String :=
@@ -273,15 +264,22 @@ def loadAllLibraries (env : JsScope) (cts : CompileTimeState)
       else
         let alt := cts.srcDir / "lib" / ("lib" ++ pathBasename libPath0.toString)
         if ← isRegularFile alt then pure alt else pure libPath0
-    if ← isRegularFile libPath then
-      try
-        let mut pre ← preprocessFile env cts.srcDir libPath
-        let base := pathBasename libPath.toString
-        if base == "libnodefs.js" then
-          -- QED64 upstream patch: split >2^31-1 transfers & never turn unmapped Node error into 0
-          if !strContainsSubstr pre "doChunkedIO" then
-            pre := pre.replace "return ERRNO_CODES[code];" "return ERRNO_CODES[code] ?? ERRNO_CODES['EIO'];"
-            pre := pre.replace "    mount(mount) {"
+    if !(← isRegularFile libPath) then
+      throw (IO.userError s!"JS library file not found: {libPath0}")
+    try
+      let mut pre ← preprocessFile env cts.srcDir libPath
+      let base := pathBasename libPath.toString
+      if base == "libnodefs.js" then
+        -- QED64 upstream patch: split >2^31-1 transfers & never turn unmapped Node error into 0
+        if !strContainsSubstr pre "doChunkedIO" then
+          let before := pre
+          let a1 := "return ERRNO_CODES[code];"
+          let a2 := "    mount(mount) {"
+          let a3 := "fs.readSync(stream.nfd, buffer, offset, length, position)"
+          let a4 := "fs.writeSync(stream.nfd, buffer, offset, length, position)"
+          if strContainsSubstr pre a1 && strContainsSubstr pre a2 && strContainsSubstr pre a3 && strContainsSubstr pre a4 then
+            pre := pre.replace a1 "return ERRNO_CODES[code] ?? ERRNO_CODES['EIO'];"
+            pre := pre.replace a2
               ("    MAX_IO_CHUNK: 1 << 30,\n" ++
                "    doChunkedIO(func, nfd, buffer, offset, length, position) {\n" ++
                "      if (length <= NODEFS.MAX_IO_CHUNK) {\n" ++
@@ -297,20 +295,25 @@ def loadAllLibraries (env : JsScope) (cts : CompileTimeState)
                "      return done;\n" ++
                "    },\n" ++
                "    mount(mount) {")
-            pre := pre.replace "fs.readSync(stream.nfd, buffer, offset, length, position)"
-              "NODEFS.doChunkedIO(fs.readSync, stream.nfd, buffer, offset, length, position)"
-            pre := pre.replace "fs.writeSync(stream.nfd, buffer, offset, length, position)"
-              "NODEFS.doChunkedIO(fs.writeSync, stream.nfd, buffer, offset, length, position)"
-        else if base == "libnoderawfs.js" then
-          if !strContainsSubstr pre "doChunkedIO" then
-            pre := pre.replace "throw new FS.ErrnoError(ERRNO_CODES[e.code]);"
-              "throw new FS.ErrnoError(ERRNO_CODES[e.code] ?? ERRNO_CODES['EIO']);"
-            pre := pre.replace "fs.readSync(stream.nfd, buffer, offset, length, position)"
-              "NODEFS.doChunkedIO(fs.readSync, stream.nfd, buffer, offset, length, position)"
-            pre := pre.replace "fs.writeSync(stream.nfd, buffer, offset, length, position)"
-              "NODEFS.doChunkedIO(fs.writeSync, stream.nfd, buffer, offset, length, position)"
-        else if base == "libpthread.js" then
-          -- QED64 Patch 0020: hold keepalive across checkMailbox callback so EXIT_RUNTIME=1 doesn't tear down on proxied work
+            pre := pre.replace a3 "NODEFS.doChunkedIO(fs.readSync, stream.nfd, buffer, offset, length, position)"
+            pre := pre.replace a4 "NODEFS.doChunkedIO(fs.writeSync, stream.nfd, buffer, offset, length, position)"
+          else
+            IO.eprintln s!"warning: built-in chunked-IO patch anchors did not match '{libPath}' (check Emscripten asset version)"
+          let _ := before
+      else if base == "libnoderawfs.js" then
+        if !strContainsSubstr pre "doChunkedIO" then
+          let a1 := "throw new FS.ErrnoError(ERRNO_CODES[e.code]);"
+          let a2 := "fs.readSync(stream.nfd, buffer, offset, length, position)"
+          let a3 := "fs.writeSync(stream.nfd, buffer, offset, length, position)"
+          if strContainsSubstr pre a1 && strContainsSubstr pre a2 && strContainsSubstr pre a3 then
+            pre := pre.replace a1 "throw new FS.ErrnoError(ERRNO_CODES[e.code] ?? ERRNO_CODES['EIO']);"
+            pre := pre.replace a2 "NODEFS.doChunkedIO(fs.readSync, stream.nfd, buffer, offset, length, position)"
+            pre := pre.replace a3 "NODEFS.doChunkedIO(fs.writeSync, stream.nfd, buffer, offset, length, position)"
+          else
+            IO.eprintln s!"warning: built-in chunked-IO patch anchors did not match '{libPath}' (check Emscripten asset version)"
+      else if base == "libpthread.js" then
+        -- QED64 Patch 0020: hold keepalive across checkMailbox callback so EXIT_RUNTIME=1 doesn't tear down on proxied work
+        if !strContainsSubstr pre "runtimeKeepalivePush" then
           let mbOld := "    var pthread_ptr = _pthread_self();\n    if (!pthread_ptr) return;\n    callUserCallback(() => {"
           let mbTail := "      __emscripten_check_mailbox();\n    });\n  },"
           if strContainsSubstr pre mbOld && strContainsSubstr pre mbTail then
@@ -318,10 +321,12 @@ def loadAllLibraries (env : JsScope) (cts : CompileTimeState)
               "    var pthread_ptr = _pthread_self();\n    if (!pthread_ptr) return;\n    {{{ runtimeKeepalivePush() }}}\n    callUserCallback(() => {"
             pre := pre.replace mbTail
               "      __emscripten_check_mailbox();\n    });\n    {{{ runtimeKeepalivePop() }}}\n  },"
-        let mac ← processMacros env cts.settings pre libPath.toString
-        let _ ← evalJsProgramStr env mac libPath.toString
-      catch _ =>
-        pure ()
+          else
+            IO.eprintln s!"warning: built-in checkMailbox keepalive patch anchors did not match '{libPath}' (check Emscripten asset version)"
+      let mac ← processMacros env cts.settings pre libPath.toString
+      let _ ← evalJsProgramStr env mac libPath.toString
+    catch e =>
+      throw (IO.userError s!"error loading JS library '{libPath}': {e}")
 
   -- Also pull any extraLibraryFuncs appended by libraries
   if let some (.arr aid) ← env.lookup? "extraLibraryFuncs" then

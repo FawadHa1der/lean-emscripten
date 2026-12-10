@@ -66,6 +66,7 @@ private def handleEarlyExit (cfg : Config) (cache : Cache) (s : SettingsManager)
     IO.eprintln "ports:INFO: cleared ports"
     return some 0
   if opts.check || rawArgs.contains "--check" then
+    cfg.checkEmscriptenAssetsVersion
     cache.checkSanity cfg true
     IO.println s!"lean-emscripten {emscriptenVersion}"
     IO.println s!"  LLVM_ROOT: {cfg.llvmRoot}"
@@ -143,7 +144,8 @@ def runEmcc (cfg0 : Config) (rawArgs : Array String) (isCxx : Bool := false) : I
   if let some rc ← handleEarlyExit cfg cache s opts expandedArgs isCxx then
     return rc
 
-  -- Run cache sanity check
+  -- Verify runtime assets version matches expected Emscripten version and run cache sanity check
+  cfg.checkEmscriptenAssetsVersion
   cache.checkSanity cfg
 
   -- Partition `parsed.newArgs` into: source inputs, linker inputs, clang compile flags, and linker flags

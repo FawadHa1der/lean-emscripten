@@ -1,0 +1,164 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-proofs-and-unit-tests:
+    name: Build, Kernel Proofs & Unit Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install elan & Lean toolchain
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/lean" --version
+
+      - name: Cache Lake build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            .lake/build
+          key: lake-${{ runner.os }}-${{ hashFiles('lean-toolchain', 'lakefile.toml', 'LeanEmscripten/**/*.lean', 'Tests/**/*.lean') }}
+          restore-keys: |
+            lake-${{ runner.os }}-${{ hashFiles('lean-toolchain', 'lakefile.toml') }}-
+
+      - name: Build lean-emscripten, proofs, and test binary
+        run: |
+          lake build lean-emscripten lean-emscripten-test
+
+      - name: Audit formal proofs (zero sorryAx, standard axioms only)
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, subprocess, sys
+
+          proof_files = [pathlib.Path("LeanEmscripten/Proofs.lean")] + sorted(pathlib.Path("LeanEmscripten/Proofs").glob("*.lean"))
+          theorems = []
+          for p in proof_files:
+              txt = p.read_text()
+              if re.search(r"^\s*axiom\b", txt, re.M):
+                  sys.exit(f"ERROR: custom 'axiom' declaration found in {p}")
+              for m in re.finditer(r"^(?:theorem|lemma)\s+([A-Za-z0-9_']+)", txt, re.M):
+                  theorems.append(f"LeanEmscripten.Proofs.{m.group(1)}")
+
+          imports = "import LeanEmscripten.Proofs\n" + "\n".join(
+              f"import LeanEmscripten.Proofs.{p.stem}"
+              for p in sorted(pathlib.Path("LeanEmscripten/Proofs").glob("*.lean"))
+          )
+          checks = "\n".join(f"#print axioms {t}" for t in theorems)
+          res = subprocess.run(["lake", "env", "lean", "--stdin"], input=imports + "\n" + checks + "\n", text=True, capture_output=True)
+          if res.returncode != 0:
+              sys.stderr.write(res.stdout + res.stderr)
+              sys.exit(res.returncode)
+          entries = []
+          for line in res.stdout.splitlines():
+              if line.startswith("'"):
+                  entries.append(line)
+              elif entries:
+                  entries[-1] += " " + line.strip()
+          allowed = {"propext", "Classical.choice", "Quot.sound"}
+          checked = 0
+          for entry in entries:
+              if "depends on axioms:" in entry:
+                  checked += 1
+                  m = re.search(r"depends on axioms:\s*\[([^\]]*)\]", entry)
+                  if not m:
+                      sys.exit(f"ERROR: unparsed axiom report: {entry}")
+                  used = {a.strip() for a in m.group(1).split(",") if a.strip()}
+                  bad = used - allowed
+                  if bad:
+                      sys.exit(f"ERROR: disallowed axioms {bad} in: {entry}")
+              elif "does not depend on any axioms" in entry:
+                  checked += 1
+          if checked != len(theorems):
+              sys.exit(f"ERROR: expected {len(theorems)} axiom reports, got {checked}")
+          print(f"Verified {checked} kernel theorems (0 sorryAx, 0 custom axioms, 0 Lean.ofReduceBool).")
+          PY
+
+      - name: Run Lean unit test suite
+        run: |
+          .lake/build/bin/lean-emscripten-test
+
+  e2e-and-upstream-core:
+    name: E2E & Emscripten 7.0.3 Core Suite
+    runs-on: ubuntu-24.04
+    needs: build-proofs-and-unit-tests
+    env:
+      EMSCRIPTEN_VERSION: "7.0.3"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install elan & Lean toolchain
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Restore Lake build cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            .lake/build
+          key: lake-${{ runner.os }}-${{ hashFiles('lean-toolchain', 'lakefile.toml', 'LeanEmscripten/**/*.lean', 'Tests/**/*.lean') }}
+          restore-keys: |
+            lake-${{ runner.os }}-${{ hashFiles('lean-toolchain', 'lakefile.toml') }}-
+
+      - name: Cache Emscripten ${{ env.EMSCRIPTEN_VERSION }} SDK
+        id: cache-emsdk
+        uses: actions/cache@v4
+        with:
+          path: ~/emsdk
+          key: emsdk-${{ runner.os }}-${{ env.EMSCRIPTEN_VERSION }}
+
+      - name: Install Emscripten ${{ env.EMSCRIPTEN_VERSION }} (LLVM + runtime assets)
+        if: steps.cache-emsdk.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 https://github.com/emscripten-core/emsdk.git "$HOME/emsdk"
+          "$HOME/emsdk/emsdk" install "${EMSCRIPTEN_VERSION}"
+          "$HOME/emsdk/emsdk" activate "${EMSCRIPTEN_VERSION}"
+
+      - name: Install wabt (wasm-validate)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq wabt
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build & install lean-emscripten wrappers
+        run: |
+          lake build lean-emscripten
+          bash scripts/install-bins.sh
+
+      - name: Run E2E verification suite
+        env:
+          EMSDK: /home/runner/emsdk
+          EMSCRIPTEN_ROOT: /home/runner/emsdk/upstream/emscripten
+          EM_LLVM_ROOT: /home/runner/emsdk/upstream/bin
+          EM_CACHE: /home/runner/emsdk/upstream/emscripten/cache
+        run: |
+          bash scripts/verify_e2e.sh
+
+      - name: Run upstream Emscripten core compatibility suite
+        env:
+          EMSDK: /home/runner/emsdk
+          EMSCRIPTEN_ROOT: /home/runner/emsdk/upstream/emscripten
+          EMSCRIPTEN_UPSTREAM_ROOT: /home/runner/emsdk/upstream/emscripten
+          EMSCRIPTEN_CORE_TESTS: /home/runner/emsdk/upstream/emscripten/test/core
+          EM_LLVM_ROOT: /home/runner/emsdk/upstream/bin
+          EM_CACHE: /home/runner/emsdk/upstream/emscripten/cache
+          UPSTREAM_CORE_JOBS: "4"
+        run: |
+          EMSDK_NODE="$(command -v node)" bash scripts/verify_upstream_core.sh

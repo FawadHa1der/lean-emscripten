@@ -241,8 +241,9 @@ structure JsHeap where
   objects  : Array (Array (String × JsVal)) := #[]
   sets     : Array (Array JsVal) := #[]
   maps     : Array (Array (JsVal × JsVal)) := #[]
-  closures : Array JsClosureData := #[]
-  scopes   : Array (Std.HashMap String JsVal × Option Nat) := #[({}, none)]
+  closures    : Array JsClosureData := #[]
+  scopes      : Array (Std.HashMap String JsVal × Option Nat) := #[({}, none)]
+  globalObjId : Option Nat := none
   deriving Inhabited
 
 /-- Lexical scope + arena handle into a `JsHeap` (strictly positive, zero self-recursion!). -/
@@ -358,13 +359,21 @@ def getArr (sc : JsScope) (id : Nat) : IO (Array JsVal) :=
 def setArr (sc : JsScope) (id : Nat) (xs : Array JsVal) : IO Unit :=
   sc.heapRef.modify fun h => if id < h.arrays.size then { h with arrays := h.arrays.set! id xs } else h
 
-def getObjPairs (sc : JsScope) (id : Nat) : IO (Array (String × JsVal)) :=
-  return (← sc.heapRef.get).objects.getD id #[]
+def getObjPairs (sc : JsScope) (id : Nat) : IO (Array (String × JsVal)) := do
+  let h ← sc.heapRef.get
+  if h.globalObjId == some id then
+    if let some (m, _) := h.scopes[0]? then
+      return m.toList.toArray
+  return h.objects.getD id #[]
 
 def objGet (sc : JsScope) (v : JsVal) (key : String) : IO JsVal := do
   match v with
   | .obj id =>
-    let pairs ← sc.getObjPairs id
+    let h ← sc.heapRef.get
+    if h.globalObjId == some id then
+      if let some (m, _) := h.scopes[0]? then
+        return m.getD key .undef
+    let pairs := h.objects.getD id #[]
     return (pairs.find? fun p => p.1 == key).map (·.2) |>.getD .undef
   | _ => return .undef
 
@@ -372,7 +381,12 @@ def objSet (sc : JsScope) (v : JsVal) (key : String) (val : JsVal) : IO Unit := 
   match v with
   | .obj id =>
     sc.heapRef.modify fun h =>
-      if id < h.objects.size then
+      if h.globalObjId == some id then
+        if 0 < h.scopes.size then
+          let (m, par) := h.scopes[0]!
+          { h with scopes := h.scopes.set! 0 (m.insert key val, par) }
+        else h
+      else if id < h.objects.size then
         let ps := h.objects[id]!
         let ps' := match ps.findIdx? (fun p => p.1 == key) with
           | some idx => ps.set! idx (key, val)
@@ -385,14 +399,24 @@ def objDelete (sc : JsScope) (v : JsVal) (key : String) : IO Unit := do
   match v with
   | .obj id =>
     sc.heapRef.modify fun h =>
-      if id < h.objects.size then
+      if h.globalObjId == some id then
+        if 0 < h.scopes.size then
+          let (m, par) := h.scopes[0]!
+          { h with scopes := h.scopes.set! 0 (m.erase key, par) }
+        else h
+      else if id < h.objects.size then
         { h with objects := h.objects.set! id (h.objects[id]!.filter fun p => p.1 != key) }
       else h
   | _ => pure ()
 
 def objHas (sc : JsScope) (v : JsVal) (key : String) : IO Bool := do
   match v with
-  | .obj id => return (← sc.getObjPairs id).any fun p => p.1 == key
+  | .obj id =>
+    let h ← sc.heapRef.get
+    if h.globalObjId == some id then
+      if let some (m, _) := h.scopes[0]? then
+        return m.contains key
+    return (h.objects.getD id #[]).any fun p => p.1 == key
   | _ => return false
 
 def getSet (sc : JsScope) (id : Nat) : IO (Array JsVal) :=
@@ -1472,6 +1496,11 @@ def installStdJsBuiltins (sc : JsScope) : IO Unit := do
       IO.eprintln (" ".intercalate parts.toList); return .undef)
   ]
   sc.define "console" consoleNs
+  let globalObj ← sc.mkObj #[]
+  if let .obj gid := globalObj then
+    sc.heapRef.modify fun h => { h with globalObjId := some gid }
+  sc.define "globalThis" globalObj
+  sc.define "global" globalObj
 
 /-- Evaluate a JavaScript expression string inside `sc`. -/
 def evalJsExprStr (sc : JsScope) (code : String) : IO JsVal := do

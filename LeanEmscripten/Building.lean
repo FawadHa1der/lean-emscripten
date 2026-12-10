@@ -72,6 +72,16 @@ def writeJsSymbolsStub (outPath : System.FilePath) (symInfo : Js.JsSymInfo) : IO
         lines := lines.push s!"{sym}: {depStr}"
   IO.FS.writeFile outPath ("\n".intercalate lines.toList ++ "\n")
 
+/-- Pure undefined-symbol flag selector for `wasm-ld` (`tools/building.py:180-181`):
+never emits `--allow-undefined`; uses `--import-undefined` only when `errorOnUndef = false`
+and `--unresolved-symbols=import-dynamic` is not already active. -/
+def wasmLdUndefSymbolFlags (errorOnUndef hasImportDynamic : Bool) : Array String :=
+  if !errorOnUndef && !hasImportDynamic then #["--import-undefined"] else #[]
+
+/-- Pure export selector for `__cxa_demangle`: gated strictly on `DEMANGLE_SUPPORT`. -/
+def demangleExportSyms (demangleSupport : Bool) : Array String :=
+  if demangleSupport then #["__cxa_demangle"] else #[]
+
 /--
 Compute full `wasm-ld` command-line flags for linking an executable or side module
 (complete port of `tools/building.py:lld_flags` & `link_lld`).
@@ -193,9 +203,13 @@ def buildWasmLdFlags (cfg : Config) (cache : Cache) (s : SettingsManager) (opts 
       let (fl', ex') := addExport reqExp false flags exported
       flags := fl'; exported := ex'
     -- Always export main / __main_argc_argv if defined!
-    for mainSym in #["main", "__main_argc_argv", "__original_main", "__errno_location", "malloc", "free", "setThrew", "fflush", "__cxa_demangle"] do
+    for mainSym in #["main", "__main_argc_argv", "__original_main", "__errno_location", "malloc", "free", "setThrew", "fflush"] do
       let (fl', ex') := addExport mainSym false flags exported
       flags := fl'; exported := ex'
+    if s.getBool "DEMANGLE_SUPPORT" then
+      for dmSym in demangleExportSyms true do
+        let (fl', ex') := addExport dmSym false flags exported
+        flags := fl'; exported := ex'
     if s.getBool "PTHREADS" then
       for ptSym in #["_emscripten_thread_init", "_emscripten_thread_exit", "_emscripten_thread_crashed",
                      "_emscripten_tls_init", "pthread_self", "__pthread_tsd_run_dtors",
@@ -253,10 +267,9 @@ def buildWasmLdFlags (cfg : Config) (cache : Cache) (s : SettingsManager) (opts 
   if !s.getBool "IMPORTED_MEMORY" && !s.getBool "SIDE_MODULE" then
     flags := flags.push "--export-memory"
 
-  -- Undefined symbols policy
-  if !s.getBool "ERROR_ON_UNDEFINED_SYMBOLS" || s.getBool "WARN_ON_UNDEFINED_SYMBOLS" then
-    if !flags.contains "--unresolved-symbols=import-dynamic" then
-      flags := flags.push "--allow-undefined"
+  -- Undefined symbols policy (matches upstream `tools/building.py:180-181`:
+  -- `--import-undefined` imports undefined functions while keeping undefined data a hard link error!)
+  flags := flags ++ wasmLdUndefSymbolFlags (s.getBool "ERROR_ON_UNDEFINED_SYMBOLS") (flags.contains "--unresolved-symbols=import-dynamic")
 
   -- Debug info stripping when -g0 (keep `name` section if `--emit-symbol-map` or `--profiling-funcs`!)
   let debugLv := s.getInt "DEBUG_LEVEL"
