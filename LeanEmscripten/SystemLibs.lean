@@ -767,7 +767,8 @@ def buildSystemLib (cfg : Config) (cache : Cache) (s : SettingsManager) (opts : 
     else
       let tmpDir ← IO.FS.createTempDir
       try
-        let mut objs : Array String := #[]
+        let mut jobs : Array SubprocJob := Array.mkEmpty sources.size
+        let mut objs : Array String := Array.mkEmpty sources.size
         let mut idx : Nat := 0
         for src in sources do
           let ext := getFileSuffix src.toString
@@ -792,14 +793,20 @@ def buildSystemLib (cfg : Config) (cache : Cache) (s : SettingsManager) (opts : 
             for w in warnings do
               IO.eprintln s!"{w} in {src}"
             if patched != rawTxt then
-              let patchedFile := tmpDir / "pthread_create_patched.c"
+              let patchedFile := tmpDir / s!"{stem}_{idx}_patched.c"
               IO.FS.writeFile patchedFile patched
               actualSrc := patchedFile
               if let some origDir := src.parent then
                 perFileFlags := #["-I" ++ origDir.toString]
           idx := idx + 1
-          checkCall cfg compiler (baseFlags ++ perFileFlags ++ #["-c", actualSrc.toString, "-o", objPath.toString]) none cleanBuildEnv
+          jobs := jobs.push {
+            cmd := compiler
+            args := baseFlags ++ perFileFlags ++ #["-c", actualSrc.toString, "-o", objPath.toString]
+            cwd := none
+            env := cleanBuildEnv
+          }
           objs := objs.push objPath.toString
+        runCommandsParallel cfg jobs (← getNumCores)
         -- Sort object files with `vmlock` first (matching upstream `objectfile_sort_key`!)
         let sortedObjs := objs.qsort fun a b =>
           let ka := if pathBasename a |>.startsWith "vmlock" then "AAA_" ++ a else a
