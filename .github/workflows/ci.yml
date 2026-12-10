@@ -60,16 +60,25 @@ jobs:
           if res.returncode != 0:
               sys.stderr.write(res.stdout + res.stderr)
               sys.exit(res.returncode)
+          entries = []
+          for line in res.stdout.splitlines():
+              if line.startswith("'"):
+                  entries.append(line)
+              elif entries:
+                  entries[-1] += " " + line.strip()
           allowed = {"propext", "Classical.choice", "Quot.sound"}
           checked = 0
-          for line in res.stdout.splitlines():
-              if "depends on axioms:" in line:
+          for entry in entries:
+              if "depends on axioms:" in entry:
                   checked += 1
-                  used = {a.strip() for a in line.split("[", 1)[1].rstrip("]").split(",") if a.strip()}
+                  m = re.search(r"depends on axioms:\s*\[([^\]]*)\]", entry)
+                  if not m:
+                      sys.exit(f"ERROR: unparsed axiom report: {entry}")
+                  used = {a.strip() for a in m.group(1).split(",") if a.strip()}
                   bad = used - allowed
                   if bad:
-                      sys.exit(f"ERROR: disallowed axioms {bad} in: {line}")
-              elif "does not depend on any axioms" in line:
+                      sys.exit(f"ERROR: disallowed axioms {bad} in: {entry}")
+              elif "does not depend on any axioms" in entry:
                   checked += 1
           if checked != len(theorems):
               sys.exit(f"ERROR: expected {len(theorems)} axiom reports, got {checked}")

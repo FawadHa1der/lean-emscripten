@@ -54,8 +54,8 @@ def sjljSuffixAndFlags (s : SettingsManager) : String × Array String :=
   else
     ("", #["-mllvm", "-enable-emscripten-sjlj"])
 
-/-- Build the exact resolved `SysLibSpec` table for all 39 concrete upstream Emscripten system libraries! -/
-def getUsableSystemLibraries (s : SettingsManager) : Std.HashMap String SysLibSpec := Id.run do
+/-- Build the ordered array of all 39 concrete upstream Emscripten system library specs. -/
+def usableSystemLibrarySpecs (s : SettingsManager) : Array SysLibSpec := Id.run do
   let (mtSuf, mtFlags) := mtSuffixAndFlags s
   let (ehSuf, ehFlags) := ehSuffixAndFlags s
   let (sjljSuf, sjljFlags) := sjljSuffixAndFlags s
@@ -575,8 +575,12 @@ def getUsableSystemLibraries (s : SettingsManager) : Std.HashMap String SysLibSp
       ] }
   ]
 
+  return specs
+
+/-- Build the exact resolved `SysLibSpec` table for all 39 concrete upstream Emscripten system libraries! -/
+def getUsableSystemLibraries (s : SettingsManager) : Std.HashMap String SysLibSpec := Id.run do
   let mut m : Std.HashMap String SysLibSpec := {}
-  for sp in specs do
+  for sp in usableSystemLibrarySpecs s do
     m := m.insert sp.name sp
   return m
 

@@ -302,6 +302,30 @@ def readEmscriptenAssetsVersion (emRoot : System.FilePath) : IO (Option String) 
   return if cleaned.isEmpty then none else some cleaned
 
 /--
+Pure version-verification policy for Emscripten runtime assets (`emscripten-version.txt`):
+- Exact match (`some expected`) succeeds with no warning (`.ok none`).
+- Missing (`none`) or mismatched (`some v`, `v ≠ expected`) fails closed (`.error`) when
+  `allowMismatch = false`, and succeeds with an explicit warning (`.ok (some msg)`) when
+  `allowMismatch = true`.
+-/
+def checkAssetsVersionDecision (emRoot : System.FilePath) (found : Option String)
+    (expected : String) (allowMismatch : Bool) : Except String (Option String) :=
+  match found with
+  | some ver =>
+    if ver == expected then
+      .ok none
+    else
+      let msg :=
+        s!"Emscripten runtime assets version mismatch at '{emRoot}': found '{ver}', " ++
+        s!"expected '{expected}' (set EMCC_IGNORE_VERSION_MISMATCH=1 to override)"
+      if allowMismatch then .ok (some msg) else .error msg
+  | none =>
+    let msg :=
+      s!"missing '{emRoot / "emscripten-version.txt"}': cannot verify Emscripten " ++
+      s!"'{expected}' runtime assets (set EMCC_IGNORE_VERSION_MISMATCH=1 to override)"
+    if allowMismatch then .ok (some msg) else .error msg
+
+/--
 Verify that the runtime assets at `cfg.emscriptenRoot` match the Emscripten version implemented
 by `lean-emscripten` (`emscriptenVersion`, e.g. `7.0.3`). Fails closed on missing or mismatched
 versions unless `EMCC_IGNORE_VERSION_MISMATCH=1` is set (in which case a warning is emitted).
@@ -309,24 +333,11 @@ versions unless `EMCC_IGNORE_VERSION_MISMATCH=1` is set (in which case a warning
 def Config.checkEmscriptenAssetsVersion (cfg : Config) : IO Unit := do
   let ignoreEnv := (← IO.getEnv "EMCC_IGNORE_VERSION_MISMATCH").getD ""
   let allowMismatch := ignoreEnv == "1" || ignoreEnv.toLower == "true"
-  match ← readEmscriptenAssetsVersion cfg.emscriptenRoot with
-  | some ver =>
-    if ver != emscriptenVersion then
-      let msg :=
-        s!"Emscripten runtime assets version mismatch at '{cfg.emscriptenRoot}': found '{ver}', " ++
-        s!"expected '{emscriptenVersion}' (set EMCC_IGNORE_VERSION_MISMATCH=1 to override)"
-      if allowMismatch then
-        IO.eprintln s!"emcc: warning: {msg}"
-      else
-        throw (IO.userError msg)
-  | none =>
-    let msg :=
-      s!"missing '{cfg.emscriptenRoot / "emscripten-version.txt"}': cannot verify Emscripten " ++
-      s!"'{emscriptenVersion}' runtime assets (set EMCC_IGNORE_VERSION_MISMATCH=1 to override)"
-    if allowMismatch then
-      IO.eprintln s!"emcc: warning: {msg}"
-    else
-      throw (IO.userError msg)
+  let found ← readEmscriptenAssetsVersion cfg.emscriptenRoot
+  match checkAssetsVersionDecision cfg.emscriptenRoot found emscriptenVersion allowMismatch with
+  | .ok none => pure ()
+  | .ok (some warnMsg) => IO.eprintln s!"emcc: warning: {warnMsg}"
+  | .error errMsg => throw (IO.userError errMsg)
 
 /-- Generate a starter `.emscripten` configuration file (for `--generate-config`). -/
 def Config.generateTemplate (cfg : Config) : String :=

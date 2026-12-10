@@ -24,6 +24,31 @@ def minifyHtml (html : String) : String := Id.run do
   return "\n".intercalate out.toList
 
 /--
+Pure placeholder substitution and fail-closed validation for traditional Emscripten HTML shells:
+- Fails closed (`.error`) if `{{{ SCRIPT }}}` is absent.
+- Expands `{{{ SCRIPT }}}` and `{{{ EXPORT_NAME }}}`.
+- If `{{{ SHELL_CSS }}}` is present, requires `cssOpt = some css` (fails closed on `none`).
+- If `{{{ SHELL_LOGO }}}` is present, expands `logoHtmlOpt.getD ""`.
+-/
+def expandTraditionalHtmlPlaceholders (html scriptTag exportName : String)
+    (cssOpt logoHtmlOpt : Option String) : Except String String :=
+  if !strContainsSubstr html "{{{ SCRIPT }}}" then
+    .error "HTML shell must contain {{{ SCRIPT }}}, see html/shell.html for an example"
+  else
+    let h1 := html.replace "{{{ SCRIPT }}}" scriptTag
+    let h2 := h1.replace "{{{ EXPORT_NAME }}}" exportName
+    let h3Res : Except String String :=
+      if strContainsSubstr h2 "{{{ SHELL_CSS }}}" then
+        match cssOpt with
+        | some css => .ok (h2.replace "{{{ SHELL_CSS }}}" css)
+        | none => .error "HTML shell CSS asset not found"
+      else .ok h2
+    h3Res.map fun h3 =>
+      if strContainsSubstr h3 "{{{ SHELL_LOGO }}}" then
+        h3.replace "{{{ SHELL_LOGO }}}" (logoHtmlOpt.getD "")
+      else h3
+
+/--
 Generate traditional HTML wrapper page using `--shell-file` or `EMSCRIPTEN_ROOT/html/shell.html`
 (mirrors `tools/link.py:generate_traditional_runtime_html`):
 1. Runs the shell file through the Emscripten JS preprocessor (`#if` / `#else` / `#endif` / `#include`).
@@ -43,9 +68,7 @@ def generateTraditionalHtml (emscriptenRoot : System.FilePath) (s : SettingsMana
   let cts ← Js.CompileTimeState.init srcDir s
   Js.hydrateSettingsIntoEnv env s
   Js.installParseTools env cts
-  let mut html ← Js.preprocessFile env srcDir shellPath
-  if !strContainsSubstr html "{{{ SCRIPT }}}" then
-    throw (IO.userError s!"HTML shell '{shellPath}' must contain \{\{\{ SCRIPT }}}, see html/shell.html for an example")
+  let preHtml ← Js.preprocessFile env srcDir shellPath
   let scriptTag ←
     if s.getBool "SINGLE_FILE" then
       let jsCode ← IO.FS.readFile jsTarget
@@ -55,23 +78,18 @@ def generateTraditionalHtml (emscriptenRoot : System.FilePath) (s : SettingsMana
       let jsName := pathBasename jsTarget.toString
       let tyAttr := if s.getBool "EXPORT_ES6" then " type=\"module\"" else ""
       pure s!"<script async{tyAttr} src=\"{jsName}\"></script>"
-  html := html.replace "{{{ SCRIPT }}}" scriptTag
-  html := html.replace "{{{ EXPORT_NAME }}}" (s.getStr "EXPORT_NAME")
-  if strContainsSubstr html "{{{ SHELL_CSS }}}" then
+  let cssOpt ← do
     let cssPath := emscriptenRoot / "html" / "shell.css"
-    if ← isRegularFile cssPath then
-      let css ← IO.FS.readFile cssPath
-      html := html.replace "{{{ SHELL_CSS }}}" css
-    else
-      throw (IO.userError s!"HTML shell CSS asset not found: {cssPath}")
-  if strContainsSubstr html "{{{ SHELL_LOGO }}}" then
+    if ← isRegularFile cssPath then some <$> IO.FS.readFile cssPath else pure none
+  let logoHtmlOpt ← do
     let logoPath := emscriptenRoot / "media" / "powered_by_logo_shell.png"
     if ← isRegularFile logoPath then
-      let logoBytes ← IO.FS.readBinFile logoPath
-      let logoB64 := Encoding.base64Encode logoBytes
-      html := html.replace "{{{ SHELL_LOGO }}}" s!"<img id=\"emscripten_logo\" src=\"data:image/png;base64,{logoB64}\">"
-    else
-      html := html.replace "{{{ SHELL_LOGO }}}" ""
+      let logoB64 := Encoding.base64Encode (← IO.FS.readBinFile logoPath)
+      pure (some s!"<img id=\"emscripten_logo\" src=\"data:image/png;base64,{logoB64}\">")
+    else pure none
+  let mut html ← match expandTraditionalHtmlPlaceholders preHtml scriptTag (s.getStr "EXPORT_NAME") cssOpt logoHtmlOpt with
+    | .ok h => pure h
+    | .error e => throw (IO.userError s!"{e} (shell: '{shellPath}')")
   if s.getBool "MINIFY_HTML" && (s.getInt "OPT_LEVEL" >= 1 || s.getInt "SHRINK_LEVEL" >= 1) then
     html := minifyHtml html
   IO.FS.writeFile targetHtml html

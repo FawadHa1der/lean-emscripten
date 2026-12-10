@@ -40,6 +40,14 @@ private structure W2JFrame where
   ttCatches     : Array W2JTryTableCatch := #[]
   deriving Inhabited
 
+/-- Pure `local.tee` emission step for `Wasm2Js`: materializes `v` into an immutable fresh temporary
+`t{tmpCounter}` before assigning `l{li} = t{tmpCounter}`, returning `(stmts, pushedExpr, nextCounter)`.
+Because `pushedExpr` is never the mutable local `l{li}`, subsequent `local.set`/`local.tee` cannot
+alias lazy stack expressions. -/
+def emitLocalTeeStep (li : Nat) (v : String) (tmpCounter : Nat) : Array String × String × Nat :=
+  let t := s!"t{tmpCounter}"
+  (#[s!"  var {t} = {v};", s!"  l{li} = {t};"], t, tmpCounter + 1)
+
 /--
 Compile a single WebAssembly function body into a JavaScript function body using a
 typed operand stack + structured control-flow label lowering (handles `block`, `loop`,
@@ -478,10 +486,10 @@ private def compileFuncToJs (m : WasmModule) (funcIdx : Nat) (body : FuncBody)
       lines := lines.push s!"  l{li} = {v};"
     | .localTee li =>
       let (v, s1) := pop1 stack
-      let (t, c') := nextTmp tmpCounter; tmpCounter := c'
-      lines := lines.push s!"  var {t} = {v};"
-      lines := lines.push s!"  l{li} = {t};"
-      stack := s1.push t
+      let (stmts, pushed, c') := emitLocalTeeStep li v tmpCounter
+      tmpCounter := c'
+      lines := lines ++ stmts
+      stack := s1.push pushed
     | .globalGet gi =>
       let gName := globalNames[gi]?.getD s!"g{gi}"
       let (t, c') := nextTmp tmpCounter; tmpCounter := c'

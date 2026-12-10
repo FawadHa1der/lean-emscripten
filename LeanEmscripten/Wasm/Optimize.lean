@@ -700,6 +700,73 @@ def eliminateUnusedLocals (ft : FuncType) (body : FuncBody) : FuncBody := Id.run
 
   return { body with locals := packed, instrs := newInstrs }
 
+/-- Pure single-instruction transition for verifying an inlineable callee body `(safe, hasCfg, depth)`. -/
+def inlineCalleeCheckStep (fIdx : Nat) (canUseCfg : Bool)
+    (st : Bool × Bool × Nat) (ins : Instr) : Bool × Bool × Nat :=
+  let (safe, hasCfg, depth) := st
+  if !safe then (false, hasCfg, depth)
+  else
+    match ins with
+    | .block _ | .loop _ | .«if» _ =>
+      if !canUseCfg then (false, hasCfg, depth)
+      else (true, true, depth + 1)
+    | .simple 0x05 => -- else
+      if !canUseCfg || depth == 0 then (false, hasCfg, depth)
+      else (true, true, depth)
+    | .simple 0x0b => -- nested end
+      if !canUseCfg || depth == 0 then (false, hasCfg, depth)
+      else (true, hasCfg, depth - 1)
+    | .br l | .brIf l | .brOnNull l | .brOnNonNull l =>
+      if !canUseCfg || l > depth then (false, hasCfg, depth)
+      else (true, true, depth)
+    | .brTable targets defT =>
+      if !canUseCfg || defT > depth || targets.any (· > depth) then (false, hasCfg, depth)
+      else (true, true, depth)
+    | .gcBrOnCast _ _ l _ _ =>
+      if !canUseCfg || l > depth then (false, hasCfg, depth)
+      else (true, true, depth)
+    | .simple 0x0f => -- return -> rewritten to `br depth` inside wrapper block
+      if !canUseCfg then (false, hasCfg, depth)
+      else (true, true, depth)
+    | .tryLegacy _ | .tryTable _ _ | .catchLegacy _
+    | .throw _ | .rethrow _ | .delegate _
+    | .simple 0x19 | .simple 0x0a -- catch_all, throw_ref
+    | .returnCall _ | .returnCallIndirect _ _ | .callRef _ | .returnCallRef _ =>
+      (false, hasCfg, depth)
+    | .call c =>
+      if c == fIdx then (false, hasCfg, depth) else (true, hasCfg, depth)
+    | _ => (true, hasCfg, depth)
+
+/-- Pure callee body eligibility verifier returning `(isSafe, hasCfg)`. -/
+def checkInlineCalleeBody (fIdx : Nat) (canUseCfg : Bool) (bodyOps : List Instr) : Bool × Bool :=
+  let (safe, hasCfg, depth) := bodyOps.foldl (inlineCalleeCheckStep fIdx canUseCfg) (true, false, 0)
+  (safe && depth == 0, hasCfg)
+
+/-- Pure single-instruction rewriter for an inlined callee body: shifts locals by `+ base` and
+rewrites `return` (`.simple 0x0f`) at nesting depth `d` to `.br d` targeting the wrapper block. -/
+def rewriteInlineInstr (base depth : Nat) (ins : Instr) : Instr × Nat :=
+  match ins with
+  | .block _ | .loop _ | .«if» _ => (ins, depth + 1)
+  | .simple 0x0b => (ins, depth - 1)
+  | .simple 0x0f => (.br depth, depth)
+  | .localGet l => (.localGet (l + base), depth)
+  | .localSet l => (.localSet (l + base), depth)
+  | .localTee l => (.localTee (l + base), depth)
+  | other => (other, depth)
+
+/-- Pure structural rewriter for an inlined callee's instruction list (`bodyOps`, excluding final `end`). -/
+def rewriteInlinedBodyOps (base : Nat) : Nat → List Instr → List Instr
+  | _, [] => []
+  | depth, ins :: rest =>
+    let (ins', depth') := rewriteInlineInstr base depth ins
+    ins' :: rewriteInlinedBodyOps base depth' rest
+
+/-- Wrap rewritten callee ops in `block wrapperBt ... end` when `hasCfg = true`. -/
+def wrapInlinedBodyOps (base : Nat) (hasCfg : Bool) (wrapperBt : BlockType) (bodyOps : List Instr) : List Instr :=
+  let inner := rewriteInlinedBodyOps base 0 bodyOps
+  if hasCfg then .block wrapperBt :: inner ++ [.simple 0x0b]
+  else inner
+
 /--
 Size-aware safe function inliner (`-O2`/`-O3`/`-Os`/`-Oz`):
 - Multi-caller functions are ONLY inlined when ultra-tiny and straight-line (`<= 4` instrs,
@@ -769,41 +836,8 @@ def inlineSmallFunctionsTracked (m : WasmModule) (maxSingleCallerInstrs : Nat :=
     if ft.results.size > 1 then continue
     if !ft.params.all isZeroable || !body.locals.all (fun ld => isZeroable ld.valType) then continue
     let canUseCfg := allowSingleCallerCfg && isSingleCaller
-    let mut safe := true
-    let mut hasCfg := false
-    let mut depth : Nat := 0
-    for k in [:bodyOps] do
-      let ins := body.instrs[k]!
-      match ins with
-      | .block _ | .loop _ | .«if» _ =>
-        if !canUseCfg then safe := false
-        else hasCfg := true; depth := depth + 1
-      | .simple 0x05 => -- else
-        if !canUseCfg || depth == 0 then safe := false
-        else hasCfg := true
-      | .simple 0x0b => -- nested end
-        if !canUseCfg || depth == 0 then safe := false
-        else depth := depth - 1
-      | .br l | .brIf l | .brOnNull l | .brOnNonNull l =>
-        if !canUseCfg || l > depth then safe := false
-        else hasCfg := true
-      | .brTable targets defT =>
-        if !canUseCfg || defT > depth || targets.any (· > depth) then safe := false
-        else hasCfg := true
-      | .gcBrOnCast _ _ l _ _ =>
-        if !canUseCfg || l > depth then safe := false
-        else hasCfg := true
-      | .simple 0x0f => -- return -> rewritten to `br depth` inside wrapper block
-        if !canUseCfg then safe := false
-        else hasCfg := true
-      | .tryLegacy _ | .tryTable _ _ | .catchLegacy _
-      | .throw _ | .rethrow _ | .delegate _
-      | .simple 0x19 | .simple 0x0a -- catch_all, throw_ref
-      | .returnCall _ | .returnCallIndirect _ _ | .callRef _ | .returnCallRef _ =>
-        safe := false
-      | .call c => if c == fIdx then safe := false
-      | _ => pure ()
-    if safe && depth == 0 then
+    let (isSafe, hasCfg) := checkInlineCalleeBody fIdx canUseCfg (body.instrs.extract 0 bodyOps).toList
+    if isSafe then
       inlineable := inlineable.insert fIdx (ft, body, hasCfg, numBodyLocals)
 
   if inlineable.isEmpty then return (m, {})
@@ -863,30 +897,13 @@ def inlineSmallFunctionsTracked (m : WasmModule) (maxSingleCallerInstrs : Nat :=
                 if loopDepth > 0 then
                   for (lIdx, lVt) in nonParamLocals do
                     out := out.push (zeroInstrFor lVt) |>.push (.localSet lIdx)
-                if hasCfg then
-                  let wrapperBt : BlockType :=
-                    match cft.results[0]? with
-                    | some vt => .valType vt
-                    | none => .empty
-                  out := out.push (.block wrapperBt)
-                let mut depth : Nat := 0
-                for k in [:cbody.instrs.size - 1] do
-                  let ciIns := cbody.instrs[k]!
-                  match ciIns with
-                  | .block _ | .loop _ | .«if» _ =>
-                    depth := depth + 1
-                    out := out.push ciIns
-                  | .simple 0x0b =>
-                    depth := depth - 1
-                    out := out.push ciIns
-                  | .simple 0x0f =>
-                    out := out.push (.br depth)
-                  | .localGet l => out := out.push (.localGet (l + base))
-                  | .localSet l => out := out.push (.localSet (l + base))
-                  | .localTee l => out := out.push (.localTee (l + base))
-                  | other => out := out.push other
-                if hasCfg then
-                  out := out.push (.simple 0x0b)
+                let wrapperBt : BlockType :=
+                  match cft.results[0]? with
+                  | some vt => .valType vt
+                  | none => .empty
+                let inlinedOps := wrapInlinedBodyOps base hasCfg wrapperBt (cbody.instrs.extract 0 (cbody.instrs.size - 1)).toList
+                for op in inlinedOps do
+                  out := out.push op
                 inlinedCount := inlinedCount + 1
                 continue
           out := out.push ins
