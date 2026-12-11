@@ -442,6 +442,7 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
   -- 1. Pure Lean Wasm optimization + instrumentation passes (replaces `wasm-opt`!)
   let needOpt := optLevel >= 1 || shrinkLevel >= 1 ||
     s.getBool "SAFE_HEAP" || s.getInt "ASYNCIFY" == 1 ||
+    s.getBool "ELASTIC_STACK" || s.getBool "WASM_TAIL_CALL" ||
     s.getInt "MEMORY64" == 2 || s.getBool "EMULATE_FUNCTION_POINTER_CASTS" ||
     (debugLevel == 0 && !hasSourceMap && !hasSepDwarf)
 
@@ -465,6 +466,18 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
       asyncifyIgnoreIndirect := s.getBool "ASYNCIFY_IGNORE_INDIRECT"
       asyncifyExportGlobals := s.getBool "MAIN_MODULE"
       memory64Lowering := s.getInt "MEMORY64" == 2
+      localColoring := s.getInt "WASM_LOCAL_COLORING" != 0
+      tailCallOpt := s.getBool "WASM_TAIL_CALL"
+      elasticStack := s.getBool "ELASTIC_STACK"
+      elasticStackConfig := {
+        segmentDepth := max 1 (s.getNat "ELASTIC_STACK_SEGMENT_DEPTH")
+        slabBytes := max 65536 (s.getNat "ELASTIC_STACK_SLAB_BYTES")
+        maxBytes := max 65536 (s.getNat "ELASTIC_STACK_MAX_BYTES")
+        onlyList := s.getList "ELASTIC_STACK_ONLY"
+        excludeList := s.getList "ELASTIC_STACK_EXCLUDE"
+        ignoreIndirect := s.getBool "ELASTIC_STACK_IGNORE_INDIRECT"
+        validate := s.getBool "ELASTIC_STACK_VALIDATE"
+      }
       minifyImports := false
       minifyExports := false
       minifyImportedModules := false

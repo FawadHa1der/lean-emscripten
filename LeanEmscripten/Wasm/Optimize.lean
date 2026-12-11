@@ -6,6 +6,9 @@ import LeanEmscripten.Wasm.Parser
 import LeanEmscripten.Wasm.Encoder
 import LeanEmscripten.Wasm.Asyncify
 import LeanEmscripten.Wasm.SizePasses
+import LeanEmscripten.Wasm.LocalColoring
+import LeanEmscripten.Wasm.TailCallOpt
+import LeanEmscripten.Wasm.ElasticStack
 
 namespace LeanEmscripten.Wasm
 
@@ -29,6 +32,10 @@ structure WasmOptOptions where
   asyncifyIgnoreIndirect  : Bool := false
   asyncifyExportGlobals   : Bool := false
   memory64Lowering        : Bool := false
+  localColoring           : Bool := true
+  tailCallOpt             : Bool := false
+  elasticStack            : Bool := false
+  elasticStackConfig      : ElasticStackConfig := {}
   minifyImports           : Bool := false
   minifyExports           : Bool := false
   minifyImportedModules   : Bool := false
@@ -1866,7 +1873,8 @@ def optimizeWasmModule (m : WasmModule) (opts : WasmOptOptions) : WasmModule × 
         let b3 := { b2 with instrs := optimizeInstrs b2.instrs useLowMem isMem64 }
         let b4 := stackForwardSingleUseLocals ar ft b3
         let b5 := convertBlocksToIf ar b4
-        packAndReorderLocals ft b5
+        let b6 := if opts.localColoring then colorFunctionLocals ft b5 else b5
+        packAndReorderLocals ft b6
 
     -- Primary single per-function optimization pass
     let nImp := mod.numImportedFuncs
@@ -1892,9 +1900,10 @@ def optimizeWasmModule (m : WasmModule) (opts : WasmOptOptions) : WasmModule × 
         if opts.asyncify then 28
         else if opts.shrinkLevel >= 1 then 200
         else 400
+      let maxCallerLocs := if opts.elasticStack then 96 else 128
       let mut anyInlined := false
       for _ in [:maxRounds] do
-        let (mInl, modifiedSet) := inlineSmallFunctionsTracked mod maxSingle allowCfg
+        let (mInl, modifiedSet) := inlineSmallFunctionsTracked mod maxSingle allowCfg 24 8000 maxCallerLocs
         if modifiedSet.isEmpty then break
         anyInlined := true
         mod := mInl
@@ -1915,6 +1924,15 @@ def optimizeWasmModule (m : WasmModule) (opts : WasmOptOptions) : WasmModule × 
     if deepOpt && !opts.asyncify then
       mod := dedupTypes mod true
       mod := reorderFunctionsByFrequency mod
+
+  -- Post-link tail-call promotion (`return_call` + safe `__stack_pointer` hoisting)
+  if opts.tailCallOpt && !opts.asyncify then
+    mod := applyTailCallOptPass mod true
+
+  -- Pure-Wasm Pthread-Safe Elastic Linear Stack (runs AFTER local coloring so spill frames are minimal,
+  -- and BEFORE `stripOptSections` so `name` section is available for `ELASTIC_STACK_ONLY`/`EXCLUDE`!)
+  if opts.elasticStack && !opts.asyncify then
+    mod := (applyElasticStackPass mod opts.elasticStackConfig).wasmModule
 
   if opts.zeroFilledMemory then
     mod := trimZeroDataSegments mod

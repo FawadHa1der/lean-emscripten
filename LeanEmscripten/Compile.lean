@@ -72,6 +72,7 @@ def getCflags (cfg : Config) (cache : Cache) (s : SettingsManager) (opts : EmccO
     else
       #["-femscripten-exceptions"],
     if s.getBool "INLINING_LIMIT" then #["-fno-inline-functions"] else #[],
+    if s.getBool "WASM_TAIL_CALL" && !userFlags.contains "-mtail-call" then #["-mtail-call"] else #[],
     -- Threading & Shared Memory (matching upstream `tools/compile.py:46-54`)
     if s.getBool "PTHREADS" then
       if !userFlags.contains "-pthread" then #["-pthread"] else #[]

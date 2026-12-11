@@ -801,6 +801,14 @@ def parseArguments (cfg : Config) (diag : DiagnosticsState) (fm : FeatureMatrix)
     if arg == "-m32" then
       st := st.setRaw "MEMORY64" (.int 0)
       i := i + 1; continue
+    if arg == "-mtail-call" then
+      st := st.setRaw "WASM_TAIL_CALL" (.bool true)
+      newArgs := newArgs.push arg
+      i := i + 1; continue
+    if arg == "-mno-tail-call" then
+      st := st.setRaw "WASM_TAIL_CALL" (.bool false)
+      newArgs := newArgs.push arg
+      i := i + 1; continue
     if arg == "-target" || arg == "--target" then
       let v ← consumeNext arg
       opts := { opts with target := v }

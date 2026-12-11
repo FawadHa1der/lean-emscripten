@@ -96,7 +96,8 @@ def memSizeSettings : Std.HashSet String :=
     "GLOBAL_BASE", "STACK_SIZE", "TOTAL_STACK", "INITIAL_HEAP", "INITIAL_MEMORY",
     "MEMORY_GROWTH_LINEAR_STEP", "MEMORY_GROWTH_GEOMETRIC_CAP",
     "GL_MAX_TEMP_BUFFER_SIZE", "MAXIMUM_MEMORY", "DEFAULT_PTHREAD_STACK_SIZE",
-    "ASYNCIFY_STACK_SIZE"
+    "ASYNCIFY_STACK_SIZE",
+    "ELASTIC_STACK_SLAB_BYTES", "ELASTIC_STACK_MAX_BYTES"
   ]
 
 /-- Port-related settings valid at compile time. -/
@@ -126,7 +127,7 @@ def compileTimeSettings : Std.HashSet String :=
     "WASM_LEGACY_EXCEPTIONS", "MAIN_MODULE", "SIDE_MODULE", "LINKABLE", "STRICT",
     "EMSCRIPTEN_TRACING", "PTHREADS", "USE_PTHREADS", "SHARED_MEMORY", "SUPPORT_LONGJMP",
     "WASM_OBJECT_FILES", "WASM_WORKERS", "EXCEPTION_CATCHING_ALLOWED", "WASM_EXCEPTIONS",
-    "OPT_LEVEL", "DEBUG_LEVEL"
+    "OPT_LEVEL", "DEBUG_LEVEL", "WASM_TAIL_CALL"
   ]
   Std.HashSet.ofList (core ++ portsSettings.toList)
 
@@ -136,7 +137,13 @@ def compileOnlySettings : Std.HashSet String :=
 
 /-- Internal settings excluded from JS compiler external JSON. -/
 def internalExcludedSettings : Std.HashSet String :=
-  Std.HashSet.ofList ["SIDE_MODULE_IMPORTS"]
+  Std.HashSet.ofList [
+    "SIDE_MODULE_IMPORTS",
+    "ELASTIC_STACK", "ELASTIC_STACK_SEGMENT_DEPTH", "ELASTIC_STACK_SLAB_BYTES",
+    "ELASTIC_STACK_MAX_BYTES", "ELASTIC_STACK_ONLY", "ELASTIC_STACK_EXCLUDE",
+    "ELASTIC_STACK_IGNORE_INDIRECT", "ELASTIC_STACK_VALIDATE",
+    "WASM_LOCAL_COLORING", "WASM_TAIL_CALL"
+  ]
 
 /-- Variable-type settings exempt from strict single-type checks. -/
 def variableTypeSettings : Std.HashSet String :=
@@ -458,6 +465,25 @@ def SettingsManager.load (emscriptenRoot : System.FilePath) : IO SettingsManager
 
   attrs := attrs.insert "EMSCRIPTEN_VERSION" (.str emscriptenVersion)
   types := types.insert "EMSCRIPTEN_VERSION" "str"
+
+  -- Register lean-emscripten native Wasm stack-safety & optimization extension settings
+  -- (kept outside upstream `publicKeys`/`internalKeys` counts so Emscripten 7.0.3 parity holds).
+  let extDefaults : Array (String × SettingValue) := #[
+    ("ELASTIC_STACK",                 .bool false),
+    ("ELASTIC_STACK_SEGMENT_DEPTH",   .int 128),
+    ("ELASTIC_STACK_SLAB_BYTES",      .int 1048576),
+    ("ELASTIC_STACK_MAX_BYTES",       .int 67108864),
+    ("ELASTIC_STACK_ONLY",            .list #[]),
+    ("ELASTIC_STACK_EXCLUDE",         .list #[]),
+    ("ELASTIC_STACK_IGNORE_INDIRECT", .bool false),
+    ("ELASTIC_STACK_VALIDATE",        .bool true),
+    ("WASM_LOCAL_COLORING",           .int 1),
+    ("WASM_TAIL_CALL",                .bool false)
+  ]
+  for (k, v) in extDefaults do
+    if !attrs.contains k then
+      attrs := attrs.insert k v
+      types := types.insert k v.typeTag
 
   let strictEnv := (← IO.getEnv "EMCC_STRICT").getD ""
   let mut mgr : SettingsManager := {
