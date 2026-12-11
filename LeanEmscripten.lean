@@ -65,6 +65,7 @@ import LeanEmscripten.Proofs.WasmPasses
 import LeanEmscripten.Proofs.LocalColoring
 import LeanEmscripten.Proofs.TailCallOpt
 import LeanEmscripten.Proofs.ElasticStack
+import LeanEmscripten.Proofs.Tier1Generic
 import LeanEmscripten.Proofs.ConfigAndPorts
 import LeanEmscripten.Proofs.JsAndCompiler
 import LeanEmscripten.Proofs.IssueFixes

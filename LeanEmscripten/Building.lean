@@ -271,12 +271,16 @@ def buildWasmLdFlags (cfg : Config) (cache : Cache) (s : SettingsManager) (opts 
   -- `--import-undefined` imports undefined functions while keeping undefined data a hard link error!)
   flags := flags ++ wasmLdUndefSymbolFlags (s.getBool "ERROR_ON_UNDEFINED_SYMBOLS") (flags.contains "--unresolved-symbols=import-dynamic")
 
-  -- Debug info stripping when -g0 (keep `name` section if `--emit-symbol-map` or `--profiling-funcs`!)
+  -- Debug info stripping when -g0 (keep `name` section if `--emit-symbol-map`, `--profiling-funcs`,
+  -- or a post-link pass needs function names; `stripOptSections` still strips it afterward when `-g0`!)
   let debugLv := s.getInt "DEBUG_LEVEL"
   let hasSourceMap := s.getBool "GENERATE_SOURCE_MAP"
   let sepDwarfRaw := s.getStr "SEPARATE_DWARF"
   let hasSepDwarf := !sepDwarfRaw.isEmpty && sepDwarfRaw != "0" && sepDwarfRaw != "false"
-  let keepNameSec := opts.emitSymbolMap || s.getBool "EMIT_NAME_SECTION"
+  let keepNameSec := opts.emitSymbolMap || s.getBool "EMIT_NAME_SECTION" ||
+    s.getBool "ERROR_ON_SIGNATURE_MISMATCH" ||
+    !(s.getList "WASM_NO_INLINE_FUNCS").isEmpty ||
+    s.getBool "ELASTIC_STACK"
   if debugLv == 0 && !hasSourceMap && !hasSepDwarf && !keepNameSec then
     flags := flags.push "--strip-debug"
 

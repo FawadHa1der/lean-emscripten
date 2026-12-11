@@ -393,8 +393,9 @@ def usableSystemLibrarySpecs (s : SettingsManager) : Array SysLibSpec := Id.run 
         (if strContainsSubstr mallocName "verbose" then #["-DEMMALLOC_VERBOSE"] else #[]) ++
         (if isDebug && (mallocName == "emmalloc" || mallocName.startsWith "emmalloc-") then #["-DEMMALLOC_DEBUG"] else #[]) ++
         mtFlags ++ dbgFlags },
-    -- 20. libmimalloc (exact upstream tools/system_libs.py:1881-1950)
-    { name := "libmimalloc", fileName := s!"libmimalloc{mtSuf}.a",
+    -- 20. libmimalloc (exact upstream tools/system_libs.py:1881-1950; distinct archive when MIMALLOC_NEW_THROWS=1)
+    { name := "libmimalloc",
+      fileName := s!"libmimalloc{mtSuf}{if s.getBool "MIMALLOC_NEW_THROWS" then "-newthrows" else ""}.a",
       forceObjectFiles := true,
       includes := #["system/lib/mimalloc/include", "system/lib/libc"],
       srcDirs := #[
@@ -730,6 +731,29 @@ def patchPthreadCreate (rawTxt : String) (pthreadImplTxt : Option String := none
       (afterBlock, w1)
 
 /--
+Pure helper for `-sMIMALLOC_NEW_THROWS=1` patching `mimalloc/src/alloc/alloc-override.c`.
+Upstream Emscripten compiles `mimalloc` as plain C, so `alloc-override.c`'s `#elif (defined(__GNUC__) || defined(__clang__))`
+block defines strong mangled C++ `operator new` symbols (`_Znwm`/`_Znam`/aligned) that call `mi_new` → `abort()` on OOM,
+shadowing `libc++abi`'s standard throwing `operator new` (`std::bad_alloc`).
+Disabling ONLY that C-mode C++ override block preserves every C allocator override (`malloc`, `calloc`, `realloc`, `free`,
+`posix_memalign`, `aligned_alloc`) while letting `libc++abi`'s `stdlib_new_delete.cpp` invoke `std::get_new_handler()` and
+throw `std::bad_alloc` on OOM.
+-/
+def patchMimallocAllocOverride (rawTxt : String) : String × Array String :=
+  let marker := "/* MIMALLOC_NEW_THROWS:"
+  if strContainsSubstr rawTxt marker then
+    (rawTxt, #[])
+  else
+    let anchor :=
+      "#elif (defined(__GNUC__) || defined(__clang__))\n  // ------------------------------------------------------\n  // Override by defining the mangled C++ names of the operators (as"
+    let replacement :=
+      "#elif 0 /* MIMALLOC_NEW_THROWS: defer C++ operator new/delete to libc++abi so OOM throws std::bad_alloc */\n  // ------------------------------------------------------\n  // Override by defining the mangled C++ names of the operators (as"
+    if strContainsSubstr rawTxt anchor then
+      (rawTxt.replace anchor replacement, #[])
+    else
+      (rawTxt, #["emcc: warning: MIMALLOC_NEW_THROWS patch anchor did not match"])
+
+/--
 Ensure a single `SysLibSpec` exists in `cache`, building it on-demand from `system/` C/C++
 sources with LLVM `clang`/`clang++` + `llvm-ar` if not already cached!
 -/
@@ -797,6 +821,22 @@ def buildSystemLib (cfg : Config) (cache : Cache) (s : SettingsManager) (opts : 
               IO.FS.writeFile patchedFile patched
               actualSrc := patchedFile
               if let some origDir := src.parent then
+                perFileFlags := #["-I" ++ origDir.toString]
+          else if spec.name == "libmimalloc" && s.getBool "MIMALLOC_NEW_THROWS" && pathBasename src.toString == "alloc.c" then
+            if let some origDir := src.parent then
+              let ovPath := origDir / "alloc-override.c"
+              let freePath := origDir / "free.c"
+              if (← isRegularFile ovPath) && (← isRegularFile freePath) then
+                let rawOv ← IO.FS.readFile ovPath
+                let (patchedOv, warnings) := patchMimallocAllocOverride rawOv
+                for w in warnings do
+                  IO.eprintln s!"{w} in {ovPath}"
+                let patchDir := tmpDir / s!"mimalloc_newthrows_{idx}"
+                IO.FS.createDirAll patchDir
+                IO.FS.writeFile (patchDir / "alloc.c") (← IO.FS.readFile src)
+                IO.FS.writeFile (patchDir / "alloc-override.c") patchedOv
+                IO.FS.writeFile (patchDir / "free.c") (← IO.FS.readFile freePath)
+                actualSrc := patchDir / "alloc.c"
                 perFileFlags := #["-I" ++ origDir.toString]
           idx := idx + 1
           jobs := jobs.push {
