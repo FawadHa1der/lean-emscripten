@@ -1,0 +1,331 @@
+import Std.Data.HashMap
+import Std.Data.HashSet
+import LeanEmscripten.Wasm.Types
+import LeanEmscripten.Wasm.SizePasses
+
+namespace LeanEmscripten.Wasm
+
+/-!
+# Post-Link WebAssembly Tail-Call Promotion & Safe Shadow-Stack Epilogue Hoisting
+(`LeanEmscripten.Wasm.TailCallOpt`)
+
+Eliminates unnecessary native call frames by promoting tail-position `call` and
+`call_indirect` instructions to WebAssembly `return_call` / `return_call_indirect`
+when `-mtail-call` / `-sWASM_TAIL_CALL=1` is enabled:
+
+1. **Direct & Indirect Tail-Call Promotion**:
+   Outside active `try` / `try_table` exception-handler bodies, any `call $g` or
+   `call_indirect $t $tbl` whose result signature matches the enclosing function's
+   result signature and whose control flow exits the function immediately (via
+   `return` or closing `end`s / `else` jumps to function end) is promoted to
+   `return_call $g` / `return_call_indirect $t $tbl`.
+2. **Safe Shadow-Stack (`__stack_pointer`) Epilogue Hoisting**:
+   When Clang/LLVM allocates a local shadow-stack frame in the function prologue
+   (`$sp = $__stack_pointer - K; $__stack_pointer = $sp`) and restores it right
+   after a tail-position call (`$__stack_pointer = $sp + K; return`), if `$sp`
+   provably never escapes the function (only used as direct load/store base
+   address and in the epilogue restore), we hoist the stack-pointer restore
+   immediately before the call (after all call arguments are evaluated onto the
+   operand stack) and promote the call to `return_call` / `return_call_indirect`.
+   This achieves O(1) native stack AND O(1) linear shadow stack!
+
+Mechanically verified in `LeanEmscripten/Proofs/TailCallOpt.lean`.
+-/
+
+/-- Control-flow frame kind tracked during tail-call analysis. -/
+private structure TailCtrlFrame where
+  kind    : UInt8 -- 0=func, 1=block, 2=loop, 3=if, 4=tryBody, 5=tryCatch, 6=tryTableBody
+  openIdx : Nat
+  endIdx  : Nat
+  deriving Inhabited
+
+/-- Recognized LLVM shadow-stack frame prologue `(spGlobal, spLocal, frameSize, is64)`. -/
+structure ShadowSpFrame where
+  spGlobal  : Nat
+  spLocal   : Nat
+  frameSize : Int
+  is64      : Bool
+  prologueEnd : Nat -- instruction index immediately after prologue
+  deriving BEq, Repr, Inhabited
+
+/-- Check if `op` is a Wasm linear-memory load (`0x28..0x35`). -/
+@[inline] def isMemLoadOp (op : UInt8) : Bool :=
+  0x28 <= op && op <= 0x35
+
+/-- Check if `op` is a Wasm linear-memory store (`0x36..0x3e`). -/
+@[inline] def isMemStoreOp (op : UInt8) : Bool :=
+  0x36 <= op && op <= 0x3e
+
+/-- Check if an instruction is a pure 0-pop/1-push value producer that does not read `spLocal` or `spGlobal`. -/
+def isPureNonSpVal (spLocal spGlobal : Nat) : Instr → Bool
+  | .i32Const _ | .i64Const _ | .f32Const _ | .f64Const _ => true
+  | .localGet x => x != spLocal
+  | .globalGet g => g != spGlobal
+  | _ => false
+
+/-- Match the exact epilogue shadow-stack restore sequence `[localGet sp, const K, add, globalSet spGlobal]` at index `i`. -/
+def matchSpRestoreAt (instrs : Array Instr) (sf : ShadowSpFrame) (i : Nat) : Bool :=
+  if i + 3 >= instrs.size then false
+  else
+    let ok0 := match instrs[i]! with | .localGet x => x == sf.spLocal | _ => false
+    let ok1 := match instrs[i + 1]! with
+      | .i64Const c => sf.is64 && c == sf.frameSize
+      | .i32Const c => !sf.is64 && c == sf.frameSize
+      | _ => false
+    let ok2 := match instrs[i + 2]! with
+      | .simple op => (sf.is64 && op == 0x7c) || (!sf.is64 && op == 0x6a) -- i64.add / i32.add
+      | _ => false
+    let ok3 := match instrs[i + 3]! with | .globalSet g => g == sf.spGlobal | _ => false
+    ok0 && ok1 && ok2 && ok3
+
+/-- Emit the 4-instruction shadow-stack restore `[localGet sp, const K, add, globalSet spGlobal]`. -/
+def emitSpRestore (sf : ShadowSpFrame) : Array Instr :=
+  let cIns : Instr := if sf.is64 then .i64Const sf.frameSize else .i32Const sf.frameSize
+  let addIns : Instr := if sf.is64 then .simple 0x7c else .simple 0x6a
+  #[.localGet sf.spLocal, cIns, addIns, .globalSet sf.spGlobal]
+
+/--
+Detect an LLVM/Emscripten shadow-stack prologue at the beginning of `instrs` and verify
+that `spLocal` is immutable after the prologue and NEVER escapes the function.
+-/
+def detectNonEscapingShadowSp (instrs : Array Instr) : Option ShadowSpFrame := Id.run do
+  -- Pattern 1 (5 instrs): global.get g; const K; sub; local.tee sp; global.set g
+  -- Pattern 2 (6 instrs): global.get g; const K; sub; local.set sp; local.get sp; global.set g
+  let sfOpt : Option ShadowSpFrame :=
+    if instrs.size >= 5 then
+      match instrs[0]!, instrs[1]!, instrs[2]!, instrs[3]!, instrs[4]! with
+      | .globalGet g, .i64Const k, .simple 0x7d, .localTee sp, .globalSet g2 =>
+        if g == g2 && k > 0 then some { spGlobal := g, spLocal := sp, frameSize := k, is64 := true, prologueEnd := 5 }
+        else none
+      | .globalGet g, .i32Const k, .simple 0x6b, .localTee sp, .globalSet g2 =>
+        if g == g2 && k > 0 then some { spGlobal := g, spLocal := sp, frameSize := k, is64 := false, prologueEnd := 5 }
+        else none
+      | .globalGet g, .i64Const k, .simple 0x7d, .localSet sp, .localGet sp2 =>
+        if instrs.size >= 6 && sp == sp2 && k > 0 then
+          match instrs[5]! with
+          | .globalSet g2 =>
+            if g == g2 then some { spGlobal := g, spLocal := sp, frameSize := k, is64 := true, prologueEnd := 6 }
+            else none
+          | _ => none
+        else none
+      | .globalGet g, .i32Const k, .simple 0x6b, .localSet sp, .localGet sp2 =>
+        if instrs.size >= 6 && sp == sp2 && k > 0 then
+          match instrs[5]! with
+          | .globalSet g2 =>
+            if g == g2 then some { spGlobal := g, spLocal := sp, frameSize := k, is64 := false, prologueEnd := 6 }
+            else none
+          | _ => none
+        else none
+      | _, _, _, _, _ => none
+    else none
+
+  let some sf := sfOpt | return none
+
+  -- Verify after `sf.prologueEnd`:
+  -- 1. `sf.spLocal` is NEVER written again (`localSet`/`localTee`).
+  -- 2. `sf.spGlobal` is ONLY written as part of an exact `matchSpRestoreAt` sequence.
+  -- 3. Every `localGet sf.spLocal` is ONLY used in:
+  --    (a) immediate load: `localGet sp; memOp load`
+  --    (b) simple scalar store: `localGet sp; <pureNonSpVal>; memOp store`
+  --    (c) exact epilogue restore: `matchSpRestoreAt`
+  let mut i := sf.prologueEnd
+  while i < instrs.size do
+    match instrs[i]! with
+    | .localSet x | .localTee x =>
+      if x == sf.spLocal then return none
+      i := i + 1
+    | .globalSet g =>
+      if g == sf.spGlobal then return none -- not part of a skipped `matchSpRestoreAt`!
+      i := i + 1
+    | .globalGet g =>
+      if g == sf.spGlobal then return none -- conservative: no other reads of `__stack_pointer`
+      i := i + 1
+    | .localGet x =>
+      if x == sf.spLocal then
+        if matchSpRestoreAt instrs sf i then
+          i := i + 4
+        else if i + 1 < instrs.size then
+          match instrs[i + 1]! with
+          | .memOp op _ =>
+            if isMemLoadOp op then i := i + 2
+            else return none
+          | vIns =>
+            if isPureNonSpVal sf.spLocal sf.spGlobal vIns && i + 2 < instrs.size then
+              match instrs[i + 2]! with
+              | .memOp op _ =>
+                if isMemStoreOp op then i := i + 3
+                else return none
+              | _ => return none
+            else return none
+        else return none
+      else
+        i := i + 1
+    | _ => i := i + 1
+
+  return some sf
+
+/-- Check whether `afterIdx` flows immediately to function return with no intervening work. -/
+private def flowsToFuncReturn (instrs : Array Instr) (_matchEnd : Array Nat)
+    (initStack : Array TailCtrlFrame) (afterIdx : Nat) : Bool := Id.run do
+  let mut stack := initStack
+  let mut p := afterIdx
+  let mut steps : Nat := 0
+  while p < instrs.size && steps < instrs.size + 4 do
+    steps := steps + 1
+    match instrs[p]! with
+    | .simple 0x01 => p := p + 1 -- nop
+    | .simple 0x0f => return true -- return
+    | .simple 0x05 => -- else: jump past the matching `if`'s `end`
+      let some top := stack.back? | return false
+      if top.kind != 3 then return false
+      stack := stack.pop
+      p := top.endIdx + 1
+      if stack.isEmpty then return true
+    | .catchLegacy _ | .simple 0x19 => -- end of try body / catch arm -> jump past try's `end`
+      let some top := stack.back? | return false
+      if top.kind != 4 && top.kind != 5 then return false
+      stack := stack.pop
+      p := top.endIdx + 1
+      if stack.isEmpty then return true
+    | .simple 0x0b => -- end
+      if stack.isEmpty then return true
+      stack := stack.pop
+      p := p + 1
+      if stack.isEmpty then return true
+    | _ => return false
+  return stack.isEmpty
+
+/-- Promote eligible tail calls (and safe shadow-stack epilogue tail calls) in one function body. -/
+def promoteTailCallsInBody (m : WasmModule) (ft : FuncType) (body : FuncBody)
+    (hoistShadowSp : Bool := true) : FuncBody × Nat := Id.run do
+  let instrs := body.instrs
+  if instrs.isEmpty then return (body, 0)
+  let matchEnd := buildMatchEnd instrs
+  let sf? := if hoistShadowSp then detectNonEscapingShadowSp instrs else none
+
+  let mut stack : Array TailCtrlFrame := #[{ kind := 0, openIdx := 0, endIdx := instrs.size - 1 }]
+  let mut out : Array Instr := Array.mkEmpty instrs.size
+  let mut promoted : Nat := 0
+  let mut i : Nat := 0
+
+  let inActiveTry (st : Array TailCtrlFrame) : Bool :=
+    st.any fun f => f.kind == 4 || f.kind == 6
+
+  while i < instrs.size do
+    let ins := instrs[i]!
+    match ins with
+    | .block _ =>
+      stack := stack.push { kind := 1, openIdx := i, endIdx := matchEnd[i]! }
+      out := out.push ins; i := i + 1
+    | .loop _ =>
+      stack := stack.push { kind := 2, openIdx := i, endIdx := matchEnd[i]! }
+      out := out.push ins; i := i + 1
+    | .«if» _ =>
+      stack := stack.push { kind := 3, openIdx := i, endIdx := matchEnd[i]! }
+      out := out.push ins; i := i + 1
+    | .tryLegacy _ =>
+      stack := stack.push { kind := 4, openIdx := i, endIdx := matchEnd[i]! }
+      out := out.push ins; i := i + 1
+    | .catchLegacy _ | .simple 0x19 =>
+      if h : stack.size > 0 then
+        let top := stack[stack.size - 1]
+        stack := stack.set! (stack.size - 1) { top with kind := 5 }
+      out := out.push ins; i := i + 1
+    | .tryTable _ _ =>
+      stack := stack.push { kind := 6, openIdx := i, endIdx := matchEnd[i]! }
+      out := out.push ins; i := i + 1
+    | .delegate _ | .simple 0x0b =>
+      if !stack.isEmpty then stack := stack.pop
+      out := out.push ins; i := i + 1
+    | .call callee =>
+      let sigMatches := (m.getFunctionType? callee).map (·.results) == some ft.results
+      if !inActiveTry stack && sigMatches then
+        -- Case A: Direct tail position
+        if flowsToFuncReturn instrs matchEnd stack (i + 1) then
+          out := out.push (.returnCall callee)
+          promoted := promoted + 1
+          i := i + 1
+          -- Consume immediately following `return` if present (avoid dead `return` after `return_call`)
+          if i < instrs.size then
+            if let .simple 0x0f := instrs[i]! then i := i + 1
+          continue
+        -- Case B: Safe non-escaping shadow-stack restore right after call
+        if let some sf := sf? then
+          -- Pattern B1 (void return): call $callee; [sp restore (4 instrs)]; return/end
+          if ft.results.isEmpty && matchSpRestoreAt instrs sf (i + 1) &&
+             flowsToFuncReturn instrs matchEnd stack (i + 5) then
+            out := out ++ emitSpRestore sf
+            out := out.push (.returnCall callee)
+            promoted := promoted + 1
+            i := i + 5
+            if i < instrs.size then
+              if let .simple 0x0f := instrs[i]! then i := i + 1
+            continue
+          -- Pattern B2 (single-value return): call $callee; local.set $r; [sp restore (4 instrs)]; local.get $r; return/end
+          if ft.results.size == 1 && i + 6 < instrs.size then
+            match instrs[i + 1]!, instrs[i + 6]! with
+            | .localSet r1, .localGet r2 =>
+              if r1 == r2 && r1 != sf.spLocal && matchSpRestoreAt instrs sf (i + 2) &&
+                 flowsToFuncReturn instrs matchEnd stack (i + 7) then
+                out := out ++ emitSpRestore sf
+                out := out.push (.returnCall callee)
+                promoted := promoted + 1
+                i := i + 7
+                if i < instrs.size then
+                  if let .simple 0x0f := instrs[i]! then i := i + 1
+                continue
+            | _, _ => pure ()
+      out := out.push ins; i := i + 1
+
+    | .callIndirect tidx tblIdx =>
+      let sigMatches := (m.types[tidx]?).map (·.results) == some ft.results
+      if !inActiveTry stack && sigMatches then
+        if flowsToFuncReturn instrs matchEnd stack (i + 1) then
+          out := out.push (.returnCallIndirect tidx tblIdx)
+          promoted := promoted + 1
+          i := i + 1
+          if i < instrs.size then
+            if let .simple 0x0f := instrs[i]! then i := i + 1
+          continue
+        if let some sf := sf? then
+          if ft.results.isEmpty && matchSpRestoreAt instrs sf (i + 1) &&
+             flowsToFuncReturn instrs matchEnd stack (i + 5) then
+            out := out ++ emitSpRestore sf
+            out := out.push (.returnCallIndirect tidx tblIdx)
+            promoted := promoted + 1
+            i := i + 5
+            if i < instrs.size then
+              if let .simple 0x0f := instrs[i]! then i := i + 1
+            continue
+          if ft.results.size == 1 && i + 6 < instrs.size then
+            match instrs[i + 1]!, instrs[i + 6]! with
+            | .localSet r1, .localGet r2 =>
+              if r1 == r2 && r1 != sf.spLocal && matchSpRestoreAt instrs sf (i + 2) &&
+                 flowsToFuncReturn instrs matchEnd stack (i + 7) then
+                out := out ++ emitSpRestore sf
+                out := out.push (.returnCallIndirect tidx tblIdx)
+                promoted := promoted + 1
+                i := i + 7
+                if i < instrs.size then
+                  if let .simple 0x0f := instrs[i]! then i := i + 1
+                continue
+            | _, _ => pure ()
+      out := out.push ins; i := i + 1
+
+    | _ =>
+      out := out.push ins; i := i + 1
+
+  if promoted == 0 then return (body, 0)
+  return ({ body with instrs := out }, promoted)
+
+/-- Run post-link tail-call promotion across all defined functions in a `WasmModule`. -/
+def applyTailCallOptPass (m : WasmModule) (hoistShadowSp : Bool := true) : WasmModule := Id.run do
+  let nImp := m.numImportedFuncs
+  let mut newCodes : Array FuncBody := Array.mkEmpty m.codes.size
+  for ci in [:m.codes.size] do
+    let ft := m.getFunctionType? (nImp + ci) |>.getD { params := #[], results := #[] }
+    let (b', _) := promoteTailCallsInBody m ft m.codes[ci]! hoistShadowSp
+    newCodes := newCodes.push b'
+  return { m with codes := newCodes }
+
+end LeanEmscripten.Wasm
