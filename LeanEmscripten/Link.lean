@@ -478,6 +478,7 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
         ignoreIndirect := s.getBool "ELASTIC_STACK_IGNORE_INDIRECT"
         validate := s.getBool "ELASTIC_STACK_VALIDATE"
       }
+      noInlineFuncs := s.getList "WASM_NO_INLINE_FUNCS"
       minifyImports := false
       minifyExports := false
       minifyImportedModules := false
@@ -772,7 +773,44 @@ def runLink (cfg : Config) (cache : Cache) (tf : TempFiles) (s0 : SettingsManage
 
   -- Phase 4: Port libraries + System libraries (`SystemLibs.lean`)
   let portLibs ← portsGetLibs cfg cache s opts opts.usePorts
-  let sysLibFlags ← calculateSystemLibs cfg cache s opts
+  let mut sysLibFlags ← calculateSystemLibs cfg cache s opts
+  -- Weak default stubs for Elastic Stack introspection intrinsics (`__lean_emscripten_elastic_stack_{bytes,limit,depth}`):
+  -- linked as a normal archive so wasm-ld pulls zero bytes unless user code or EXPORTED_FUNCTIONS references them;
+  -- when `-sELASTIC_STACK=1`, `ElasticStack.lean` rewrites their bodies in place to live `global.get`/limit getters.
+  if !opts.nostdlib && !s.getBool "SIDE_MODULE" && !cfg.skipSubprocs then
+    let mtTag := if s.getBool "SHARED_MEMORY" then "-mt" else ""
+    let intrLibPath := cache.getLibName s opts s!"libelastic_stack_intrinsics{mtTag}.a"
+    if !(← isRegularFile intrLibPath) then
+      if let some p := intrLibPath.parent then
+        IO.FS.createDirAll p
+      let targetTriple := if s.getBool "MEMORY64" then "wasm64-unknown-emscripten" else "wasm32-unknown-emscripten"
+      let mut baseFlags : Array String := #["-target", targetTriple, "-O2", "-fno-lto"]
+      if s.getBool "RELOCATABLE" || s.getBool "PIC" then
+        baseFlags := baseFlags.push "-fPIC"
+      if s.getBool "SHARED_MEMORY" then
+        baseFlags := baseFlags ++ #["-matomics", "-mbulk-memory"]
+      let intrDir ← IO.FS.createTempDir
+      try
+        let stubs : Array (String × String) := #[
+          ("bytes", "__attribute__((weak, noinline)) unsigned int __lean_emscripten_elastic_stack_bytes(void) { return 0u; }\n"),
+          ("limit", "__attribute__((weak, noinline)) unsigned int __lean_emscripten_elastic_stack_limit(void) { return 0u; }\n"),
+          ("depth", "__attribute__((weak, noinline)) unsigned int __lean_emscripten_elastic_stack_depth(void) { return 0u; }\n")
+        ]
+        let mut objs : Array String := #[]
+        for (stem, src) in stubs do
+          let cPath := intrDir / s!"elastic_{stem}.c"
+          let oPath := intrDir / s!"elastic_{stem}.o"
+          IO.FS.writeFile cPath src
+          checkCall cfg (cfg.clangTool false) (baseFlags ++ #["-c", cPath.toString, "-o", oPath.toString])
+          objs := objs.push oPath.toString
+        let tmpArc := intrDir / s!"libelastic_stack_intrinsics{mtTag}.a"
+        checkCall cfg (cfg.llvmTool "llvm-ar") (#["crs", tmpArc.toString] ++ objs)
+        let arcBytes ← IO.FS.readBinFile tmpArc
+        IO.FS.writeBinFile intrLibPath arcBytes
+      finally
+        removeRecursive intrDir
+    sysLibFlags := sysLibFlags.push intrLibPath.toString
+
   let mut linkInputsWithPorts := allLinkerInputs ++ portLibs
 
   if s.getBool "EMBIND" && !opts.nostdlib && !opts.nodefaultlibs then
@@ -789,6 +827,19 @@ def runLink (cfg : Config) (cache : Cache) (tf : TempFiles) (s0 : SettingsManage
   runWasmLd cfg tf ldFlags
   if cfg.skipSubprocs then
     return ()
+
+  -- Phase 5b: Link-time signature-mismatch stub check (`-sERROR_ON_SIGNATURE_MISMATCH=1`)
+  if s.getBool "ERROR_ON_SIGNATURE_MISMATCH" then
+    let linkedBytes ← IO.FS.readBinFile tempWasm
+    match Wasm.parseModule linkedBytes with
+    | .ok linkedMod =>
+      let stubs := Wasm.findSignatureMismatchStubs linkedMod
+      if !stubs.isEmpty then
+        let preview := String.intercalate ", " (stubs.extract 0 (min stubs.size 10)).toList
+        let more := if stubs.size > 10 then s!" (+{stubs.size - 10} more)" else ""
+        throw (IO.userError s!"error: wasm-ld generated {stubs.size} signature_mismatch stub(s) (calls to these trap with `unreachable` at runtime): {preview}{more}")
+    | .error e =>
+      throw (IO.userError s!"ERROR_ON_SIGNATURE_MISMATCH: failed to parse linked wasm '{tempWasm}': {e}")
 
   -- Phase 6: Pure Lean Emscript (finalize Wasm + metadata + Pure Lean JS compiler!)
   let sourceMapUrl : Option String :=

@@ -36,6 +36,7 @@ structure WasmOptOptions where
   tailCallOpt             : Bool := false
   elasticStack            : Bool := false
   elasticStackConfig      : ElasticStackConfig := {}
+  noInlineFuncs           : Array String := #[]
   minifyImports           : Bool := false
   minifyExports           : Bool := false
   minifyImportedModules   : Bool := false
@@ -774,20 +775,78 @@ def wrapInlinedBodyOps (base : Nat) (hasCfg : Bool) (wrapperBt : BlockType) (bod
   if hasCfg then .block wrapperBt :: inner ++ [.simple 0x0b]
   else inner
 
+/-- Prefix used by LLVM `wasm-ld` when generating trap stubs for mismatched function signatures. -/
+def signatureMismatchPrefix : String := "signature_mismatch:"
+
+/-- Predicate checking whether a Wasm symbol/function name is a `wasm-ld` signature-mismatch stub. -/
+def isSignatureMismatchName (name : String) : Bool :=
+  name.startsWith signatureMismatchPrefix
+
+/-- Pure list filter kernel for `signature_mismatch:` stub detection (proved directly in `Proofs/Tier1Generic.lean`). -/
+def filterSignatureMismatchNames (names : List String) : List String :=
+  names.filter isSignatureMismatchName
+
 /--
-Size-aware safe function inliner (`-O2`/`-O3`/`-Os`/`-Oz`):
-- Multi-caller functions are ONLY inlined when ultra-tiny and straight-line (`<= 4` instrs,
-  0 extra locals, `<= 2` params) so inlining never bloats hot callers.
-- Single-caller non-exported, non-address-taken, non-recursive functions are inlined up to
-  `maxSingleCallerInstrs` (and `maxSingleCallerLocals`), INCLUDING structured control flow
-  (`block`/`loop`/`if`/`else`/`br`/`br_if`/`br_table`/`return`) by wrapping CFG bodies in a
-  typed `block <resultType> ... end` and rewriting `return` at nesting depth `d` to `br d`
+Inspect a linked `WasmModule` (`name` custom section, exports, and imports) for any
+`wasm-ld` `signature_mismatch:<fn>` trap stubs. Returns unique stub names in deterministic order.
+-/
+def findSignatureMismatchStubs (m : WasmModule) : Array String := Id.run do
+  let ns := parseNameSection m
+  let sortedFuncs := ns.funcNames.toList.toArray.qsort (fun a b => a.1 < b.1)
+  let mut candidates : List String := sortedFuncs.toList.map (·.2)
+  for ex in m.exports do
+    candidates := candidates ++ [ex.name]
+  for imp in m.imports do
+    candidates := candidates ++ [imp.field]
+  let matched := filterSignatureMismatchNames candidates
+  let mut seen : Std.HashSet String := {}
+  let mut out : Array String := #[]
+  for s in matched do
+    if !seen.contains s then
+      seen := seen.insert s
+      out := out.push s
+  return out
+
+/-- Strip a single leading `_` so Emscripten-style `_foo` matches Wasm `name` section `foo`. -/
+def stripSingleLeadingUnderscore (s : String) : String :=
+  if s.startsWith "_" then (s.drop 1).toString else s
+
+/-- Match a user-supplied function name pattern against a Wasm function/export name. -/
+def matchesFuncNamePattern (pat name : String) : Bool :=
+  !pat.isEmpty && (name == pat || stripSingleLeadingUnderscore name == stripSingleLeadingUnderscore pat)
+
+/-- Built-in Elastic Linear Stack introspection intrinsic symbol names. -/
+def elasticStackIntrinsicNames : Array String := #[
+  "__lean_emscripten_elastic_stack_bytes",
+  "__lean_emscripten_elastic_stack_limit",
+  "__lean_emscripten_elastic_stack_depth"
+]
+
+/-- Resolve function indices matching any pattern in `pats` via the `name` section and exports. -/
+def resolveFuncIndicesByNames (m : WasmModule) (pats : Array String) : Std.HashSet Nat := Id.run do
+  if pats.isEmpty then return {}
+  let ns := parseNameSection m
+  let mut out : Std.HashSet Nat := {}
+  for (fIdx, nm) in ns.funcNames.toList do
+    if pats.any (fun p => matchesFuncNamePattern p nm) then
+      out := out.insert fIdx
+  for ex in m.exports do
+    if ex.kind == .func && pats.any (fun p => matchesFuncNamePattern p ex.name) then
+      out := out.insert ex.index
+  return out
+
+/--
+Size-aware function inlining (matching Binaryen's `--inlining`):
+- Ultra-tiny multi-caller helpers (≤ 4 ops, 0 locals, ≤ 2 params, straight-line)
+- Single-caller non-address-taken helpers (≤ `maxSingleCallerInstrs`, ≤ `maxSingleCallerLocals`,
+  optionally including structured `block`/`loop`/`if` CFG when `allowSingleCallerCfg` is true)
   (excluding EH instructions and tail calls `return_call*`).
 Returns `(updatedModule, modifiedDefinedFuncIndices)`.
 -/
 def inlineSmallFunctionsTracked (m : WasmModule) (maxSingleCallerInstrs : Nat := 28)
     (allowSingleCallerCfg : Bool := true) (maxSingleCallerLocals : Nat := 24)
-    (maxCallerInstrs : Nat := 8000) (maxCallerLocals : Nat := 128) : WasmModule × Std.HashSet Nat := Id.run do
+    (maxCallerInstrs : Nat := 8000) (maxCallerLocals : Nat := 128)
+    (noInlineFuncs : Std.HashSet Nat := {}) : WasmModule × Std.HashSet Nat := Id.run do
   let nImp := m.numImportedFuncs
   let isZeroable : ValType → Bool
     | .i32 | .i64 | .f32 | .f64 => true
@@ -827,7 +886,7 @@ def inlineSmallFunctionsTracked (m : WasmModule) (maxSingleCallerInstrs : Nat :=
   let mut inlineable : Std.HashMap Nat (FuncType × FuncBody × Bool × Nat) := {}
   for ci in [:m.codes.size] do
     let fIdx := nImp + ci
-    if exportedFuncs.contains fIdx then continue
+    if exportedFuncs.contains fIdx || noInlineFuncs.contains fIdx then continue
     let body := m.codes[ci]!
     if body.instrs.size == 0 then continue
     match body.instrs[body.instrs.size - 1]! with
@@ -1025,13 +1084,13 @@ pointer identity in Wasm is the distinct table slot index in `elem`, NOT the Was
 two distinct slots pointing to the same canonical function preserve pointer inequality AND
 `call_indirect` type checks. Exported functions, `start`, and direct `ref.func` remain pinned.
 -/
-private def mergeDuplicateFunctionsOnce (m : WasmModule) : WasmModule × Bool := Id.run do
+private def mergeDuplicateFunctionsOnce (m : WasmModule) (extraPinned : Std.HashSet Nat := {}) : WasmModule × Bool := Id.run do
   if m.elements.any (fun el => match el with | .raw _ _ => true | _ => false) then
     return (m, false)
   let nImp := m.numImportedFuncs
 
-  -- Pin exports, start, and direct `ref.func` (funcref equality); `elem` slots preserve C ptr identity!
-  let mut pinned : Std.HashSet Nat := {}
+  -- Pin exports, start, direct `ref.func` (funcref equality), and caller-specified pinned functions; `elem` slots preserve C ptr identity!
+  let mut pinned : Std.HashSet Nat := extraPinned
   for ex in m.exports do
     if ex.kind == .func then pinned := pinned.insert ex.index
   if let some s := m.start then pinned := pinned.insert s
@@ -1140,10 +1199,11 @@ private def mergeDuplicateFunctionsOnce (m : WasmModule) : WasmModule × Bool :=
 Binaryen-style `--merge-functions` pass iterated to a fixed point (up to 3 rounds),
 cascading newly-identical callers after their callees are unified.
 -/
-def mergeDuplicateFunctions (m : WasmModule) : WasmModule := Id.run do
+def mergeDuplicateFunctions (m : WasmModule) (pinnedNames : Array String := #[]) : WasmModule := Id.run do
   let mut cur := m
   for _ in [:3] do
-    let (next, changed) := mergeDuplicateFunctionsOnce cur
+    let extraPinned := resolveFuncIndicesByNames cur pinnedNames
+    let (next, changed) := mergeDuplicateFunctionsOnce cur extraPinned
     cur := next
     if !changed then break
   return cur
@@ -1885,11 +1945,15 @@ def optimizeWasmModule (m : WasmModule) (opts : WasmOptOptions) : WasmModule × 
       newCodes := newCodes.push (optOneBody ar1 ft mod.codes[ci]!)
     mod := { mod with codes := newCodes }
 
+    let protectedNames : Array String :=
+      if opts.elasticStack then opts.noInlineFuncs ++ elasticStackIntrinsicNames
+      else opts.noInlineFuncs
+
     -- Whole-module dead-code GC + fixed-point duplicate merging BEFORE inlining so identical
     -- single-caller helpers unify into a shared callee rather than duplicating into callers
     if deepOpt && !opts.asyncify then
       mod := gcDeadFunctions mod
-      mod := mergeDuplicateFunctions mod
+      mod := mergeDuplicateFunctions mod protectedNames
 
     -- Size-aware inlining (ultra-tiny multi-caller + single-caller structured-CFG) with targeted
     -- cleanup ONLY on modified callers; multi-round collapses helper chains (`A -> redArg -> lam`).
@@ -1903,7 +1967,8 @@ def optimizeWasmModule (m : WasmModule) (opts : WasmOptOptions) : WasmModule × 
       let maxCallerLocs := if opts.elasticStack then 96 else 128
       let mut anyInlined := false
       for _ in [:maxRounds] do
-        let (mInl, modifiedSet) := inlineSmallFunctionsTracked mod maxSingle allowCfg 24 8000 maxCallerLocs
+        let noInlineSet := resolveFuncIndicesByNames mod protectedNames
+        let (mInl, modifiedSet) := inlineSmallFunctionsTracked mod maxSingle allowCfg 24 8000 maxCallerLocs noInlineSet
         if modifiedSet.isEmpty then break
         anyInlined := true
         mod := mInl
@@ -1918,7 +1983,7 @@ def optimizeWasmModule (m : WasmModule) (opts : WasmOptOptions) : WasmModule × 
         if !opts.asyncify then
           mod := gcDeadFunctions mod
       if anyInlined && !opts.asyncify then
-        mod := mergeDuplicateFunctions mod
+        mod := mergeDuplicateFunctions mod protectedNames
 
     -- Unused-type GC + call-frequency function reordering for minimal ULEB128 call encoding
     if deepOpt && !opts.asyncify then

@@ -1806,6 +1806,111 @@ def testLocalColoringTailCallAndElasticStack (r : TestRunner) : IO Unit := do
   r.checkEq "Settings: -sWASM_LOCAL_COLORING=0" (parsed.settings.getInt "WASM_LOCAL_COLORING") 0
   r.check "Settings: -mtail-call sets WASM_TAIL_CALL=1" (parsed.settings.getBool "WASM_TAIL_CALL")
 
+def testTier1GenericFeatures (r : TestRunner) : IO Unit := do
+  -- 1. ERROR_ON_SIGNATURE_MISMATCH detector
+  let cleanMod : Wasm.WasmModule := {
+    types := #[{ params := #[], results := #[.i32] }]
+    funcTypes := #[0]
+    exports := #[{ name := "foo", kind := .func, index := 0 }]
+    codes := #[{ locals := #[], instrs := #[.i32Const 1, .simple 0x0b] }]
+  }
+  r.checkEq "SignatureMismatch: clean module returns 0 stubs" (Wasm.findSignatureMismatchStubs cleanMod).size 0
+  let badMod : Wasm.WasmModule := {
+    cleanMod with
+    exports := #[{ name := "signature_mismatch:bar", kind := .func, index := 0 }]
+  }
+  let badStubs := Wasm.findSignatureMismatchStubs badMod
+  r.checkEq "SignatureMismatch: detects signature_mismatch:bar" badStubs #["signature_mismatch:bar"]
+
+  -- 2. WASM_NO_INLINE_FUNCS keeps named single-caller helper out of line
+  let noInlMod : Wasm.WasmModule := {
+    types := #[{ params := #[.i32], results := #[.i32] }]
+    funcTypes := #[0, 0]
+    exports := #[{ name := "caller", kind := .func, index := 0 }]
+    customSections := #[{
+      name := "name"
+      payload :=
+        let sub := Wasm.pushUleb (Wasm.pushUleb ByteArray.empty 2) 0
+          |> fun b => Wasm.pushString b "caller"
+          |> fun b => Wasm.pushUleb b 1
+          |> fun b => Wasm.pushString b "keep_me_ool"
+        let p := ByteArray.empty.push 1
+        Wasm.pushUleb p sub.size ++ sub
+    }]
+    codes := #[
+      { locals := #[], instrs := #[.localGet 0, .call 1, .simple 0x0b] },
+      { locals := #[], instrs := #[.localGet 0, .i32Const 7, .simple 0x6a, .simple 0x0b] }
+    ]
+  }
+  let (_, modNormal) := Wasm.inlineSmallFunctionsTracked noInlMod 28 true 24 8000 128 {}
+  r.check "WASM_NO_INLINE_FUNCS: helper normally inlined without opt-out" (!modNormal.isEmpty)
+  let noInlSet := Wasm.resolveFuncIndicesByNames noInlMod #["_keep_me_ool"]
+  r.check "WASM_NO_INLINE_FUNCS: resolves leading-underscore pattern" (noInlSet.contains 1)
+  let (_, modProtected) := Wasm.inlineSmallFunctionsTracked noInlMod 28 true 24 8000 128 noInlSet
+  r.check "WASM_NO_INLINE_FUNCS: helper kept out of line when listed" modProtected.isEmpty
+
+  -- 3. Elastic Stack introspection intrinsics rewritten in place
+  let intrMod : Wasm.WasmModule := {
+    types := #[
+      { params := #[.i32], results := #[.i32] },
+      { params := #[], results := #[.i32] }
+    ]
+    funcTypes := #[0, 1, 1, 1]
+    exports := #[
+      { name := "rec", kind := .func, index := 0 },
+      { name := "__lean_emscripten_elastic_stack_bytes", kind := .func, index := 1 },
+      { name := "__lean_emscripten_elastic_stack_limit", kind := .func, index := 2 },
+      { name := "__lean_emscripten_elastic_stack_depth", kind := .func, index := 3 }
+    ]
+    codes := #[
+      -- rec(n): if n <= 0 then __lean_emscripten_elastic_stack_bytes() else rec(n - 1) + 1
+      { locals := #[], instrs := #[
+          .localGet 0, .i32Const 0, .simple 0x4c,
+          .«if» (.valType .i32),
+            .call 1,
+          .simple 0x05,
+            .localGet 0, .i32Const 1, .simple 0x6b, .call 0, .i32Const 1, .simple 0x6a,
+          .simple 0x0b, .simple 0x0b
+        ] },
+      { locals := #[], instrs := #[.i32Const 0, .simple 0x0b] },
+      { locals := #[], instrs := #[.i32Const 0, .simple 0x0b] },
+      { locals := #[], instrs := #[.i32Const 0, .simple 0x0b] }
+    ]
+  }
+  let intrRes := Wasm.applyElasticStackPass intrMod { segmentDepth := 8, slabBytes := 65536, maxBytes := 262144 }
+  r.check "ElasticIntrinsics: pass validated" intrRes.validated
+  r.check "ElasticIntrinsics: bytes body reads global" (intrRes.wasmModule.codes[1]!.instrs.any fun i => match i with | .globalGet _ => true | _ => false)
+  let limitIs262144 := match intrRes.wasmModule.codes[2]!.instrs.toList with
+    | [.i32Const 262144, .simple 0x0b] => true
+    | _ => false
+  r.check "ElasticIntrinsics: limit body returns 262144" limitIs262144
+  r.check "ElasticIntrinsics: depth body reads global" (intrRes.wasmModule.codes[3]!.instrs.any fun i => match i with | .globalGet _ => true | _ => false)
+
+  -- 4. patchMimallocAllocOverride against real installed upstream alloc-override.c
+  let cfg ← Config.load
+  let ovPath := cfg.pathFromRoot "system/lib/mimalloc/src/alloc/alloc-override.c"
+  if ← isRegularFile ovPath then
+    let rawOv ← IO.FS.readFile ovPath
+    let (patchedOv, warns) := patchMimallocAllocOverride rawOv
+    r.checkEq "MIMALLOC_NEW_THROWS: zero warnings on upstream alloc-override.c" warns.size 0
+    r.check "MIMALLOC_NEW_THROWS: marker inserted in patched alloc-override.c" (strContainsSubstr patchedOv "/* MIMALLOC_NEW_THROWS:")
+    let (patched2, warns2) := patchMimallocAllocOverride patchedOv
+    r.check "MIMALLOC_NEW_THROWS: idempotent on second application" (patched2 == patchedOv && warns2.isEmpty)
+
+  -- 5. CLI parsing for all 3 new flags
+  let diag ← DiagnosticsState.init "emcc"
+  let sm ← SettingsManager.load cfg.emscriptenRoot
+  let parsed ← parseArguments cfg diag {} sm #[
+    "-O2",
+    "-sERROR_ON_SIGNATURE_MISMATCH=1",
+    "-sWASM_NO_INLINE_FUNCS=lean_apply_16,lean_apply_m",
+    "-sMIMALLOC_NEW_THROWS=1",
+    "test.c"
+  ]
+  r.check "Settings: -sERROR_ON_SIGNATURE_MISMATCH=1" (parsed.settings.getBool "ERROR_ON_SIGNATURE_MISMATCH")
+  r.checkEq "Settings: -sWASM_NO_INLINE_FUNCS parsed" (parsed.settings.getList "WASM_NO_INLINE_FUNCS") #["lean_apply_16", "lean_apply_m"]
+  r.check "Settings: -sMIMALLOC_NEW_THROWS=1" (parsed.settings.getBool "MIMALLOC_NEW_THROWS")
+
 def main : IO UInt32 := do
   let r : TestRunner := { passed := ← IO.mkRef 0, failed := ← IO.mkRef 0 }
   testEncodings r
@@ -1819,6 +1924,7 @@ def main : IO UInt32 := do
   testFormalizationHardening r
   testIssues1To7Regression r
   testLocalColoringTailCallAndElasticStack r
+  testTier1GenericFeatures r
   let p ← r.passed.get
   let f ← r.failed.get
   IO.println s!"LeanEmscripten tests: {p} passed, {f} failed"
