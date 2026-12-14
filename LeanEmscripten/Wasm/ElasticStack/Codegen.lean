@@ -195,15 +195,17 @@ def emitElasticTryTableCore (blockTypeFor : Array ValType → BlockType)
     return out
 
 /--
-Isolate calls inside a non-hoisted `catch_all + rethrow` arm (fixes B12 & R2-6.3):
+Isolate calls inside a non-hoisted `catch_all + rethrow` arm (fixes B12, R2-6.3 & R3-1):
 1. Direct `.call`/`.returnCall` targeting `exportWrapOf` are redirected to `export_wrap_f`.
 2. If any `.callIndirect`/`.returnCallIndirect` is present, zeroes `gDepth` for the arm body so
    `table_wrap_f` runs a self-contained root trampoline, AND tracks structured block nesting
-   `relDepth` to restore:
+   `relDepth` (incrementing on block/loop/if/tryLegacy/tryTable, decrementing on `end` AND
+   `delegate`) to restore:
    - `gDepth := entryDepthLocal` before `.simple 0x0f` (`return`, exiting the function),
-   - `gDepth := entryDepthLocal + 1` before `.rethrow`, exiting `.br`, exiting `.brIf`
-     (wrapped in `if { restore; br (d + 1) }`), exiting `.brTable` (with inner-`end` re-zero
-     if mixed internal/exiting targets exist), and at normal arm exit.
+   - `gDepth := entryDepthLocal + 1` before `.rethrow`, exiting `.br` (`d ≥ relDepth`), exiting
+     `.brIf` (`d ≥ relDepth`, wrapped in `if { restore; br (d + 1) }`), exiting `.brTable`
+     (with inner `.loop` header / inner block `end`/`delegate` re-zero when mixed internal &
+     exiting targets exist), and at normal arm exit.
 -/
 def isolateCallsForRethrow (ctx : ElasticEmitCtx) (ins : Array Instr) : Array Instr := Id.run do
   let hasIndirect := ins.any fun i =>
@@ -218,39 +220,60 @@ def isolateCallsForRethrow (ctx : ElasticEmitCtx) (ins : Array Instr) : Array In
   let restoreInFunc := emitRestoreDepthInCatch ctx
   let restoreOnRet : Array Instr := #[.localGet ctx.entryDepthLocal, .globalSet ctx.gDepth]
   let zeroDepth : Array Instr := #[.i32Const 0, .globalSet ctx.gDepth]
-  let mut out : Array Instr := zeroDepth
-  let mut relDepth : Nat := 0
-  let mut sawMixedBrTable := false
+  -- Pre-scan for mixed `br_table` (both `< scanDepth` inner targets and `≥ scanDepth` exiting targets)
+  -- so even `.loop` headers opened BEFORE `br_table` emit `zeroDepth` immediately on entry.
+  let mut hasMixedBrTable := false
+  let mut scanDepth : Nat := 0
   for i in mapped do
     match i with
     | .block _ | .loop _ | .«if» _ | .tryLegacy _ | .tryTable _ _ =>
+      scanDepth := scanDepth + 1
+    | .simple 0x0b | .delegate _ =>
+      if scanDepth > 0 then scanDepth := scanDepth - 1
+    | .brTable ts defTgt =>
+      let anyExit := ts.any (· ≥ scanDepth) || defTgt ≥ scanDepth
+      let anyInner := ts.any (· < scanDepth) || defTgt < scanDepth
+      if anyExit && anyInner then hasMixedBrTable := true
+    | _ => pure ()
+  let mut out : Array Instr := zeroDepth
+  let mut relDepth : Nat := 0
+  for i in mapped do
+    match i with
+    | .loop _ =>
       relDepth := relDepth + 1
       out := out.push i
-    | .simple 0x0b =>
+      if hasMixedBrTable then
+        out := out ++ zeroDepth
+    | .block _ | .«if» _ | .tryLegacy _ | .tryTable _ _ =>
+      relDepth := relDepth + 1
+      out := out.push i
+    | .catchLegacy _ | .simple 0x19 =>
+      out := out.push i
+      if relDepth > 0 then
+        out := out ++ zeroDepth
+    | .simple 0x0b | .delegate _ =>
       out := out.push i
       if relDepth > 0 then
         relDepth := relDepth - 1
-        if sawMixedBrTable then
+        if hasMixedBrTable then
           out := out ++ zeroDepth
     | .rethrow d =>
       out := out ++ restoreInFunc |>.push (.rethrow d)
     | .simple 0x0f =>
       out := out ++ restoreOnRet |>.push (.simple 0x0f)
     | .br d =>
-      if d > relDepth then
+      if d ≥ relDepth then
         out := out ++ restoreInFunc |>.push (.br d)
       else
         out := out.push (.br d)
     | .brIf d =>
-      if d > relDepth then
+      if d ≥ relDepth then
         out := out ++ #[.«if» .empty] ++ restoreInFunc ++ #[.br (d + 1), .simple 0x0b]
       else
         out := out.push (.brIf d)
     | .brTable ts defTgt =>
-      let anyExit := ts.any (· > relDepth) || defTgt > relDepth
-      let anyInner := ts.any (· ≤ relDepth) || defTgt ≤ relDepth
+      let anyExit := ts.any (· ≥ relDepth) || defTgt ≥ relDepth
       if anyExit then
-        if anyInner then sawMixedBrTable := true
         out := out ++ restoreInFunc |>.push (.brTable ts defTgt)
       else
         out := out.push (.brTable ts defTgt)

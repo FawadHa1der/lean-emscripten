@@ -2008,6 +2008,107 @@ def testLocalColoringTailCallAndElasticStack (r : TestRunner) : IO Unit := do
   r.check "ElasticStack (Maint #2): cyclic target redirects import call 0 to depthIsoWrap"
     (!(impRes.wasmModule.codes[1]!.instrs.any fun i => match i with | .call 0 => true | _ => false))
 
+  -- R3-1 regression: Legacy EH `try { throw 0 } catch_all { local.get 0; br_if 0; i32.const 0; call_indirect 0 0; rethrow 0 } end`
+  -- With `d ≥ relDepth` fixed, `br_if 0` restores `gDepth := entryDepthLocal + 1` so rec(50000) spills cleanly under 384 KiB!
+  let r31Mod : Wasm.WasmModule := {
+    types := #[
+      { params := #[.i32], results := #[.i32] }, -- type 0: (i32) -> (i32)
+      { params := #[], results := #[] }         -- type 1: () -> () (tag)
+    ]
+    funcTypes := #[0, 0] -- func 0 = rec, func 1 = dummy indirect callee
+    tables := #[{ elemType := .funcref, limits := { flags := 0, initial := 1 } }]
+    memories := #[{ flags := 0, initial := 1 }]
+    tags := #[{ attr := 0, typeIdx := 1 }]
+    elements := #[.activeFuncs #[.i32Const 0, .simple 0x0b] #[1]]
+    exports := #[{ name := "rec", kind := .func, index := 0 }]
+    codes := #[
+      -- func 0: if n <= 0 return 0; try { throw 0 } catch_all { if (n != 0) br 0; call_indirect 0 0; drop; rethrow 0 } end; return rec(n - 1) + 1
+      { locals := #[], instrs := #[
+          .localGet 0, .i32Const 0, .simple 0x4c, .«if» (.valType .i32),
+            .i32Const 0, .simple 0x0f,
+          .simple 0x0b,
+          .tryLegacy .empty,
+            .throw 0,
+          .simple 0x19,
+            .localGet 0, .brIf 0,
+            .i32Const 0, .i32Const 0, .callIndirect 0 0, .simple 0x1a,
+            .rethrow 0,
+          .simple 0x0b,
+          .localGet 0, .i32Const 1, .simple 0x6b, .call 0, .i32Const 1, .simple 0x6a,
+          .simple 0x0b
+        ] },
+      -- func 1: identity
+      { locals := #[], instrs := #[.localGet 0, .simple 0x0b] }
+    ]
+  }
+  let r31Res := Wasm.applyElasticStackPass r31Mod { segmentDepth := 8, slabBytes := 65536, maxBytes := 8388608, useLegacyExceptions := some true }
+  r.check "ElasticStack (R3-1): Legacy EH catch_all br_if 0 + call_indirect validated" r31Res.validated
+  let tmpR31 ← IO.FS.createTempDir
+  try
+    let p31 := tmpR31 / "r31.wasm"
+    IO.FS.writeBinFile p31 (Wasm.encodeModule r31Res.wasmModule)
+    let out ← IO.Process.output {
+      cmd := "node"
+      args := #["--stack-size=384", "-e", s!"const fs=require('fs');const m=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync('{p31}')));console.log(m.exports.rec(50000));"]
+    }
+    r.checkEq "ElasticStack (R3-1): catch_all br_if 0 survives rec(50000) under 384 KiB stack"
+      (strTrim out.stdout) "50000"
+  finally
+    removeRecursive tmpR31
+
+  -- R3-1 companion unit check: nested `try ... delegate 0` decrements `relDepth`, and mixed `br_table` re-zeroes after `.loop`
+  let r31Ctx : Wasm.ElasticEmitCtx := {
+    spillMemIdx := 1, gState := 1, gDepth := 0, gIsLeaf := 5,
+    callIdxLocal := 0, isLeafLocal := 1, entryDepthLocal := 2, unwindFid := 99,
+    retTmpFor := fun _ _ => 0, blockTypeFor := fun _ => .empty,
+    exnMode := .legacy #[(0, #[])] 7, exportWrapOf := {}
+  }
+  let delArm : Array Wasm.Instr := #[
+    .tryLegacy .empty, .simple 0x01, .delegate 0,
+    .br 0, -- at relDepth == 0 after delegate, MUST restore gDepth before br 0!
+    .i32Const 0, .callIndirect 0 0, .rethrow 0
+  ]
+  let delOut := Wasm.isolateCallsForRethrow r31Ctx delArm
+  let brPos? := delOut.findIdx? fun i => match i with | .br 0 => true | _ => false
+  r.check "ElasticStack (R3-1): .delegate decrements relDepth so subsequent br 0 restores gDepth"
+    (match brPos? with | some idx => idx >= 1 && (match delOut[idx - 1]! with | .globalSet 0 => true | _ => false) | none => false)
+
+  let mixLoopArm : Array Wasm.Instr := #[
+    .loop .empty,
+      .i32Const 0, .callIndirect 0 0, .simple 0x1a,
+      .i32Const 0, .brTable #[0, 1] 0, -- 0=inner loop (< 1), 1=exiting tryLegacy (>= 1)
+    .simple 0x0b,
+    .rethrow 0
+  ]
+  let mixOut := Wasm.isolateCallsForRethrow r31Ctx mixLoopArm
+  let loopPos? := mixOut.findIdx? fun i => match i with | .loop _ => true | _ => false
+  r.check "ElasticStack (R3-1): mixed br_table re-zeroes gDepth right after inner .loop header"
+    (match loopPos? with
+     | some idx => idx + 2 < mixOut.size &&
+       (match mixOut[idx + 1]!, mixOut[idx + 2]! with | .i32Const 0, .globalSet 0 => true | _, _ => false)
+     | none => false)
+
+  -- R3-2 regression: validateElasticStructural MUST reject in-bounds export with mismatched FuncType!
+  let r32Orig : Wasm.WasmModule := {
+    types := #[{ params := #[.i32], results := #[.i32] }, { params := #[], results := #[] }]
+    funcTypes := #[0, 1]
+    memories := #[{ flags := 0, initial := 1 }]
+    exports := #[{ name := "rec", kind := .func, index := 0 }]
+    codes := #[
+      { locals := #[], instrs := #[.localGet 0, .i32Const 0, .simple 0x4c, .«if» (.valType .i32), .i32Const 0, .simple 0x05, .localGet 0, .i32Const 1, .simple 0x6b, .call 0, .simple 0x0b, .simple 0x0b] },
+      { locals := #[], instrs := #[.simple 0x0b] }
+    ]
+  }
+  let r32Res := Wasm.applyElasticStackPass r32Orig esCfg
+  r.check "ElasticStack (R3-2): valid transformed module passes validateElasticStructural"
+    (Wasm.validateElasticStructural r32Orig r32Res.wasmModule)
+  let r32Corrupt : Wasm.WasmModule := {
+    r32Res.wasmModule with
+    exports := #[{ name := "rec", kind := .func, index := 1 }] -- in-bounds index 1, but wrong FuncType () -> ()!
+  }
+  r.check "ElasticStack (R3-2): validateElasticStructural rejects in-bounds export with mismatched FuncType"
+    (!(Wasm.validateElasticStructural r32Orig r32Corrupt))
+
   -- 4. CLI & Settings parsing for opt-in defaults and explicit configurable flags
   let cfg ← Config.load
   let diag ← DiagnosticsState.init "emcc"

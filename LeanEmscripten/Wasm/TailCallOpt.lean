@@ -31,7 +31,7 @@ Direct production invariants are mechanically proved in `LeanEmscripten/Proofs/T
 -/
 
 /-- Control-flow frame kind tracked during tail-call analysis. -/
-private structure TailCtrlFrame where
+structure TailCtrlFrame where
   kind    : UInt8 -- 0=func, 1=block, 2=loop, 3=if, 4=tryBody, 5=tryCatch, 6=tryTableBody
   openIdx : Nat
   endIdx  : Nat
@@ -153,36 +153,45 @@ def matchShadowSpPrologue (instrs : Array Instr) (spGlobalIdx : Nat) : Option Sh
     | _, _, _, _, _ => none
   else none
 
+/-- Structurally recursive kernel for `flowsToFuncReturn` (enables direct universal proofs in `Proofs/TailCallOpt.lean`). -/
+def flowsToFuncReturnAux (instrs : Array Instr) : Nat → Array TailCtrlFrame → Nat → Bool
+  | 0, stack, _ => stack.isEmpty
+  | fuel + 1, stack, p =>
+    if p ≥ instrs.size then stack.isEmpty
+    else
+      match instrs[p]! with
+      | .simple 0x01 => flowsToFuncReturnAux instrs fuel stack (p + 1) -- nop
+      | .simple 0x0f => true -- return
+      | .simple 0x05 => -- else: jump past the matching `if`'s `end`
+        match stack.back? with
+        | none => false
+        | some top =>
+          if top.kind != 3 then false
+          else
+            let stack' := stack.pop
+            if stack'.isEmpty then true
+            else flowsToFuncReturnAux instrs fuel stack' (top.endIdx + 1)
+      | .catchLegacy _ | .simple 0x19 => -- end of try body / catch arm -> jump past try's `end`
+        match stack.back? with
+        | none => false
+        | some top =>
+          if top.kind != 4 && top.kind != 5 then false
+          else
+            let stack' := stack.pop
+            if stack'.isEmpty then true
+            else flowsToFuncReturnAux instrs fuel stack' (top.endIdx + 1)
+      | .simple 0x0b => -- end
+        if stack.isEmpty then true
+        else
+          let stack' := stack.pop
+          if stack'.isEmpty then true
+          else flowsToFuncReturnAux instrs fuel stack' (p + 1)
+      | _ => false
+
 /-- Check whether `afterIdx` flows immediately to function return with no intervening work. -/
 def flowsToFuncReturn (instrs : Array Instr) (_matchEnd : Array Nat)
-    (initStack : Array TailCtrlFrame) (afterIdx : Nat) : Bool := Id.run do
-  let mut stack := initStack
-  let mut p := afterIdx
-  let mut steps : Nat := 0
-  while p < instrs.size && steps < instrs.size + 4 do
-    steps := steps + 1
-    match instrs[p]! with
-    | .simple 0x01 => p := p + 1 -- nop
-    | .simple 0x0f => return true -- return
-    | .simple 0x05 => -- else: jump past the matching `if`'s `end`
-      let some top := stack.back? | return false
-      if top.kind != 3 then return false
-      stack := stack.pop
-      p := top.endIdx + 1
-      if stack.isEmpty then return true
-    | .catchLegacy _ | .simple 0x19 => -- end of try body / catch arm -> jump past try's `end`
-      let some top := stack.back? | return false
-      if top.kind != 4 && top.kind != 5 then return false
-      stack := stack.pop
-      p := top.endIdx + 1
-      if stack.isEmpty then return true
-    | .simple 0x0b => -- end
-      if stack.isEmpty then return true
-      stack := stack.pop
-      p := p + 1
-      if stack.isEmpty then return true
-    | _ => return false
-  return stack.isEmpty
+    (initStack : Array TailCtrlFrame) (afterIdx : Nat) : Bool :=
+  flowsToFuncReturnAux instrs (instrs.size + 4) initStack afterIdx
 
 /-- Return the instruction index right after an exact SP-restore epilogue following `instrs[i]`, if any. -/
 def spRestoreAfterCall? (instrs : Array Instr) (sf : ShadowSpFrame) (i : Nat) : Option Nat :=

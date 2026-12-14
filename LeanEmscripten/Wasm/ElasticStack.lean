@@ -199,6 +199,14 @@ def applyElasticStackPass (m : WasmModule) (cfg : ElasticStackConfig := {}) : El
               if targetIndirectTypes.contains ft then
                 let (s', l') := recordDepthIso f depthIsoSet depthIsoList
                 depthIsoSet := s'; depthIsoList := l'
+    for body in m.codes do
+      for ins in body.instrs do
+        if let .refFunc f := ins then
+          if !finalTargetSet.contains f then
+            if let some ft := m.getFunctionType? f then
+              if targetIndirectTypes.contains ft then
+                let (s', l') := recordDepthIso f depthIsoSet depthIsoList
+                depthIsoSet := s'; depthIsoList := l'
 
   -- 1. Build module extensions via `ElasticModuleBuilder` (all indices assigned by construction!)
   let slabPages := min (max 1 ((cfg.slabBytes + 65535) / 65536)) 65535

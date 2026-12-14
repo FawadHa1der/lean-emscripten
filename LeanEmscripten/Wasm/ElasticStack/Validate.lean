@@ -53,7 +53,9 @@ def validateElasticStructural (orig out : WasmModule) : Bool :=
     let e1 := out.exports[i]!
     e0.name == e1.name && e0.kind == e1.kind &&
     (e0.kind == .func || e0.index == e1.index) &&
-    (e0.kind != .func || decide (e1.index < out.numImportedFuncs + out.codes.size)))
+    (e0.kind != .func ||
+      (decide (e1.index < out.numImportedFuncs + out.codes.size) &&
+       orig.getFunctionType? e0.index == out.getFunctionType? e1.index)))
 
 /--
 Runtime translation validator verifying critical structural & Memory 0 isolation invariants

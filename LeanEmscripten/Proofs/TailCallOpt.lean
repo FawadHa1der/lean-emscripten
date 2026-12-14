@@ -143,6 +143,31 @@ theorem detectNonEscapingShadowSp_rejects_nonTailCall (instrs : Array Instr) (sp
   unfold detectNonEscapingShadowSp
   simp [hp, hcall]
 
+/-- **Theorem TC-7 (Direct Production `Wasm.flowsToFuncReturn` Fallthrough Rejection — R2-6.2)**:
+When execution sits at an `if`/`block`'s closing `end` (`instrs[afterIdx]! = .simple 0x0b`) with
+an enclosing function frame still on the control stack (`#[funcFrame, ifFrame]`) and the very next
+instruction after `end` is any subsequent work (e.g. `.localGet _`, `.call _`, `.i32Const _`),
+`flowsToFuncReturn` returns `false`, guaranteeing `hasNonTailCallAfterPrologue` rejects a
+non-returning `if (cond) { call; spRestore; }` arm. -/
+theorem flowsToFuncReturn_false_of_fallthrough_after_if
+    (instrs : Array Wasm.Instr) (matchEnd : Array Nat) (afterIdx : Nat)
+    (funcFrame ifFrame : Wasm.TailCtrlFrame) (x : Nat)
+    (hNext : afterIdx + 1 < instrs.size)
+    (hAtEnd : instrs[afterIdx]! = .simple 0x0b)
+    (hAtNext : instrs[afterIdx + 1]! = .localGet x ∨ instrs[afterIdx + 1]! = .call x) :
+    Wasm.flowsToFuncReturn instrs matchEnd #[funcFrame, ifFrame] afterIdx = false := by
+  have hEnd : ¬ afterIdx ≥ instrs.size := by omega
+  have hNext' : ¬ afterIdx + 1 ≥ instrs.size := by omega
+  unfold Wasm.flowsToFuncReturn
+  rw [show instrs.size + 4 = (instrs.size + 2) + 1 + 1 by omega]
+  simp only [Wasm.flowsToFuncReturnAux, hEnd, ↓reduceIte, hAtEnd]
+  have h1 : (#[funcFrame, ifFrame].isEmpty) = false := rfl
+  have h2 : (#[funcFrame, ifFrame].pop.isEmpty) = false := rfl
+  simp only [h1, h2, Bool.false_eq_true, ↓reduceIte]
+  rcases hAtNext with hLoc | hCall
+  · simp [hNext', hLoc]
+  · simp [hNext', hCall]
+
 -- ============================================================================
 -- Section 3: Algorithm-Level Abstract Model — Tail-Call Promotion Depth Collapse
 -- (Note: abstract recursive/tail-call model, complementary to Sections 1–2.)

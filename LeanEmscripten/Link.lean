@@ -509,7 +509,8 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
         if let some msg := stats? then
           IO.eprintln msg
     | .error err =>
-      throw (IO.userError s!"emcc: error: {err}")
+      let msg := if err.startsWith "emcc: error:" then err else s!"emcc: error: {err}"
+      throw (IO.userError msg)
 
   -- 2. Pure Lean `wasm-ctor-eval` (when `-sEVAL_CTORS`)
   if s.getBool "EVAL_CTORS" && !s.getBool "SIDE_MODULE" then

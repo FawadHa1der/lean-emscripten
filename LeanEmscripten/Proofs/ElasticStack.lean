@@ -257,8 +257,9 @@ Whenever `validateElasticStructural orig out = true`:
 3. Exactly one private non-shared 32-bit 0-initial-page memory is appended;
 4. Original tables are preserved (`orig.tables.size ≤ out.tables.size`);
 5. Function type table matches defined code count (`out.funcTypes.size = out.codes.size`);
-6. Export count is preserved (`out.exports.size = orig.exports.size`) and every function export
-   index is strictly in bounds (`< out.numImportedFuncs + out.codes.size`). -/
+6. Export count is preserved (`out.exports.size = orig.exports.size`), every function export
+   index is strictly in bounds (`< out.numImportedFuncs + out.codes.size`), and every function
+   export preserves its exact `FuncType` signature. -/
 theorem validateElasticStructural_sound (orig out : WasmModule)
     (h : validateElasticStructural orig out = true) :
     (out.imports == orig.imports) = true ∧
@@ -269,7 +270,8 @@ theorem validateElasticStructural_sound (orig out : WasmModule)
     out.exports.size = orig.exports.size ∧
     (∀ i, i < orig.exports.size →
       orig.exports[i]!.kind = .func →
-      out.exports[i]!.index < out.numImportedFuncs + out.codes.size) := by
+      out.exports[i]!.index < out.numImportedFuncs + out.codes.size ∧
+      (orig.getFunctionType? orig.exports[i]!.index == out.getFunctionType? out.exports[i]!.index) = true) := by
   unfold validateElasticStructural at h
   simp only [Bool.and_eq_true, decide_eq_true_eq] at h
   refine ⟨h.1.1.1.1.1.1.1.1.1.1.1, h.1.1.1.1.1.1.1.1.1.1.2, h.1.1.1.1.1.1.1.1.2,
@@ -277,9 +279,9 @@ theorem validateElasticStructural_sound (orig out : WasmModule)
   intro i hi hkind
   have hex := nat_all_true_es h.2 i hi
   simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, hkind] at hex
-  rcases hex.2 with hne | hlt
+  rcases hex.2 with hne | ⟨hlt, hft⟩
   · exact absurd hne (by decide)
-  · exact hlt
+  · exact ⟨hlt, hft⟩
 
 /-- **Theorem ES-5 (Direct Production `Wasm.validateElasticModule` Memory 0 Isolation)**:
 Whenever `validateElasticModule orig out targetSet spillMemIdx = true` for a non-empty
