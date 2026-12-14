@@ -25,41 +25,18 @@
 
 ## Running Verification & Axiom Audit
 
-Because all 7 proof modules are imported by [`LeanEmscripten.lean`](../LeanEmscripten.lean), every standard build checks every theorem automatically:
+Because all proof modules are imported by [`LeanEmscripten.lean`](../LeanEmscripten.lean) and [`ProofAudit`](../ProofAudit.lean) is a default build target in [`lakefile.toml`](../lakefile.toml) (kept separate from `LeanEmscripten` so the production `lean-emscripten` binary never links `libLean`), every `lake build` automatically enforces:
+- **Standard kernel axioms only** (`propext`, `Classical.choice`, `Quot.sound`) across **every** declaration (public, `private`, nested/root namespace, `theorem`, `lemma`, `def`, `instance`) in every `LeanEmscripten.*` module via `Lean.collectAxioms`.
+- **Zero custom `axiom` declarations** anywhere in `LeanEmscripten.*` (even unused ones).
+- **Zero unimported proof files**: every `.lean` file in `LeanEmscripten/Proofs/` (recursively) plus `LeanEmscripten/Proofs.lean` must be imported by `LeanEmscripten.lean`.
+- **Zero forbidden tokens** (`sorry`, `admit`, `native_decide`, `bv_decide`, `axiom`, `sorryAx`, `ofReduceBool`, `trustCompiler`, `implemented_by`) outside comments/strings in proof files — catching even anonymous `example` blocks.
 
 ```bash
-# 1. Build entire toolchain + kernel-check all 129 theorems
+# 1. Build lean-emscripten + kernel-check all theorems + run compile-time ProofAudit
 lake build
 
-# 2. Verify zero sorry / native_decide / bv_decide in proof files
-rg '\bsorry\b|\badmit\b|native_decide|bv_decide|^axiom ' LeanEmscripten/Proofs.lean LeanEmscripten/Proofs/
-
-# 3. Run #print axioms audit across all 129 public theorems (must show ONLY propext / Classical.choice / Quot.sound)
-python3 - << 'EOF'
-import glob, re, subprocess
-files = ["LeanEmscripten/Proofs.lean"] + sorted(glob.glob("LeanEmscripten/Proofs/*.lean"))
-theorems = []
-for f in files:
-    for line in open(f):
-        m = re.match(r"^(?:theorem|lemma)\s+([A-Za-z0-9_']+)", line)
-        if m:
-            theorems.append(f"LeanEmscripten.Proofs.{m.group(1)}")
-src = "import LeanEmscripten\n" + "\n".join(f"#print axioms {t}" for t in theorems) + "\n"
-res = subprocess.run(["lake", "env", "lean", "--stdin"], input=src, text=True, capture_output=True)
-assert res.returncode == 0, res.stderr
-entries = re.split(r"(?='LeanEmscripten\.Proofs\.)", res.stdout)
-entries = [re.sub(r"\s+", " ", e).strip() for e in entries if e.strip()]
-allowed = {"propext", "Classical.choice", "Quot.sound"}
-bad = []
-for e in entries:
-    if "does not depend on any axioms" in e:
-        continue
-    m = re.search(r"depends on axioms: \[(.*)\]", e)
-    if not m or not {x.strip() for x in m.group(1).split(",") if x.strip()}.issubset(allowed):
-        bad.append(e)
-assert len(entries) == len(theorems) and not bad, f"Non-standard axioms found: {bad}"
-print(f"OK: {len(theorems)} / {len(theorems)} public theorems verified with standard kernel axioms only.")
-EOF
+# 2. Run fresh axiom/completeness/token audit (even on warm Lake cache) + 18 adversarial bypass self-tests
+bash scripts/verify_proof_axioms.sh --adversarial
 ```
 
 ---

@@ -29,61 +29,17 @@ jobs:
         with:
           path: |
             .lake/build
-          key: lake-${{ runner.os }}-${{ hashFiles('lean-toolchain', 'lakefile.toml', 'LeanEmscripten/**/*.lean', 'Tests/**/*.lean') }}
+          key: lake-${{ runner.os }}-${{ hashFiles('lean-toolchain', 'lakefile.toml', 'LeanEmscripten.lean', 'LeanEmscripten/**/*.lean', 'ProofAudit.lean', 'ProofAudit/**/*.lean', 'Tests/**/*.lean') }}
           restore-keys: |
             lake-${{ runner.os }}-${{ hashFiles('lean-toolchain', 'lakefile.toml') }}-
 
-      - name: Build lean-emscripten, proofs, and test binary
+      - name: Build lean-emscripten, proofs, compile-time axiom linter, and test binary
         run: |
-          lake build lean-emscripten lean-emscripten-test
+          lake build lean-emscripten lean-emscripten-test ProofAudit
 
-      - name: Audit formal proofs (zero sorryAx, standard axioms only)
+      - name: Audit formal proofs (kernel axioms, completeness, token scan + adversarial self-test)
         run: |
-          python3 - <<'PY'
-          import pathlib, re, subprocess, sys
-
-          proof_files = [pathlib.Path("LeanEmscripten/Proofs.lean")] + sorted(pathlib.Path("LeanEmscripten/Proofs").glob("*.lean"))
-          theorems = []
-          for p in proof_files:
-              txt = p.read_text()
-              if re.search(r"^\s*axiom\b", txt, re.M):
-                  sys.exit(f"ERROR: custom 'axiom' declaration found in {p}")
-              for m in re.finditer(r"^(?:theorem|lemma)\s+([A-Za-z0-9_']+)", txt, re.M):
-                  theorems.append(f"LeanEmscripten.Proofs.{m.group(1)}")
-
-          imports = "import LeanEmscripten.Proofs\n" + "\n".join(
-              f"import LeanEmscripten.Proofs.{p.stem}"
-              for p in sorted(pathlib.Path("LeanEmscripten/Proofs").glob("*.lean"))
-          )
-          checks = "\n".join(f"#print axioms {t}" for t in theorems)
-          res = subprocess.run(["lake", "env", "lean", "--stdin"], input=imports + "\n" + checks + "\n", text=True, capture_output=True)
-          if res.returncode != 0:
-              sys.stderr.write(res.stdout + res.stderr)
-              sys.exit(res.returncode)
-          entries = []
-          for line in res.stdout.splitlines():
-              if line.startswith("'"):
-                  entries.append(line)
-              elif entries:
-                  entries[-1] += " " + line.strip()
-          allowed = {"propext", "Classical.choice", "Quot.sound"}
-          checked = 0
-          for entry in entries:
-              if "depends on axioms:" in entry:
-                  checked += 1
-                  m = re.search(r"depends on axioms:\s*\[([^\]]*)\]", entry)
-                  if not m:
-                      sys.exit(f"ERROR: unparsed axiom report: {entry}")
-                  used = {a.strip() for a in m.group(1).split(",") if a.strip()}
-                  bad = used - allowed
-                  if bad:
-                      sys.exit(f"ERROR: disallowed axioms {bad} in: {entry}")
-              elif "does not depend on any axioms" in entry:
-                  checked += 1
-          if checked != len(theorems):
-              sys.exit(f"ERROR: expected {len(theorems)} axiom reports, got {checked}")
-          print(f"Verified {checked} kernel theorems (0 sorryAx, 0 custom axioms, 0 Lean.ofReduceBool).")
-          PY
+          bash scripts/verify_proof_axioms.sh --adversarial
 
       - name: Run Lean unit test suite
         run: |
