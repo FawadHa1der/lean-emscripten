@@ -49,15 +49,16 @@ theorem allStorableTypes_append (a b : Array ValType) :
   simp
 
 /-- **Theorem ES-2 (Production `Wasm.applyElasticStackPass` Exact Identity When Target Set Is Empty)**:
-Whenever `computeElasticTargetSet m cfg` is empty (no cyclic SCCs or no matches in
-`-sELASTIC_STACK_ONLY`), `applyElasticStackPass` leaves the entire `WasmModule` untouched. -/
+Whenever `computeElasticTargetSet m cfg` is empty and `m` has no `__lean_emscripten_elastic_stack_limit`
+intrinsic to rewrite, `applyElasticStackPass` leaves the entire `WasmModule` untouched. -/
 theorem applyElasticStackPass_noop_of_empty_targets (m : WasmModule) (cfg : ElasticStackConfig)
-    (hEmpty : (computeElasticTargetSet m cfg).isEmpty = true) :
+    (hEmpty : (computeElasticTargetSet m cfg).isEmpty = true)
+    (hNoIntr : hasElasticLimitIntrinsic m = false) :
     (applyElasticStackPass m cfg).wasmModule = m ∧
     (applyElasticStackPass m cfg).instrumentedCount = 0 ∧
     (applyElasticStackPass m cfg).validated = true := by
   unfold applyElasticStackPass
-  simp [hEmpty]
+  simp [hEmpty, rewriteAcyclicElasticLimitIntrinsics, hNoIntr]
 
 -- ============================================================================
 -- Section 2: Arbitrary K-Segment Unwind/Rewind LIFO Bijection
