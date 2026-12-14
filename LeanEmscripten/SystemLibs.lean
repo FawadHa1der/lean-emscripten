@@ -393,8 +393,9 @@ def usableSystemLibrarySpecs (s : SettingsManager) : Array SysLibSpec := Id.run 
         (if strContainsSubstr mallocName "verbose" then #["-DEMMALLOC_VERBOSE"] else #[]) ++
         (if isDebug && (mallocName == "emmalloc" || mallocName.startsWith "emmalloc-") then #["-DEMMALLOC_DEBUG"] else #[]) ++
         mtFlags ++ dbgFlags },
-    -- 20. libmimalloc (exact upstream tools/system_libs.py:1881-1950)
-    { name := "libmimalloc", fileName := s!"libmimalloc{mtSuf}.a",
+    -- 20. libmimalloc (exact upstream tools/system_libs.py:1881-1950; distinct archive when MIMALLOC_NEW_THROWS=1)
+    { name := "libmimalloc",
+      fileName := s!"libmimalloc{mtSuf}{if s.getBool "MIMALLOC_NEW_THROWS" then "-newthrows" else ""}.a",
       forceObjectFiles := true,
       includes := #["system/lib/mimalloc/include", "system/lib/libc"],
       srcDirs := #[
@@ -730,6 +731,29 @@ def patchPthreadCreate (rawTxt : String) (pthreadImplTxt : Option String := none
       (afterBlock, w1)
 
 /--
+Pure helper for `-sMIMALLOC_NEW_THROWS=1` patching `mimalloc/src/alloc/alloc-override.c`.
+Upstream Emscripten compiles `mimalloc` as plain C, so `alloc-override.c`'s `#elif (defined(__GNUC__) || defined(__clang__))`
+block defines strong mangled C++ `operator new` symbols (`_Znwm`/`_Znam`/aligned) that call `mi_new` → `abort()` on OOM,
+shadowing `libc++abi`'s standard throwing `operator new` (`std::bad_alloc`).
+Disabling ONLY that C-mode C++ override block preserves every C allocator override (`malloc`, `calloc`, `realloc`, `free`,
+`posix_memalign`, `aligned_alloc`) while letting `libc++abi`'s `stdlib_new_delete.cpp` invoke `std::get_new_handler()` and
+throw `std::bad_alloc` on OOM.
+-/
+def patchMimallocAllocOverride (rawTxt : String) : Except String String :=
+  let marker := "/* MIMALLOC_NEW_THROWS:"
+  if strContainsSubstr rawTxt marker then
+    .ok rawTxt
+  else
+    let anchor :=
+      "#elif (defined(__GNUC__) || defined(__clang__))\n  // ------------------------------------------------------\n  // Override by defining the mangled C++ names of the operators (as"
+    let replacement :=
+      "#elif 0 /* MIMALLOC_NEW_THROWS: defer C++ operator new/delete to libc++abi so OOM throws std::bad_alloc */\n  // ------------------------------------------------------\n  // Override by defining the mangled C++ names of the operators (as"
+    if strContainsSubstr rawTxt anchor then
+      .ok (rawTxt.replace anchor replacement)
+    else
+      .error "MIMALLOC_NEW_THROWS=1: expected C++ operator new override anchor not found in mimalloc alloc-override.c"
+
+/--
 Ensure a single `SysLibSpec` exists in `cache`, building it on-demand from `system/` C/C++
 sources with LLVM `clang`/`clang++` + `llvm-ar` if not already cached!
 -/
@@ -798,6 +822,25 @@ def buildSystemLib (cfg : Config) (cache : Cache) (s : SettingsManager) (opts : 
               actualSrc := patchedFile
               if let some origDir := src.parent then
                 perFileFlags := #["-I" ++ origDir.toString]
+          else if spec.name == "libmimalloc" && s.getBool "MIMALLOC_NEW_THROWS" && pathBasename src.toString == "alloc.c" then
+            let some origDir := src.parent
+              | throw (IO.userError s!"emcc: error: MIMALLOC_NEW_THROWS=1: cannot resolve mimalloc directory for {src}")
+            let ovPath := origDir / "alloc-override.c"
+            let freePath := origDir / "free.c"
+            if !(← isRegularFile ovPath) || !(← isRegularFile freePath) then
+              throw (IO.userError s!"emcc: error: MIMALLOC_NEW_THROWS=1: missing alloc-override.c or free.c beside {src}")
+            let rawOv ← IO.FS.readFile ovPath
+            match patchMimallocAllocOverride rawOv with
+            | .error msg =>
+              throw (IO.userError s!"emcc: error: {msg} ({ovPath}); refusing to cache unpatched {spec.fileName}")
+            | .ok patchedOv =>
+              let patchDir := tmpDir / s!"mimalloc_newthrows_{idx}"
+              IO.FS.createDirAll patchDir
+              IO.FS.writeFile (patchDir / "alloc.c") (← IO.FS.readFile src)
+              IO.FS.writeFile (patchDir / "alloc-override.c") patchedOv
+              IO.FS.writeFile (patchDir / "free.c") (← IO.FS.readFile freePath)
+              actualSrc := patchDir / "alloc.c"
+              perFileFlags := #["-I" ++ origDir.toString]
           idx := idx + 1
           jobs := jobs.push {
             cmd := compiler
@@ -815,6 +858,53 @@ def buildSystemLib (cfg : Config) (cache : Cache) (s : SettingsManager) (opts : 
         checkCall cfg (cfg.llvmTool "llvm-ar") (#["crs", outPath.toString] ++ sortedObjs) none cleanBuildEnv
       finally
         removeRecursive tmpDir
+
+/-- Weak fallback C stub sources for Elastic Linear Stack introspection intrinsics (`() -> i32`). -/
+def elasticStackIntrinsicsSources : Array (String × String) := #[
+  ("bytes", "__attribute__((weak, noinline)) unsigned int __lean_emscripten_elastic_stack_bytes(void) { return 0u; }\n"),
+  ("limit", "__attribute__((weak, noinline)) unsigned int __lean_emscripten_elastic_stack_limit(void) { return 0u; }\n"),
+  ("depth", "__attribute__((weak, noinline)) unsigned int __lean_emscripten_elastic_stack_depth(void) { return 0u; }\n")
+]
+
+/--
+Ensure the cached `libelastic_stack_intrinsics{mtSuf}.a` archive exists in `cache`, sharing
+`SystemLibs.lean`'s target triple, `mtSuffixAndFlags`, PIC, `cleanBuildEnv`, parallel clang
+invocation, `cache.get` (`FROZEN_CACHE` + `cache.lock`), and atomic `.tmp.<pid>` rename.
+-/
+def ensureElasticStackIntrinsicsLib (cfg : Config) (cache : Cache) (s : SettingsManager) (opts : EmccOptions)
+    : IO System.FilePath := do
+  let (mtSuf, mtFlags) := mtSuffixAndFlags s
+  let fileName := s!"libelastic_stack_intrinsics{mtSuf}.a"
+  let libRel := Cache.getLibDirRelative s opts ++ "/" ++ fileName
+  cache.get libRel (what := s!"system library: {fileName}") fun outPath => do
+    let targetTriple := if s.getBool "MEMORY64" then "wasm64-unknown-emscripten" else "wasm32-unknown-emscripten"
+    let mut baseFlags : Array String := #["-target", targetTriple, "-O2", "-fno-lto"] ++ mtFlags
+    if s.getBool "MAIN_MODULE" || s.getBool "SIDE_MODULE" || s.getBool "RELOCATABLE" || s.getBool "PIC" then
+      baseFlags := baseFlags.push "-fPIC"
+    let tmpDir ← IO.FS.createTempDir
+    try
+      let mut jobs : Array SubprocJob := Array.mkEmpty elasticStackIntrinsicsSources.size
+      let mut objs : Array String := Array.mkEmpty elasticStackIntrinsicsSources.size
+      for (stem, src) in elasticStackIntrinsicsSources do
+        let cPath := tmpDir / s!"elastic_{stem}.c"
+        let oPath := tmpDir / s!"elastic_{stem}.o"
+        IO.FS.writeFile cPath src
+        jobs := jobs.push {
+          cmd := cfg.clangTool false
+          args := baseFlags ++ #["-c", cPath.toString, "-o", oPath.toString]
+          cwd := none
+          env := cleanBuildEnv
+        }
+        objs := objs.push oPath.toString
+      runCommandsParallel cfg jobs (← getNumCores)
+      let tmpArc := tmpDir / fileName
+      checkCall cfg (cfg.llvmTool "llvm-ar") (#["crs", tmpArc.toString] ++ objs) none cleanBuildEnv
+      let arcBytes ← IO.FS.readBinFile tmpArc
+      let stagePath := System.FilePath.mk (outPath.toString ++ s!".tmp.{← IO.Process.getPID}")
+      IO.FS.writeBinFile stagePath arcBytes
+      IO.FS.rename stagePath outPath
+    finally
+      removeRecursive tmpDir
 
 /--
 Compute exact ordered list of system libraries & `--whole-archive` link flags
@@ -941,6 +1031,13 @@ def calculateSystemLibs (cfg : Config) (cache : Cache) (s : SettingsManager) (op
       flags := flags.push flag
   if inWhole then
     flags := flags.push "--no-whole-archive"
+
+  -- Opt-in Elastic Linear Stack introspection stubs (`-sELASTIC_STACK=1` or `-sELASTIC_STACK_INTRINSICS=1`):
+  -- zero disk reads, zero cache touches, and zero overhead on normal `-sELASTIC_STACK=0` links.
+  if !opts.nodefaultlibs && !s.getBool "SIDE_MODULE" && !cfg.skipSubprocs &&
+     (s.getBool "ELASTIC_STACK" || s.getBool "ELASTIC_STACK_INTRINSICS") then
+    let intrPath ← ensureElasticStackIntrinsicsLib cfg cache s opts
+    flags := flags.push intrPath.toString
 
   return flags
 

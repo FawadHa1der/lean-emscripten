@@ -39,8 +39,88 @@ Submodules:
 -/
 
 /--
+Convert an unsigned 32-bit value to the canonical signed `i32` immediate (`[-2^31, 2^31 - 1]`)
+required by WebAssembly `i32.const` SLEB128 encoding (prevents invalid 5-byte varints at `≥ 2 GiB`).
+-/
+def u32ToSignedI32 (u : Nat) : Int :=
+  let lo := u % 0x100000000
+  if lo ≥ 0x80000000 then Int.ofNat lo - 0x100000000 else Int.ofNat lo
+
+/-- Compute effective capped spill-memory ceiling in bytes (`≤ 65535 * 65536 = 0xFFFF0000`),
+guaranteeing `(oldPages + growPages) << 16` never wraps `u32` and `i32.const` always fits in `i32`. -/
+def effectiveElasticMaxBytes (cfg : ElasticStackConfig) : Nat :=
+  let slabPages := min (max 1 ((cfg.slabBytes + 65535) / 65536)) 65535
+  let maxPages := min (max slabPages ((cfg.maxBytes + 65535) / 65536)) 65535
+  maxPages * 65536
+
+/--
+Pure body rewriter for Elastic Linear Stack introspection intrinsics (`() -> i32`):
+- `__lean_emscripten_elastic_stack_bytes` → returns current thread's live spill bytes (`gSp - argBufSize`, 0 when idle)
+- `__lean_emscripten_elastic_stack_limit` → returns configured spill byte ceiling (`i32.const (u32ToSignedI32 maxBytes)`)
+- `__lean_emscripten_elastic_stack_depth` → returns current thread's native segment depth (`global.get gDepth`)
+Any other symbol name returns `none` (left untouched).
+-/
+def rewriteElasticIntrinsicBody (nm : String) (gSp gDepth argBufSize maxBytes : Nat) : Option FuncBody :=
+  if nm == "__lean_emscripten_elastic_stack_bytes" then
+    some { locals := #[], instrs := #[.globalGet gSp, .i32Const (u32ToSignedI32 argBufSize), .simple 0x6b, .simple 0x0b] }
+  else if nm == "__lean_emscripten_elastic_stack_limit" then
+    some { locals := #[], instrs := #[.i32Const (u32ToSignedI32 maxBytes), .simple 0x0b] }
+  else if nm == "__lean_emscripten_elastic_stack_depth" then
+    some { locals := #[], instrs := #[.globalGet gDepth, .simple 0x0b] }
+  else
+    none
+
+/-- Pure body rewriter for `__lean_emscripten_elastic_stack_limit` on acyclic modules (no cyclic SCCs). -/
+def rewriteAcyclicElasticLimitBody (nm : String) (maxBytes : Nat) : Option FuncBody :=
+  if nm == "__lean_emscripten_elastic_stack_limit" then
+    some { locals := #[], instrs := #[.i32Const (u32ToSignedI32 maxBytes), .simple 0x0b] }
+  else
+    none
+
+/-- Check whether `m` defines any `() -> i32` function named `__lean_emscripten_elastic_stack_limit`. -/
+def hasElasticLimitIntrinsic (m : WasmModule) : Bool := Id.run do
+  let ns := parseNameSection m
+  let mut expNameByFn : Std.HashMap Nat String := {}
+  for ex in m.exports do
+    if ex.kind == .func then expNameByFn := expNameByFn.insert ex.index ex.name
+  let nImp := m.numImportedFuncs
+  for ci in [:m.codes.size] do
+    let fIdx := nImp + ci
+    if let some ft := m.getFunctionType? fIdx then
+      if ft.params.isEmpty && ft.results == #[.i32] then
+        let fnNm? := match ns.funcNames.get? fIdx with
+          | some nm => some nm
+          | none => expNameByFn.get? fIdx
+        if fnNm? == some "__lean_emscripten_elastic_stack_limit" then
+          return true
+  return false
+
+/-- Rewrite `__lean_emscripten_elastic_stack_limit()` on acyclic modules so `bytes() >= limit()` never sees `0 >= 0`. -/
+def rewriteAcyclicElasticLimitIntrinsics (m : WasmModule) (maxBytes : Nat) : WasmModule :=
+  if !hasElasticLimitIntrinsic m then m
+  else Id.run do
+    let ns := parseNameSection m
+    let mut expNameByFn : Std.HashMap Nat String := {}
+    for ex in m.exports do
+      if ex.kind == .func then expNameByFn := expNameByFn.insert ex.index ex.name
+    let nImp := m.numImportedFuncs
+    let mut newCodes := m.codes
+    for ci in [:m.codes.size] do
+      let fIdx := nImp + ci
+      if let some ft := m.getFunctionType? fIdx then
+        if ft.params.isEmpty && ft.results == #[.i32] then
+          let fnNm? := match ns.funcNames.get? fIdx with
+            | some nm => some nm
+            | none => expNameByFn.get? fIdx
+          if let some nm := fnNm? then
+            if let some intrBody := rewriteAcyclicElasticLimitBody nm maxBytes then
+              newCodes := newCodes.set! ci intrBody
+    return { m with codes := newCodes }
+
+/--
 Apply the Pure-Wasm Pthread-Safe Elastic Linear Stack transformation to `m`.
-When no cyclic SCCs (or `-sELASTIC_STACK_ONLY` targets) exist, returns `m` untouched.
+When no cyclic SCCs (or `-sELASTIC_STACK_ONLY` targets) exist, leaves all non-intrinsic code
+untouched while rewriting `__lean_emscripten_elastic_stack_limit()` to the configured ceiling.
 Fails closed (`error? = some msg`, `validated = false`) on unsupported constructs
 (`.raw` element segments, `.callRef`/`.returnCallRef`, non-spillable GC ref locals,
 unsupported legacy EH tags) or translation-validation failure.
@@ -48,8 +128,10 @@ unsupported legacy EH tags) or translation-validation failure.
 def applyElasticStackPass (m : WasmModule) (cfg : ElasticStackConfig := {}) : ElasticStackResult := Id.run do
   let segDepth := max 1 cfg.segmentDepth
   let initTargets := computeElasticTargetSet m cfg
+  let cfgEffectiveMaxBytes := effectiveElasticMaxBytes cfg
   if initTargets.isEmpty then
-    return { wasmModule := m, instrumentedCount := 0, totalFuncs := m.codes.size, targetSet := {}, spillMemIdx := 0, validated := true }
+    let mOut := rewriteAcyclicElasticLimitIntrinsics m cfgEffectiveMaxBytes
+    return { wasmModule := mOut, instrumentedCount := 0, totalFuncs := m.codes.size, targetSet := {}, spillMemIdx := 0, validated := true }
 
   -- R2-6.1 fail-closed check: reject Emscripten JS exceptions / JS setjmp-longjmp (`env.invoke_*` imports)
   -- which bounce recursive frames through JS and defeat Elastic Stack native-depth bounding.
@@ -144,7 +226,8 @@ def applyElasticStackPass (m : WasmModule) (cfg : ElasticStackConfig := {}) : El
     maxSigBytes := max maxSigBytes (max pBytes rBytes)
 
   if finalTargetList.isEmpty then
-    return { wasmModule := m, instrumentedCount := 0, totalFuncs := m.codes.size, targetSet := {}, spillMemIdx := 0, validated := true }
+    let mOut := rewriteAcyclicElasticLimitIntrinsics m cfgEffectiveMaxBytes
+    return { wasmModule := mOut, instrumentedCount := 0, totalFuncs := m.codes.size, targetSet := {}, spillMemIdx := 0, validated := true }
 
   -- Identify spillable reference types (`exnref`, `funcref`, `externref`) actually used in target locals (Bug B7)
   let mut neededRefTypes : Array ValType := #[]
@@ -155,10 +238,30 @@ def applyElasticStackPass (m : WasmModule) (cfg : ElasticStackConfig := {}) : El
         if flatLocalTypes.any (· == candVt) then used := true
     if used then neededRefTypes := neededRefTypes.push candVt
 
+  -- Identify Elastic Stack introspection intrinsics (`() -> i32`) so `depthIsoSet` does NOT
+  -- wrap them (they are pure leaf getters; wrapping `__lean_emscripten_elastic_stack_depth`
+  -- would zero `gDepth` before reading it!).
+  let ns := parseNameSection m
+  let mut expNameByFn : Std.HashMap Nat String := {}
+  for ex in m.exports do
+    if ex.kind == .func then expNameByFn := expNameByFn.insert ex.index ex.name
+  let mut intrinsicFnNames : Std.HashMap Nat String := {}
+  for ci in [:m.codes.size] do
+    let fIdx := nImp + ci
+    if !finalTargetSet.contains fIdx then
+      if let some ft := m.getFunctionType? fIdx then
+        if ft.params.isEmpty && ft.results == #[.i32] then
+          let fnNm? := match ns.funcNames.get? fIdx with
+            | some nm => some nm
+            | none => expNameByFn.get? fIdx
+          if let some nm := fnNm? then
+            if isElasticIntrinsicName nm then
+              intrinsicFnNames := intrinsicFnNames.insert fIdx nm
+
   -- Unified `depthIsoSet` (fixes B5, R2-1, R2-2, and Maintainability #2):
-  -- Isolate EVERY non-target callee reachable from `finalTargetSet` so NO code outside
-  -- `finalTargetSet` can ever execute with `gDepth != 0`, while leaving import calls inside
-  -- uninstrumented code (`main`, `printf`, syscalls) 100% unwrapped:
+  -- Isolate EVERY non-target callee reachable from `finalTargetSet` (except leaf introspection
+  -- intrinsics) so NO code outside `finalTargetSet` can ever execute with `gDepth != 0`, while
+  -- leaving import calls inside uninstrumented code (`main`, `printf`, syscalls) 100% unwrapped:
   -- 1. Any direct `.call g` / `.returnCall g` inside `finalTargetList` where `g ∉ finalTargetSet`
   --    (imports, `IGNORE_INDIRECT` intermediaries, `!isStorableFunc` helpers, `EXCLUDE` helpers).
   -- 2. Any non-target function `f ∉ finalTargetSet` in `elements` (or `ref.func` in targets/globals)
@@ -166,7 +269,7 @@ def applyElasticStackPass (m : WasmModule) (cfg : ElasticStackConfig := {}) : El
   let mut depthIsoSet : Std.HashSet Nat := {}
   let mut depthIsoList : Array Nat := #[]
   let recordDepthIso (fnIdx : Nat) (s : Std.HashSet Nat) (l : Array Nat) : Std.HashSet Nat × Array Nat :=
-    if s.contains fnIdx then (s, l) else (s.insert fnIdx, l.push fnIdx)
+    if s.contains fnIdx || intrinsicFnNames.contains fnIdx then (s, l) else (s.insert fnIdx, l.push fnIdx)
 
   let mut targetIndirectTypes : Std.HashSet FuncType := {}
   for fIdx in finalTargetList do
@@ -220,7 +323,7 @@ def applyElasticStackPass (m : WasmModule) (cfg : ElasticStackConfig := {}) : El
   let zeroI32Global : GlobalDef := { valType := .i32, mutable := true, init := #[.i32Const 0, .simple 0x0b] }
   let (b', gDepth)    := b.addGlobal zeroI32Global; b := b'
   let (b', gState)    := b.addGlobal zeroI32Global; b := b'
-  let (b', gSp)       := b.addGlobal { valType := .i32, mutable := true, init := #[.i32Const (argBufSize : Int), .simple 0x0b] }; b := b'
+  let (b', gSp)       := b.addGlobal { valType := .i32, mutable := true, init := #[.i32Const (u32ToSignedI32 argBufSize), .simple 0x0b] }; b := b'
   let (b', gLimit)    := b.addGlobal zeroI32Global; b := b'
   let (b', gNextFn)   := b.addGlobal zeroI32Global; b := b'
   let (b', gIsLeaf)   := b.addGlobal zeroI32Global; b := b'
@@ -508,6 +611,13 @@ def applyElasticStackPass (m : WasmModule) (cfg : ElasticStackConfig := {}) : El
       | _ => outIns := outIns.push ins
     if changed then
       b := b.setFuncBody fIdx { body with instrs := outIns }
+
+  -- 4b. Rewrite any linked Elastic Stack introspection intrinsics (`() -> i32`) in place
+  -- so C/C++ and JS callers observe live per-thread spill bytes, limit, and native segment depth!
+  let effectiveMaxBytes := maxPages * 65536
+  for (fIdx, nm) in intrinsicFnNames.toList do
+    if let some intrBody := rewriteElasticIntrinsicBody nm gSp gDepth argBufSize effectiveMaxBytes then
+      b := b.setFuncBody fIdx intrBody
 
   -- 5. Redirect exports, `start`, element table segments, and global `ref.func` initializers
   let newExports := b.mod.exports.map fun ex =>

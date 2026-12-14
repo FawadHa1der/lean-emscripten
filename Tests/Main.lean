@@ -2141,6 +2141,182 @@ def testLocalColoringTailCallAndElasticStack (r : TestRunner) : IO Unit := do
   r.check "Settings: -sWASM_TAIL_CALL_HOIST_SP=1 parsed" (parsed.settings.getBool "WASM_TAIL_CALL_HOIST_SP")
   r.check "Settings: -sELASTIC_STACK_STATS=1 parsed" (parsed.settings.getBool "ELASTIC_STACK_STATS")
 
+def testTier1GenericFeatures (r : TestRunner) : IO Unit := do
+  -- 1. ERROR_ON_SIGNATURE_MISMATCH detector
+  let cleanMod : Wasm.WasmModule := {
+    types := #[{ params := #[], results := #[.i32] }]
+    funcTypes := #[0]
+    exports := #[{ name := "foo", kind := .func, index := 0 }]
+    codes := #[{ locals := #[], instrs := #[.i32Const 1, .simple 0x0b] }]
+  }
+  r.checkEq "SignatureMismatch: clean module returns 0 stubs" (Wasm.findSignatureMismatchStubs cleanMod).size 0
+  let badMod : Wasm.WasmModule := {
+    cleanMod with
+    exports := #[{ name := "signature_mismatch:bar", kind := .func, index := 0 }]
+  }
+  let badStubs := Wasm.findSignatureMismatchStubs badMod
+  r.checkEq "SignatureMismatch: detects signature_mismatch:bar" badStubs #["signature_mismatch:bar"]
+
+  -- 2. WASM_NO_INLINE_FUNCS keeps named single-caller helper out of line
+  let noInlMod : Wasm.WasmModule := {
+    types := #[{ params := #[.i32], results := #[.i32] }]
+    funcTypes := #[0, 0]
+    exports := #[{ name := "caller", kind := .func, index := 0 }]
+    customSections := #[{
+      name := "name"
+      payload :=
+        let sub := Wasm.pushUleb (Wasm.pushUleb ByteArray.empty 2) 0
+          |> fun b => Wasm.pushString b "caller"
+          |> fun b => Wasm.pushUleb b 1
+          |> fun b => Wasm.pushString b "keep_me_ool"
+        let p := ByteArray.empty.push 1
+        Wasm.pushUleb p sub.size ++ sub
+    }]
+    codes := #[
+      { locals := #[], instrs := #[.localGet 0, .call 1, .simple 0x0b] },
+      { locals := #[], instrs := #[.localGet 0, .i32Const 7, .simple 0x6a, .simple 0x0b] }
+    ]
+  }
+  let (_, modNormal) := Wasm.inlineSmallFunctionsTracked noInlMod 28 true 24 8000 128 {}
+  r.check "WASM_NO_INLINE_FUNCS: helper normally inlined without opt-out" (!modNormal.isEmpty)
+  let noInlSet := Wasm.resolveFuncIndicesByNames noInlMod #["_keep_me_ool"]
+  r.check "WASM_NO_INLINE_FUNCS: resolves leading-underscore pattern" (noInlSet.contains 1)
+  let (_, modProtected) := Wasm.inlineSmallFunctionsTracked noInlMod 28 true 24 8000 128 noInlSet
+  r.check "WASM_NO_INLINE_FUNCS: helper kept out of line when listed" modProtected.isEmpty
+  r.check "WASM_NO_INLINE_FUNCS: lone underscore pattern never matches empty or real names"
+    (!Wasm.matchesFuncNamePattern "_" "" && !Wasm.matchesFuncNamePattern "_" "foo")
+
+  -- 3. Elastic Stack introspection intrinsics rewritten in place (cyclic, acyclic, large-param argBufSize > 256, and >= 2 GiB)
+  let intrMod : Wasm.WasmModule := {
+    types := #[
+      { params := #[.i32], results := #[.i32] },
+      { params := #[], results := #[.i32] }
+    ]
+    funcTypes := #[0, 1, 1, 1]
+    exports := #[
+      { name := "rec", kind := .func, index := 0 },
+      { name := "__lean_emscripten_elastic_stack_bytes", kind := .func, index := 1 },
+      { name := "__lean_emscripten_elastic_stack_limit", kind := .func, index := 2 },
+      { name := "__lean_emscripten_elastic_stack_depth", kind := .func, index := 3 }
+    ]
+    codes := #[
+      -- rec(n): if n <= 0 then __lean_emscripten_elastic_stack_bytes() else rec(n - 1) + 1
+      { locals := #[], instrs := #[
+          .localGet 0, .i32Const 0, .simple 0x4c,
+          .«if» (.valType .i32),
+            .call 1,
+          .simple 0x05,
+            .localGet 0, .i32Const 1, .simple 0x6b, .call 0, .i32Const 1, .simple 0x6a,
+          .simple 0x0b, .simple 0x0b
+        ] },
+      { locals := #[], instrs := #[.i32Const 0, .simple 0x0b] },
+      { locals := #[], instrs := #[.i32Const 0, .simple 0x0b] },
+      { locals := #[], instrs := #[.i32Const 0, .simple 0x0b] }
+    ]
+  }
+  let intrRes := Wasm.applyElasticStackPass intrMod { segmentDepth := 8, slabBytes := 65536, maxBytes := 262144 }
+  r.check "ElasticIntrinsics: pass validated" intrRes.validated
+  r.check "ElasticIntrinsics: bytes body reads global" (intrRes.wasmModule.codes[1]!.instrs.any fun i => match i with | .globalGet _ => true | _ => false)
+  let limitIs262144 := match intrRes.wasmModule.codes[2]!.instrs.toList with
+    | [.i32Const 262144, .simple 0x0b] => true
+    | _ => false
+  r.check "ElasticIntrinsics: limit body returns 262144" limitIs262144
+  r.check "ElasticIntrinsics: depth body reads global" (intrRes.wasmModule.codes[3]!.instrs.any fun i => match i with | .globalGet _ => true | _ => false)
+
+  -- PR #20 Issue #2 regression: instrumented function with >240 bytes of params (argBufSize > 256)
+  -- must still report `__lean_emscripten_elastic_stack_bytes() == 0` when idle!
+  let bigParams : Array Wasm.ValType := Array.replicate 36 .i64 -- 288 bytes > 240 -> argBufSize = 304 > 256
+  let bigParamMod : Wasm.WasmModule := {
+    types := #[
+      { params := bigParams, results := #[.i32] },
+      { params := #[], results := #[.i32] }
+    ]
+    funcTypes := #[0, 1]
+    exports := #[
+      { name := "big_rec", kind := .func, index := 0 },
+      { name := "__lean_emscripten_elastic_stack_bytes", kind := .func, index := 1 }
+    ]
+    codes := #[
+      { locals := #[], instrs := #[
+          .localGet 0, .i64Const 0, .simple 0x54, .«if» (.valType .i32),
+            .call 1,
+          .simple 0x05,
+            .localGet 0, .i64Const 1, .simple 0x7d
+          ] ++ (Array.replicate 35 (.i64Const 0)) ++ #[.call 0, .simple 0x0b, .simple 0x0b] },
+      { locals := #[], instrs := #[.i32Const 0, .simple 0x0b] }
+    ]
+  }
+  let bigRes := Wasm.applyElasticStackPass bigParamMod { segmentDepth := 8, slabBytes := 65536, maxBytes := 262144 }
+  r.check "ElasticIntrinsics (PR20-#2): big-param (>240B) module validated" bigRes.validated
+  let tmpBig ← IO.FS.createTempDir
+  try
+    let bp := tmpBig / "big.wasm"
+    IO.FS.writeBinFile bp (Wasm.encodeModule bigRes.wasmModule)
+    let out ← IO.Process.output {
+      cmd := "node"
+      args := #["-e", s!"const fs=require('fs');const m=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync('{bp}')));console.log(m.exports.__lean_emscripten_elastic_stack_bytes() >>> 0);"]
+    }
+    r.checkEq "ElasticIntrinsics (PR20-#2): bytes() returns 0 when idle even with argBufSize > 256"
+      (strTrim out.stdout) "0"
+  finally
+    removeRecursive tmpBig
+
+  -- PR #20 Issue #3a & #3b regression: acyclic module with maxBytes = 2 GiB (2147483648)
+  -- rewrites limit() to valid signed-i32 SLEB128 that validates and returns 2147483648 (>>> 0) in Node!
+  let acyclicMod : Wasm.WasmModule := {
+    types := #[{ params := #[], results := #[.i32] }]
+    funcTypes := #[0]
+    exports := #[{ name := "__lean_emscripten_elastic_stack_limit", kind := .func, index := 0 }]
+    codes := #[{ locals := #[], instrs := #[.i32Const 0, .simple 0x0b] }]
+  }
+  let acRes := Wasm.applyElasticStackPass acyclicMod { segmentDepth := 8, slabBytes := 65536, maxBytes := 2147483648 }
+  r.check "ElasticIntrinsics (PR20-#3): acyclic 2 GiB module validated" acRes.validated
+  let tmp2G ← IO.FS.createTempDir
+  try
+    let p2g := tmp2G / "lim2g.wasm"
+    IO.FS.writeBinFile p2g (Wasm.encodeModule acRes.wasmModule)
+    let out ← IO.Process.output {
+      cmd := "node"
+      args := #["-e", s!"const fs=require('fs');const b=fs.readFileSync('{p2g}');const ok=WebAssembly.validate(b);const m=new WebAssembly.Instance(new WebAssembly.Module(b));console.log(ok+','+(m.exports.__lean_emscripten_elastic_stack_limit() >>> 0));"]
+    }
+    r.checkEq "ElasticIntrinsics (PR20-#3): acyclic 2 GiB limit passes WebAssembly.validate & returns 2147483648"
+      (strTrim out.stdout) "true,2147483648"
+  finally
+    removeRecursive tmp2G
+
+  -- 4. patchMimallocAllocOverride against real installed upstream alloc-override.c & fail-closed missing anchor
+  let cfg ← Config.load
+  let ovPath := cfg.pathFromRoot "system/lib/mimalloc/src/alloc/alloc-override.c"
+  if ← isRegularFile ovPath then
+    let rawOv ← IO.FS.readFile ovPath
+    match patchMimallocAllocOverride rawOv with
+    | .ok patchedOv =>
+      r.check "MIMALLOC_NEW_THROWS: marker inserted in patched alloc-override.c" (strContainsSubstr patchedOv "/* MIMALLOC_NEW_THROWS:")
+      r.check "MIMALLOC_NEW_THROWS: idempotent on second application"
+        (match patchMimallocAllocOverride patchedOv with | .ok p2 => p2 == patchedOv | .error _ => false)
+    | .error err =>
+      r.check s!"MIMALLOC_NEW_THROWS: expected .ok on upstream alloc-override.c (got error: {err})" false
+  let missingRes := patchMimallocAllocOverride "/* completely unrelated file without anchor */"
+  r.check "MIMALLOC_NEW_THROWS (PR20-#4): fails closed with .error when anchor is missing"
+    (match missingRes with | .error _ => true | .ok _ => false)
+
+  -- 5. CLI parsing for all 4 new opt-in flags (all default false / empty)
+  let diag ← DiagnosticsState.init "emcc"
+  let sm ← SettingsManager.load cfg.emscriptenRoot
+  r.check "Settings: ELASTIC_STACK_INTRINSICS defaults to false" (!(sm.getBool "ELASTIC_STACK_INTRINSICS"))
+  let parsed ← parseArguments cfg diag {} sm #[
+    "-O2",
+    "-sERROR_ON_SIGNATURE_MISMATCH=1",
+    "-sWASM_NO_INLINE_FUNCS=lean_apply_16,lean_apply_m",
+    "-sMIMALLOC_NEW_THROWS=1",
+    "-sELASTIC_STACK_INTRINSICS=1",
+    "test.c"
+  ]
+  r.check "Settings: -sERROR_ON_SIGNATURE_MISMATCH=1" (parsed.settings.getBool "ERROR_ON_SIGNATURE_MISMATCH")
+  r.checkEq "Settings: -sWASM_NO_INLINE_FUNCS parsed" (parsed.settings.getList "WASM_NO_INLINE_FUNCS") #["lean_apply_16", "lean_apply_m"]
+  r.check "Settings: -sMIMALLOC_NEW_THROWS=1" (parsed.settings.getBool "MIMALLOC_NEW_THROWS")
+  r.check "Settings: -sELASTIC_STACK_INTRINSICS=1" (parsed.settings.getBool "ELASTIC_STACK_INTRINSICS")
+
 def main : IO UInt32 := do
   let r : TestRunner := { passed := ← IO.mkRef 0, failed := ← IO.mkRef 0 }
   testEncodings r
@@ -2154,6 +2330,7 @@ def main : IO UInt32 := do
   testFormalizationHardening r
   testIssues1To7Regression r
   testLocalColoringTailCallAndElasticStack r
+  testTier1GenericFeatures r
   let p ← r.passed.get
   let f ← r.failed.get
   IO.println s!"LeanEmscripten tests: {p} passed, {f} failed"

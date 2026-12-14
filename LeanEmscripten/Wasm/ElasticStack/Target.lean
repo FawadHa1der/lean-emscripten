@@ -204,6 +204,12 @@ def computeTarjanSccs (adj : Array (Array Nat)) : Array (Array Nat) := Id.run do
 
   return sccs
 
+/-- Returns `true` iff `nm` is one of the Elastic Linear Stack introspection intrinsics (`() -> i32`). -/
+def isElasticIntrinsicName (nm : String) : Bool :=
+  nm == "__lean_emscripten_elastic_stack_bytes" ||
+  nm == "__lean_emscripten_elastic_stack_limit" ||
+  nm == "__lean_emscripten_elastic_stack_depth"
+
 /--
 Compute the exact set of defined function indices (`nImp + ci`) to instrument with
 Elastic Linear Stack:
@@ -213,7 +219,7 @@ Elastic Linear Stack:
 - When `cfg.onlyList` is empty: adds between-SCC bridges (`reachFromCyc ∩ canReachCyc`)
   so no uninstrumented function ever sits on a path between two instrumented functions.
 - When `cfg.onlyList` is non-empty: surgically instruments ONLY functions matching `onlyList`!
-- Excludes `cfg.excludeList` and any function with non-storable reference-typed params/results.
+- Excludes `cfg.excludeList`, Elastic Stack intrinsics, and any function with non-storable reference-typed params/results.
 -/
 def computeElasticTargetSet (m : WasmModule) (cfg : ElasticStackConfig) : Std.HashSet Nat := Id.run do
   let nImp := m.numImportedFuncs
@@ -237,7 +243,7 @@ def computeElasticTargetSet (m : WasmModule) (cfg : ElasticStackConfig) : Std.Ha
 
   let matchesExclude (ci : Nat) : Bool :=
     match funcNameOf (nImp + ci) with
-    | some nm => cfg.excludeList.any (fun pat => globMatch pat nm)
+    | some nm => isElasticIntrinsicName nm || cfg.excludeList.any (fun pat => globMatch pat nm)
     | none => false
 
   let matchesOnly (ci : Nat) : Bool :=

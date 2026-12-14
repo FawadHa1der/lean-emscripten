@@ -498,6 +498,7 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
         validate := s.getBool "ELASTIC_STACK_VALIDATE"
         useLegacyExceptions := some (s.getBool "WASM_LEGACY_EXCEPTIONS")
       }
+      noInlineFuncs := s.getList "WASM_NO_INLINE_FUNCS"
       minifyImports := false
       minifyExports := false
       minifyImportedModules := false
@@ -816,6 +817,19 @@ def runLink (cfg : Config) (cache : Cache) (tf : TempFiles) (s0 : SettingsManage
   runWasmLd cfg tf ldFlags
   if cfg.skipSubprocs then
     return ()
+
+  -- Phase 5b: Link-time signature-mismatch stub check (`-sERROR_ON_SIGNATURE_MISMATCH=1`)
+  if s.getBool "ERROR_ON_SIGNATURE_MISMATCH" then
+    let linkedBytes ← IO.FS.readBinFile tempWasm
+    match Wasm.parseModule linkedBytes with
+    | .ok linkedMod =>
+      let stubs := Wasm.findSignatureMismatchStubs linkedMod
+      if !stubs.isEmpty then
+        let preview := String.intercalate ", " (stubs.extract 0 (min stubs.size 10)).toList
+        let more := if stubs.size > 10 then s!" (+{stubs.size - 10} more)" else ""
+        throw (IO.userError s!"error: wasm-ld generated {stubs.size} signature_mismatch stub(s) (calls to these trap with `unreachable` at runtime): {preview}{more}")
+    | .error e =>
+      throw (IO.userError s!"ERROR_ON_SIGNATURE_MISMATCH: failed to parse linked wasm '{tempWasm}': {e}")
 
   -- Phase 6: Pure Lean Emscript (finalize Wasm + metadata + Pure Lean JS compiler!)
   let sourceMapUrl : Option String :=
