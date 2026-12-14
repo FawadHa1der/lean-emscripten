@@ -349,6 +349,20 @@ def phaseLinkerSetup (s : SettingsManager) (fm : FeatureMatrix) (opts : EmccOpti
     if !ef.contains req then ef := ef.push req
   cur := cur.setRaw "EXPORTED_FUNCTIONS" (.list ef)
 
+  -- Fail-closed compatibility checks for Elastic Linear Stack (requires Multi-Memory, incompatible with
+  -- Asyncify, WASM2JS, dynamic linking, and split modules)
+  if cur.getBool "ELASTIC_STACK" then
+    if cur.getInt "ASYNCIFY" != 0 then
+      throw (IO.userError "emcc: error: ELASTIC_STACK=1 cannot be combined with ASYNCIFY")
+    if !cur.getBool "WASM" then
+      throw (IO.userError "emcc: error: ELASTIC_STACK=1 requires WebAssembly Multi-Memory and cannot be combined with WASM=0 (WASM2JS)")
+    if cur.getBool "SIDE_MODULE" then
+      throw (IO.userError "emcc: error: ELASTIC_STACK=1 is not supported with SIDE_MODULE")
+    if cur.getBool "MAIN_MODULE" then
+      throw (IO.userError "emcc: error: ELASTIC_STACK=1 is not supported with MAIN_MODULE")
+    if cur.getBool "SPLIT_MODULE" then
+      throw (IO.userError "emcc: error: ELASTIC_STACK=1 is not supported with SPLIT_MODULE")
+
   return cur
 
 /--
@@ -442,7 +456,7 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
   -- 1. Pure Lean Wasm optimization + instrumentation passes (replaces `wasm-opt`!)
   let needOpt := optLevel >= 1 || shrinkLevel >= 1 ||
     s.getBool "SAFE_HEAP" || s.getInt "ASYNCIFY" == 1 ||
-    s.getBool "ELASTIC_STACK" || s.getBool "WASM_TAIL_CALL" ||
+    s.getBool "ELASTIC_STACK" || s.getBool "WASM_TAIL_CALL" || s.getBool "WASM_TAIL_CALL_HOIST_SP" ||
     s.getInt "MEMORY64" == 2 || s.getBool "EMULATE_FUNCTION_POINTER_CASTS" ||
     (debugLevel == 0 && !hasSourceMap && !hasSepDwarf)
 
@@ -468,6 +482,7 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
       memory64Lowering := s.getInt "MEMORY64" == 2
       localColoring := s.getInt "WASM_LOCAL_COLORING" != 0
       tailCallOpt := s.getBool "WASM_TAIL_CALL"
+      tailCallHoistSp := s.getBool "WASM_TAIL_CALL_HOIST_SP"
       elasticStack := s.getBool "ELASTIC_STACK"
       elasticStackConfig := {
         segmentDepth := max 1 (s.getNat "ELASTIC_STACK_SEGMENT_DEPTH")
@@ -482,8 +497,14 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
       minifyExports := false
       minifyImportedModules := false
     }
-    let (optMod, _) := Wasm.optimizeWasmModule wasmMod optOpts
-    wasmMod := optMod
+    match Wasm.optimizeWasmModuleChecked wasmMod optOpts with
+    | .ok (optMod, _, stats?) =>
+      wasmMod := optMod
+      if s.getBool "ELASTIC_STACK_STATS" then
+        if let some msg := stats? then
+          IO.eprintln msg
+    | .error err =>
+      throw (IO.userError s!"emcc: error: {err}")
 
   -- 2. Pure Lean `wasm-ctor-eval` (when `-sEVAL_CTORS`)
   if s.getBool "EVAL_CTORS" && !s.getBool "SIDE_MODULE" then

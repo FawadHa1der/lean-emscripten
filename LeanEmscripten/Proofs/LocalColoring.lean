@@ -350,4 +350,249 @@ theorem localColoring_trace_equiv {Val Mem Glob Event : Type}
         rw [hr2]
         exact ⟨s2End, rfl, hpc', hstk', hmem', hglb'⟩
 
+-- ============================================================================
+-- Section 4: Direct Production Soundness Bridge (`Wasm.verifyLocalColoring`)
+-- ============================================================================
+
+/-- Projection of `liveIn : Array LocalBitSet` to a total predicate `Nat → Nat → Bool`. -/
+def liveBitSetFn (nLocals : Nat) (arr : Array LocalBitSet) (pc y : Nat) : Bool :=
+  if h : pc < arr.size then decide (y < nLocals) && arr[pc].test y else false
+
+/-- Projection of `succs : Array (Array Nat)` to a CFG successor relation `Nat → Nat → Prop`. -/
+def cfgSuccsRel (succs : Array (Array Nat)) (pc nextPc : Nat) : Prop :=
+  ∃ h : pc < succs.size, nextPc ∈ succs[pc].toList
+
+/-- Projection of `instrs : Array Instr` to a total program `Nat → Instr` (out-of-bounds = `nop`). -/
+def instrArrayProg (instrs : Array Instr) (pc : Nat) : Instr :=
+  if h : pc < instrs.size then instrs[pc] else .simple 0x01
+
+/-- Projection of `cmap : Array Nat` to a total coloring function `Nat → Nat`. -/
+def cmapArrayFn (cmap : Array Nat) (x : Nat) : Nat :=
+  if h : x < cmap.size then cmap[x] else x
+
+private theorem nat_all_true {n : Nat} {f : (i : Nat) → i < n → Bool}
+    (h : Nat.all n f = true) : ∀ i (hi : i < n), f i hi = true := by
+  induction n with
+  | zero => intro i hi; omega
+  | succ n ih =>
+    intro i hi
+    unfold Nat.all at h
+    simp only [Bool.and_eq_true] at h
+    by_cases hlt : i < n
+    · exact ih h.1 i hlt
+    · have heq : i = n := by omega
+      subst heq
+      exact h.2
+
+private theorem bitsetSubsetUpto_spec (a b : LocalBitSet) (nLocals : Nat)
+    (h : bitsetSubsetUpto a b nLocals = true) :
+    ∀ k, k < nLocals → a.test k = true → b.test k = true := by
+  intro k hk ha
+  unfold bitsetSubsetUpto at h
+  have hk' := nat_all_true h k hk
+  simp only [Bool.or_eq_true, Bool.not_eq_true', ha] at hk'
+  rcases hk' with hfalse | hb
+  · exact absurd hfalse (by decide)
+  · exact hb
+
+private theorem bitsetSubsetExceptUpto_spec (a b : LocalBitSet) (skip nLocals : Nat)
+    (h : bitsetSubsetExceptUpto a b skip nLocals = true) :
+    ∀ k, k < nLocals → k ≠ skip → a.test k = true → b.test k = true := by
+  intro k hk hne ha
+  unfold bitsetSubsetExceptUpto at h
+  have hk' := nat_all_true h k hk
+  simp only [Bool.or_eq_true, beq_iff_eq, Bool.not_eq_true', ha] at hk'
+  rcases hk' with (heq | hfalse) | hb
+  · exact absurd heq hne
+  · exact absurd hfalse (by decide)
+  · exact hb
+
+private theorem noWriteInterference_spec (outBs : LocalBitSet) (x nLocals : Nat) (cmap : Array Nat)
+    (h : noWriteInterference outBs x nLocals cmap = true) :
+    ∀ y, y < nLocals → y ≠ x → outBs.test y = true → cmap[y]! ≠ cmap[x]! := by
+  intro y hy hne hout
+  unfold noWriteInterference at h
+  have hy' := nat_all_true h y hy
+  simp only [Bool.or_eq_true, beq_iff_eq, Bool.not_eq_true', bne_iff_ne, hout] at hy'
+  rcases hy' with (heq | hfalse) | hneq
+  · exact absurd heq hne
+  · exact absurd hfalse (by decide)
+  · exact hneq
+
+/-- **Theorem LC-8 (Direct Production `Wasm.verifyLocalColoring` Soundness Bridge)**:
+Whenever the EXACT production verifier `Wasm.verifyLocalColoring` returns `true`:
+1. Every parameter `p < nParams` is mapped to itself (`cmapArrayFn cmap p = p`);
+2. Every non-parameter local `x ∈ [nParams, nLocals)` is mapped to a non-parameter slot `≥ nParams`;
+3. The induced `(instrArrayProg instrs, cfgSuccsRel succs, liveBitSetFn, cmapArrayFn cmap)`
+   satisfies **`ColoringSoundContract`** — directly discharging the hypothesis of
+   `localColoring_init_sim`, `localColoring_step_sim`, and `localColoring_trace_equiv`! -/
+theorem verifyLocalColoring_sound
+    (nParams : Nat) (oldNonParams newNonParams : Array ValType)
+    (instrs : Array Instr) (succs : Array (Array Nat))
+    (liveIn liveOut : Array LocalBitSet) (cmap : Array Nat)
+    (hOk : verifyLocalColoring nParams oldNonParams newNonParams instrs succs liveIn liveOut cmap = true) :
+    let nLocals := nParams + oldNonParams.size
+    (∀ p, p < nParams → cmapArrayFn cmap p = p) ∧
+    (∀ x, nParams ≤ x → x < nLocals → nParams ≤ cmapArrayFn cmap x) ∧
+    ColoringSoundContract (instrArrayProg instrs) (cfgSuccsRel succs)
+      (liveBitSetFn nLocals liveIn) (liveBitSetFn nLocals liveOut) (cmapArrayFn cmap) := by
+  dsimp only
+  unfold verifyLocalColoring at hOk
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hOk
+  rcases hOk with ⟨⟨⟨⟨⟨⟨⟨hCmapSz, hInSz⟩, hOutSz⟩, hSuccSz⟩, hParams⟩, hNonParams⟩, hNodes⟩, _⟩
+  have hParamId : ∀ p, p < nParams → cmapArrayFn cmap p = p := by
+    intro p hp
+    have hlt : p < cmap.size := by omega
+    have hp' := nat_all_true hParams p hp
+    simp only [beq_iff_eq] at hp'
+    unfold cmapArrayFn
+    rw [dite_eq_left hlt]
+    simpa [getElem!_pos cmap p hlt] using hp'
+  have hNonParamGe : ∀ x, nParams ≤ x → x < nParams + oldNonParams.size → nParams ≤ cmapArrayFn cmap x := by
+    intro x hge hlt
+    have hi : x - nParams < oldNonParams.size := by omega
+    have hcm : x < cmap.size := by omega
+    have hnp := nat_all_true hNonParams (x - nParams) hi
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hnp
+    have hadd : nParams + (x - nParams) = x := by omega
+    rw [hadd] at hnp
+    unfold cmapArrayFn
+    rw [dite_eq_left hcm]
+    simpa [getElem!_pos cmap x hcm] using hnp.1.1
+  refine ⟨hParamId, hNonParamGe, ?_⟩
+  refine {
+    edge_sub := ?_
+    get_in := ?_
+    set_in := ?_
+    other_in := ?_
+  }
+  · intro pc nextPc y ⟨hpcS, hmem⟩ hNextIn
+    have hpc : pc < instrs.size := by omega
+    have hNode := nat_all_true hNodes pc hpc
+    unfold verifyLocalColoringNode at hNode
+    simp only [Bool.and_eq_true] at hNode
+    have hEdges := Array.all_eq_true.mp hNode.1
+    unfold liveBitSetFn at hNextIn ⊢
+    split at hNextIn
+    · rename_i hNextInLt
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hNextIn
+      have hNextLt : nextPc < instrs.size := by omega
+      have hPcOutLt : pc < liveOut.size := by omega
+      rw [dite_eq_left hPcOutLt]
+      simp only [Bool.and_eq_true, decide_eq_true_eq]
+      refine ⟨hNextIn.1, ?_⟩
+      have hMemArr : ∃ idx, ∃ (hidx : idx < succs[pc].size), succs[pc][idx] = nextPc := by
+        rw [Array.mem_toList_iff] at hmem
+        exact Array.mem_iff_getElem.mp hmem
+      rcases hMemArr with ⟨idx, hidx, hget⟩
+      have hEdgeOk := hEdges idx (by simpa [getElem!_pos succs pc hpcS] using hidx)
+      simp only [getElem!_pos succs pc hpcS, hget, Bool.or_eq_true, Bool.not_eq_true', decide_eq_false_iff_not, Nat.not_lt] at hEdgeOk
+      rcases hEdgeOk with hge | hsub
+      · omega
+      · have hsub' := bitsetSubsetUpto_spec liveIn[nextPc]! liveOut[pc]! (nParams + oldNonParams.size) hsub y hNextIn.1
+        rw [getElem!_pos liveIn nextPc hNextInLt, getElem!_pos liveOut pc hPcOutLt] at hsub'
+        exact hsub' hNextIn.2
+    · exact absurd hNextIn (by decide)
+  · intro pc x hProg
+    unfold instrArrayProg at hProg
+    split at hProg
+    · rename_i hpc
+      have hNode := nat_all_true hNodes pc hpc
+      unfold verifyLocalColoringNode at hNode
+      simp only [Bool.and_eq_true] at hNode
+      have hIns := hNode.2
+      rw [getElem!_pos instrs pc hpc, hProg] at hIns
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hIns
+      have hPcInLt : pc < liveIn.size := by omega
+      have hPcOutLt : pc < liveOut.size := by omega
+      constructor
+      · unfold liveBitSetFn
+        rw [dite_eq_left hPcInLt]
+        simp only [Bool.and_eq_true, decide_eq_true_eq]
+        refine ⟨hIns.1.1, ?_⟩
+        simpa [getElem!_pos liveIn pc hPcInLt] using hIns.1.2
+      · intro y hyOut
+        unfold liveBitSetFn at hyOut ⊢
+        rw [dite_eq_left hPcOutLt] at hyOut
+        rw [dite_eq_left hPcInLt]
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hyOut ⊢
+        refine ⟨hyOut.1, ?_⟩
+        have hsub := bitsetSubsetUpto_spec liveOut[pc]! liveIn[pc]! (nParams + oldNonParams.size) hIns.2 y hyOut.1
+        rw [getElem!_pos liveOut pc hPcOutLt, getElem!_pos liveIn pc hPcInLt] at hsub
+        exact hsub hyOut.2
+    · cases hProg
+  · intro pc x hProg
+    unfold instrArrayProg at hProg
+    split at hProg
+    · rename_i hpc
+      have hNode := nat_all_true hNodes pc hpc
+      unfold verifyLocalColoringNode at hNode
+      simp only [Bool.and_eq_true] at hNode
+      have hIns := hNode.2
+      have hPcInLt : pc < liveIn.size := by omega
+      have hPcOutLt : pc < liveOut.size := by omega
+      have hSetOk : x < nParams + oldNonParams.size ∧
+          bitsetSubsetExceptUpto liveOut[pc]! liveIn[pc]! x (nParams + oldNonParams.size) = true ∧
+          noWriteInterference liveOut[pc]! x (nParams + oldNonParams.size) cmap = true := by
+        rcases hProg with hSet | hTee
+        · rw [getElem!_pos instrs pc hpc, hSet] at hIns
+          simp only [Bool.and_eq_true, decide_eq_true_eq] at hIns
+          exact ⟨hIns.1.1, hIns.1.2, hIns.2⟩
+        · rw [getElem!_pos instrs pc hpc, hTee] at hIns
+          simp only [Bool.and_eq_true, decide_eq_true_eq] at hIns
+          exact ⟨hIns.1.1, hIns.1.2, hIns.2⟩
+      constructor
+      · intro y hne hyOut
+        unfold liveBitSetFn at hyOut ⊢
+        rw [dite_eq_left hPcOutLt] at hyOut
+        rw [dite_eq_left hPcInLt]
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hyOut ⊢
+        refine ⟨hyOut.1, ?_⟩
+        have hsub := bitsetSubsetExceptUpto_spec liveOut[pc]! liveIn[pc]! x (nParams + oldNonParams.size) hSetOk.2.1 y hyOut.1 hne
+        rw [getElem!_pos liveOut pc hPcOutLt, getElem!_pos liveIn pc hPcInLt] at hsub
+        exact hsub hyOut.2
+      · intro y hne hyOut
+        unfold liveBitSetFn at hyOut
+        rw [dite_eq_left hPcOutLt] at hyOut
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hyOut
+        have hni := noWriteInterference_spec liveOut[pc]! x (nParams + oldNonParams.size) cmap hSetOk.2.2 y hyOut.1 hne
+        rw [getElem!_pos liveOut pc hPcOutLt] at hni
+        have hneq := hni hyOut.2
+        have hxCm : x < cmap.size := by omega
+        have hyCm : y < cmap.size := by omega
+        unfold cmapArrayFn
+        rw [dite_eq_left hxCm, dite_eq_left hyCm]
+        rw [getElem!_pos cmap y hyCm, getElem!_pos cmap x hxCm] at hneq
+        exact Ne.symm hneq
+    · rcases hProg with hSet | hTee
+      · cases hSet
+      · cases hTee
+  · intro pc hNonLoc y hyOut
+    unfold instrArrayProg at hNonLoc
+    split at hNonLoc
+    · rename_i hpc
+      have hNode := nat_all_true hNodes pc hpc
+      unfold verifyLocalColoringNode at hNode
+      simp only [Bool.and_eq_true] at hNode
+      have hIns := hNode.2
+      have hPcInLt : pc < liveIn.size := by omega
+      have hPcOutLt : pc < liveOut.size := by omega
+      unfold liveBitSetFn at hyOut ⊢
+      rw [dite_eq_left hPcOutLt] at hyOut
+      rw [dite_eq_left hPcInLt]
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hyOut ⊢
+      refine ⟨hyOut.1, ?_⟩
+      have hSub : bitsetSubsetUpto liveOut[pc]! liveIn[pc]! (nParams + oldNonParams.size) = true := by
+        rw [getElem!_pos instrs pc hpc] at hIns
+        cases hins : instrs[pc] <;> simp [hins, isLocalAccessInstr] at hNonLoc hIns
+        all_goals exact hIns
+      have hsub' := bitsetSubsetUpto_spec liveOut[pc]! liveIn[pc]! (nParams + oldNonParams.size) hSub y hyOut.1
+      rw [getElem!_pos liveOut pc hPcOutLt, getElem!_pos liveIn pc hPcInLt] at hsub'
+      exact hsub' hyOut.2
+    · rename_i hge
+      unfold liveBitSetFn at hyOut
+      split at hyOut
+      · omega
+      · exact absurd hyOut (by decide)
+
 end LeanEmscripten.Proofs

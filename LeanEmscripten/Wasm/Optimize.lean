@@ -32,8 +32,9 @@ structure WasmOptOptions where
   asyncifyIgnoreIndirect  : Bool := false
   asyncifyExportGlobals   : Bool := false
   memory64Lowering        : Bool := false
-  localColoring           : Bool := true
+  localColoring           : Bool := false
   tailCallOpt             : Bool := false
+  tailCallHoistSp         : Bool := false
   elasticStack            : Bool := false
   elasticStackConfig      : ElasticStackConfig := {}
   minifyImports           : Bool := false
@@ -1843,7 +1844,8 @@ local simplification/zero-local elimination/cross-block stack forwarding/packing
 function merging, and call-frequency function reordering), zero-memory trimming, stripping, and
 minification passes.
 -/
-def optimizeWasmModule (m : WasmModule) (opts : WasmOptOptions) : WasmModule × MinifyMapping := Id.run do
+private def optimizeWasmModuleAux (m : WasmModule) (opts : WasmOptOptions)
+    : WasmModule × MinifyMapping × Option String × Option String := Id.run do
   let mut mod := m
   if opts.fpcastEmu then
     mod := applyFpCastEmuPass mod
@@ -1925,14 +1927,26 @@ def optimizeWasmModule (m : WasmModule) (opts : WasmOptOptions) : WasmModule × 
       mod := dedupTypes mod true
       mod := reorderFunctionsByFrequency mod
 
-  -- Post-link tail-call promotion (`return_call` + safe `__stack_pointer` hoisting)
-  if opts.tailCallOpt && !opts.asyncify then
-    mod := applyTailCallOptPass mod true
+  -- Post-link tail-call promotion (`-sWASM_TAIL_CALL=1`) + optional shadow-SP hoisting (`-sWASM_TAIL_CALL_HOIST_SP=1`)
+  if (opts.tailCallOpt || opts.tailCallHoistSp) && !opts.asyncify then
+    mod := applyTailCallOptPass mod opts.tailCallHoistSp
 
-  -- Pure-Wasm Pthread-Safe Elastic Linear Stack (runs AFTER local coloring so spill frames are minimal,
+  -- Pure-Wasm Pthread-Safe Elastic Linear Stack (runs AFTER optional local coloring so spill frames are minimal,
   -- and BEFORE `stripOptSections` so `name` section is available for `ELASTIC_STACK_ONLY`/`EXCLUDE`!)
-  if opts.elasticStack && !opts.asyncify then
-    mod := (applyElasticStackPass mod opts.elasticStackConfig).wasmModule
+  let mut elasticErr? : Option String := none
+  let mut elasticStats? : Option String := none
+  if opts.elasticStack then
+    if opts.asyncify then
+      elasticErr? := some "ELASTIC_STACK=1 cannot be combined with ASYNCIFY"
+    else
+      let esRes := applyElasticStackPass mod opts.elasticStackConfig
+      if let some err := esRes.error? then
+        elasticErr? := some err
+      else if opts.elasticStackConfig.validate && !esRes.validated then
+        elasticErr? := some "ELASTIC_STACK=1 translation validation failed"
+      else
+        mod := esRes.wasmModule
+        elasticStats? := some s!"elastic-stack: instrumented {esRes.instrumentedCount}/{esRes.totalFuncs} functions (spillMemIdx={esRes.spillMemIdx}, validated={esRes.validated})"
 
   if opts.zeroFilledMemory then
     mod := trimZeroDataSegments mod
@@ -1942,6 +1956,22 @@ def optimizeWasmModule (m : WasmModule) (opts : WasmOptOptions) : WasmModule × 
       minifyImportsAndExports mod opts.minifyImports opts.minifyExports opts.minifyImportedModules
     else
       (mod, {})
-  return (modFinal, mapping)
+  return (modFinal, mapping, elasticErr?, elasticStats?)
+
+/--
+Checked entry point used by `Link.lean`: fails closed (`.error msg`) on any Elastic Stack
+compatibility or translation-validation failure and returns optional `-sELASTIC_STACK_STATS` summary.
+-/
+def optimizeWasmModuleChecked (m : WasmModule) (opts : WasmOptOptions)
+    : Except String (WasmModule × MinifyMapping × Option String) :=
+  let (modFinal, mapping, err?, stats?) := optimizeWasmModuleAux m opts
+  match err? with
+  | some e => .error e
+  | none => .ok (modFinal, mapping, stats?)
+
+/-- Backwards-compatible wrapper returning `(modFinal, mapping)`. -/
+def optimizeWasmModule (m : WasmModule) (opts : WasmOptOptions) : WasmModule × MinifyMapping :=
+  let (modFinal, mapping, _, _) := optimizeWasmModuleAux m opts
+  (modFinal, mapping)
 
 end LeanEmscripten.Wasm

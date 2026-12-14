@@ -155,38 +155,41 @@ def buildWasmCfg (instrs : Array Instr) : Option (Array (Array Nat)) := Id.run d
   let mut endOf : Std.HashMap Nat Nat := {}
   let mut catchesOf : Std.HashMap Nat (Array Nat) := {}
   let mut delegateOf : Std.HashMap Nat Nat := {}
-  let mut openStack : Array (UInt8 × Nat) := #[(0, 0)] -- kind=0 func frame
+  let mut funcEnd : Nat := n - 1
+  let mut openStack : Array (UInt8 × Option Nat) := #[(0, none)] -- kind=0 func frame (distinct from instrs[0]!)
 
   for i in [:n] do
     match instrs[i]! with
-    | .block _ => openStack := openStack.push (1, i)
-    | .loop _ => openStack := openStack.push (2, i)
-    | .«if» _ => openStack := openStack.push (3, i)
-    | .tryLegacy _ => openStack := openStack.push (4, i)
-    | .tryTable _ _ => openStack := openStack.push (5, i)
+    | .block _ => openStack := openStack.push (1, some i)
+    | .loop _ => openStack := openStack.push (2, some i)
+    | .«if» _ => openStack := openStack.push (3, some i)
+    | .tryLegacy _ => openStack := openStack.push (4, some i)
+    | .tryTable _ _ => openStack := openStack.push (5, some i)
     | .simple 0x05 => -- else
-      let some (k, oidx) := openStack.back? | return none
+      let some (k, some oidx) := openStack.back? | return none
       if k != 3 then return none
       elseOf := elseOf.insert oidx i
     | .catchLegacy _ | .simple 0x19 => -- catch / catch_all
-      let some (k, oidx) := openStack.back? | return none
+      let some (k, some oidx) := openStack.back? | return none
       if k != 4 then return none
       let prev := catchesOf.getD oidx #[]
       catchesOf := catchesOf.insert oidx (prev.push (i + 1))
     | .delegate d =>
-      let some (k, oidx) := openStack.back? | return none
+      let some (k, some oidx) := openStack.back? | return none
       if k != 4 then return none
       endOf := endOf.insert oidx i
       delegateOf := delegateOf.insert oidx d
       openStack := openStack.pop
     | .simple 0x0b => -- end
-      let some (_, oidx) := openStack.back? | return none
-      if openStack.size == 1 then
-        -- Function end
-        endOf := endOf.insert 0 i
-      else
+      match openStack.back? with
+      | none => return none
+      | some (_, none) =>
+        -- Function end: stored in `funcEnd`, NEVER overwriting `endOf[0]`!
+        funcEnd := i
+        openStack := openStack.pop
+      | some (_, some oidx) =>
         endOf := endOf.insert oidx i
-      openStack := openStack.pop
+        openStack := openStack.pop
     | _ => pure ()
 
   if !openStack.isEmpty then return none
@@ -194,7 +197,6 @@ def buildWasmCfg (instrs : Array Instr) : Option (Array (Array Nat)) := Id.run d
   -- Pass 2: Compute exact CFG successors for every instruction index `0 .. n - 1`.
   let exitNode := n
   let mut succs : Array (Array Nat) := Array.replicate n #[]
-  let funcEnd := endOf.getD 0 (n - 1)
   let mut frames : Array CfgBlockInfo := #[{ kind := 0, openIdx := 0, endIdx := funcEnd }]
 
   let labelTarget (fs : Array CfgBlockInfo) (depth : Nat) : Option Nat :=
@@ -340,6 +342,42 @@ def computeBackwardLiveness (instrs : Array Instr) (succs : Array (Array Nat))
       return some (liveIn, liveOut)
   return none
 
+/-- Pure check: every bit `k < nLocals` set in `a` is also set in `b`. -/
+@[inline] def bitsetSubsetUpto (a b : LocalBitSet) (nLocals : Nat) : Bool :=
+  Nat.all nLocals fun k _ => !a.test k || b.test k
+
+/-- Pure check: every bit `k < nLocals` with `k ≠ skip` set in `a` is also set in `b`. -/
+@[inline] def bitsetSubsetExceptUpto (a b : LocalBitSet) (skip nLocals : Nat) : Bool :=
+  Nat.all nLocals fun k _ => k == skip || !a.test k || b.test k
+
+/-- Pure check: no live-out local `y ≠ x` shares color `cmap[x]!`. -/
+@[inline] def noWriteInterference (outBs : LocalBitSet) (x nLocals : Nat) (cmap : Array Nat) : Bool :=
+  Nat.all nLocals fun y _ => y == x || !outBs.test y || cmap[y]! != cmap[x]!
+
+/-- Pure check: pairwise distinct colors for all locals live at function entry (`pc = 0`). -/
+@[inline] def entryNonInterference (in0 : LocalBitSet) (nLocals : Nat) (cmap : Array Nat) : Bool :=
+  Nat.all nLocals fun x _ =>
+    !in0.test x || Nat.all nLocals fun y _ => y == x || !in0.test y || cmap[x]! != cmap[y]!
+
+/-- Pure per-node dataflow & interference verifier for instruction index `i`. -/
+def verifyLocalColoringNode (nLocals n : Nat) (instrs : Array Instr) (succs : Array (Array Nat))
+    (liveIn liveOut : Array LocalBitSet) (cmap : Array Nat) (i : Nat) : Bool :=
+  let outBs := liveOut[i]!
+  let inBs := liveIn[i]!
+  let edgesOk := (succs[i]!).all fun s =>
+    !(s < n) || bitsetSubsetUpto liveIn[s]! outBs nLocals
+  let instrOk :=
+    match instrs[i]! with
+    | .localGet x =>
+      decide (x < nLocals) && inBs.test x && bitsetSubsetUpto outBs inBs nLocals
+    | .localSet x | .localTee x =>
+      decide (x < nLocals) &&
+      bitsetSubsetExceptUpto outBs inBs x nLocals &&
+      noWriteInterference outBs x nLocals cmap
+    | _ =>
+      bitsetSubsetUpto outBs inBs nLocals
+  edgesOk && instrOk
+
 /--
 Formally verified soundness checker for a proposed local coloring `cmap`:
 1. `cmap` has length `nParams + oldNonParams.size`, keeps every parameter `p < nParams` fixed (`cmap[p] = p`),
@@ -350,57 +388,25 @@ Formally verified soundness checker for a proposed local coloring `cmap`:
    for every `y ∈ liveOut[i]` with `y ≠ x`, `cmap[x] ≠ cmap[y]`.
 4. **Entry Non-Interference (Zero-Init Soundness)**: For every `x, y ∈ liveIn[0]` with `x ≠ y`,
    `cmap[x] ≠ cmap[y]`.
+Direct soundness bridge `verifyLocalColoring_sound` is mechanically proved in `LeanEmscripten/Proofs/LocalColoring.lean`.
 -/
 def verifyLocalColoring (nParams : Nat) (oldNonParams newNonParams : Array ValType)
     (instrs : Array Instr) (succs : Array (Array Nat))
-    (liveIn liveOut : Array LocalBitSet) (cmap : Array Nat) : Bool := Id.run do
+    (liveIn liveOut : Array LocalBitSet) (cmap : Array Nat) : Bool :=
   let nLocals := nParams + oldNonParams.size
   let newTotal := nParams + newNonParams.size
-  if cmap.size != nLocals then return false
-  if liveIn.size != instrs.size || liveOut.size != instrs.size || succs.size != instrs.size then
-    return false
-
-  -- 1. Parameter identity & ValType preservation
-  for p in [:nParams] do
-    if cmap[p]! != p then return false
-  for i in [:oldNonParams.size] do
-    let dst := cmap[nParams + i]!
-    if dst < nParams || dst >= newTotal then return false
-    if newNonParams[dst - nParams]! != oldNonParams[i]! then return false
-
-  -- 2. Dataflow inequalities + write-vs-live interference
   let n := instrs.size
-  for i in [:n] do
-    let outBs := liveOut[i]!
-    let inBs := liveIn[i]!
-    for s in succs[i]! do
-      if s < n then
-        if !liveIn[s]!.isSubsetOf outBs then return false
-    match instrs[i]! with
-    | .localGet x =>
-      if x >= nLocals then return false
-      if !inBs.test x || !outBs.isSubsetOf inBs then return false
-    | .localSet x | .localTee x =>
-      if x >= nLocals then return false
-      if !(outBs.clear x).isSubsetOf inBs then return false
-      -- Non-interference with every live-out local y ≠ x
-      let cx := cmap[x]!
-      for y in outBs.toIndices nLocals do
-        if y != x && cmap[y]! == cx then return false
-    | _ =>
-      if !outBs.isSubsetOf inBs then return false
-
-  -- 3. Entry non-interference (protects all parameters & zero-initialized locals live at entry)
-  if n > 0 then
-    let entryLive := liveIn[0]!.toIndices nLocals
-    for a in [:entryLive.size] do
-      let x := entryLive[a]!
-      let cx := cmap[x]!
-      for b in [a + 1 : entryLive.size] do
-        let y := entryLive[b]!
-        if cmap[y]! == cx then return false
-
-  return true
+  decide (cmap.size = nLocals) &&
+  decide (liveIn.size = n) &&
+  decide (liveOut.size = n) &&
+  decide (succs.size = n) &&
+  (Nat.all nParams fun p _ => cmap[p]! == p) &&
+  (Nat.all oldNonParams.size fun i _ =>
+    let dst := cmap[nParams + i]!
+    decide (nParams ≤ dst) && decide (dst < newTotal) &&
+    newNonParams[dst - nParams]! == oldNonParams[i]!) &&
+  (Nat.all n fun i _ => verifyLocalColoringNode nLocals n instrs succs liveIn liveOut cmap i) &&
+  (if n == 0 then true else entryNonInterference liveIn[0]! nLocals cmap)
 
 /--
 Pure-Lean liveness-based local graph coloring pass for a single Wasm function.

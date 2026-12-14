@@ -1,15 +1,15 @@
 # Formal Verification Architecture & Engineering Boundaries
 
-`lean-emscripten` includes **160 machine-checked public theorems** across 10 proof modules, compiled and verified automatically by the Lean 4 kernel (`v4.36.0`) on every `lake build`:
+`lean-emscripten` includes **164 machine-checked public theorems** across 10 proof modules, compiled and verified automatically by the Lean 4 kernel (`v4.36.0`) on every `lake build`:
 
 - **Zero `sorry` / `admit`**
 - **Zero compiler warnings**
 - **Zero `native_decide` / `bv_decide` / `Lean.ofReduceBool` / `Lean.trustCompiler`** — **standard Lean kernel axioms only** (`propext`, `Classical.choice`, `Quot.sound`)
-- **Direct production proofs** over `lean-emscripten` Wasm/JS/compiler passes + parametric small-step operational trace-preserving simulation for recursive-to-iterative Elastic Linear Stack lowering
+- **Direct production proofs** over `lean-emscripten` Wasm/JS/compiler passes, explicitly distinguished below from **abstract algorithm models** (which complement end-to-end differential tests rather than replacing them)
 
 ---
 
-## Proof Suite Inventory (160 Public Theorems)
+## Proof Suite Inventory (164 Public Theorems)
 
 | Module | Public Theorems | Scope |
 |---|---|---|
@@ -17,9 +17,9 @@
 | [`LeanEmscripten/Proofs/Encodings.lean`](../LeanEmscripten/Proofs/Encodings.lean) | **15** | Direct production `ByteArray` round-trips for `decodeUleb`/`encodeUleb` and `decodeSleb`/`encodeSleb` with arbitrary prefix/suffix slices; exact `ulebByteLen` & `slebByteLen` byte-length characterization; disjointness of non-negative SLEB128 first bytes from Wasm `BlockType` tags (`0x40`, `ValType`); direct production `decodeVlq`/`encodeVlq`, `Base64` alphabet bijection, `Utils` alignment, and `parseRadixDigit?`/`parseRadixNat?` radix soundness proofs |
 | [`LeanEmscripten/Proofs/WasmBinary.lean`](../LeanEmscripten/Proofs/WasmBinary.lean) | **12** | Direct production binary parser↔encoder round-trips (`readByte`, `readBytes`, `readUleb`, `readSleb`, `readLE32`, `readLE64`, `readValType`/`pushValType` incl. WasmGC typed refs, `readLimits`/`pushLimits`, `readBlockType`/`pushBlockType`, single- & multi-memory `readMemArg`/`pushMemArg`, `readInstr`/`encodeInstr` across **44 instruction constructors** covering MVP, EH, tail calls, refs, all 6 WasmGC `0xfb`, all 11 bulk/table `0xfc`, all 5 SIMD128 `0xfd`, and `0xfe` atomics, plus `readString`/`pushString` exact UTF-8 byte framing) |
 | [`LeanEmscripten/Proofs/WasmPasses.lean`](../LeanEmscripten/Proofs/WasmPasses.lean) | **23** | Direct production Wasm optimization & finalization passes: `packLocalDecls` (4 theorems: exact local-sequence preservation, strict positive counts, adjacent distinctness, size bound `≤ vts.size`); `remapBlockType`/`remapInstrTypes` functor identity & composition laws; `dedupTypes` WasmGC & trivial-module preservation; `stripOptSections` semantic-section preservation, debug/metadata completeness & idempotence; `legalizeFuncType` zero-`i64` guarantee, exact arity expansion, identity on `i64`-free types & idempotence; `rewriteImportModules` functor laws & module-shape preservation; `instrStackArity` control-flow conservatism (`block`/`loop`/`if`/`else`/`end`/`br`/`br_if`/`br_table`/`return`/`unreachable`); `trimZeroDataSegments` non-data section preservation |
-| [`LeanEmscripten/Proofs/LocalColoring.lean`](../LeanEmscripten/Proofs/LocalColoring.lean) | **7** | Direct production `Wasm.remapInstrLocal` functor laws & verbatim preservation of all non-local Wasm instructions; `Wasm.colorModuleLocals` module-section isolation; WebAssembly zero-initialization entry soundness; **parametric small-step trace-preserving simulation directly over production `Wasm.Instr`** (`localColoring_step_sim`, `localColoring_trace_equiv`) proving exact event-trace, linear-memory, globals, and operand-stack identity for every coloring passing `verifyLocalColoring` |
-| [`LeanEmscripten/Proofs/TailCallOpt.lean`](../LeanEmscripten/Proofs/TailCallOpt.lean) | **6** | Direct production `Wasm.TailCallOpt` load/store disjointness, `emitSpRestore`/`matchSpRestoreAt` exact round-trip, and `applyTailCallOptPass` module-section isolation; **tail-call promotion trace equivalence & constant $O(1)$ native stack depth** (`tailCallPromote_equiv_and_O1_depth`); **non-escaping `__stack_pointer` epilogue hoisting memory/trace equivalence & constant $O(1)$ shadow-stack bound** (`spHoist_sound`, `spHoist_shadow_budget`) |
-| [`LeanEmscripten/Proofs/ElasticStack.lean`](../LeanEmscripten/Proofs/ElasticStack.lean) | **9** | Direct production `Wasm.allStorableTypes` closure & `Wasm.applyElasticStackPass` exact identity on acyclic/empty target sets; **arbitrary $K$-segment unwind/rewind LIFO bijection** (`elastic_singleSegment_roundtrip`, `elastic_multiSegment_roundtrip`); **C++ shadow-stack (`__stack_pointer`) pinning invariance** across arbitrary spills (`elastic_shadowSp_pinned_invariant`); **master recursive-to-iterative trace-preserving simulation, exception transparency, Memory 0 isolation, & strict native depth bound $\le D_{\text{seg}}$** (`stepElastic_depth_bound`, `runElasticSteps_depth_bound`, `elastic_simulates_recursive_aux`, `elastic_equiv_and_bounded_depth`) |
+| [`LeanEmscripten/Proofs/LocalColoring.lean`](../LeanEmscripten/Proofs/LocalColoring.lean) | **8** | **Direct production:** `Wasm.remapInstrLocal` functor laws & verbatim preservation of non-local instructions; `Wasm.colorModuleLocals` module-section isolation; `verifyLocalColoring_sound` directly bridging production `Wasm.verifyLocalColoring = true` into `ColoringSoundContract` + param identity + non-param separation. **Parametric operational model (modulo CFG soundness of `buildWasmCfg`):** `localColoring_init_sim`, `localColoring_step_sim`, `localColoring_trace_equiv` over production `Wasm.Instr` |
+| [`LeanEmscripten/Proofs/TailCallOpt.lean`](../LeanEmscripten/Proofs/TailCallOpt.lean) | **7** | **Direct production (6 theorems):** `isMemLoadOp`/`isMemStoreOp` disjointness, `emitSpRestore`/`matchSpRestoreAt` exact round-trip, `applyTailCallOptPass` module-section isolation, `matchShadowSpPrologue_verified_global` & `detectNonEscapingShadowSp_verified_global` (only accepts verified `__stack_pointer`, guarding Bug B2), and `detectNonEscapingShadowSp_rejects_nonTailCall` (rejects intervening non-tail calls, guarding Bug B3). **Abstract model (1 theorem):** `tailCallPromote_equiv_and_O1_depth` |
+| [`LeanEmscripten/Proofs/ElasticStack.lean`](../LeanEmscripten/Proofs/ElasticStack.lean) | **11** | **Direct production (5 theorems):** `allStorableTypes_append`, `applyElasticStackPass_noop_of_empty_targets`, `validateElasticStructural_sound` (imports/datas/memories/tables/exports preservation), `validateElasticModule_mem0_isolation` (every generated helper instruction touches only `spillMemIdx`), and `buildEnsureHelperBody_has_overflow_and_capacity_guards` (u32 wrap, strict capacity, and `memory.grow == -1` traps, guarding Bug B8). **Abstract algorithm/CEK models (6 theorems):** `elastic_singleSegment_roundtrip`, `elastic_multiSegment_roundtrip`, `stepElastic_depth_bound`, `runElasticSteps_depth_bound`, `elastic_simulates_recursive_aux`, `elastic_equiv_and_bounded_depth` |
 | [`LeanEmscripten/Proofs/ConfigAndPorts.lean`](../LeanEmscripten/Proofs/ConfigAndPorts.lean) | **14** | Direct production `FeatureMatrix` proofs (`disable` overrides `enable`, `enable` override when not disabled, `WASM2JS` disables growable ArrayBuffers, 4-platform browser/Node version monotonicity, no dead features, `autoEnableFeatures` no-op); compile-time kernel audit of **all 29 official + contrib `Ports.allOfficialPorts`** (exact count 29, pairwise distinct names, non-empty name + `https://` URL + 128-char lowercase hex SHA-512 on every port, dependency closure, strict topological ordering, and **global transitive DAG acyclicity** `¬ PortTransDep a a`); direct `SystemLibs` ABI mutual exclusion (`mtSuffixAndFlags`, `ehSuffixAndFlags`, `sjljSuffixAndFlags`) |
 | [`LeanEmscripten/Proofs/JsAndCompiler.lean`](../LeanEmscripten/Proofs/JsAndCompiler.lean) | **7** | Direct production `Js.minInitChars`/`minLaterChars` validity & injectivity; `Js.shortIdent` identifier validity and **global collision-freedom** (`Js.shortIdent a = Js.shortIdent b → a = b` across all `Nat`); `Js.jsReservedNames` zero duplicates & complete 40-keyword ES6 coverage; `Wasm.shortIdent` validity & **global collision-freedom** (`Wasm.shortIdent a = Wasm.shortIdent b → a = b`); `ResponseFile.escapeResponseChars` universal POSIX double-quote round-trip & `escapeResponseArg` quoting/empty-arg invariants |
 | [`LeanEmscripten/Proofs/IssueFixes.lean`](../LeanEmscripten/Proofs/IssueFixes.lean) | **31** | Direct production regression-prevention theorems covering Issues #1–#7, cold-cache `libc-mt`, parallel system-library builds, and `Wasm2Js` |
@@ -31,13 +31,13 @@
 Because all 10 proof modules are imported by [`LeanEmscripten.lean`](../LeanEmscripten.lean), every standard build checks every theorem automatically:
 
 ```bash
-# 1. Build entire toolchain + kernel-check all 160 theorems
+# 1. Build entire toolchain + kernel-check all 164 theorems
 lake build
 
 # 2. Verify zero sorry / native_decide / bv_decide in proof files
 rg '\bsorry\b|\badmit\b|native_decide|bv_decide|^axiom ' LeanEmscripten/Proofs.lean LeanEmscripten/Proofs/
 
-# 3. Run #print axioms audit across all 160 public theorems (must show ONLY propext / Classical.choice / Quot.sound)
+# 3. Run #print axioms audit across all 164 public theorems (must show ONLY propext / Classical.choice / Quot.sound)
 python3 - << 'EOF'
 import glob, re, subprocess
 files = ["LeanEmscripten/Proofs.lean"] + sorted(glob.glob("LeanEmscripten/Proofs/*.lean"))
@@ -99,9 +99,9 @@ Formal proofs in Lean **cannot** replace tests at external trust boundaries, bec
 4. **OS, filesystem, process, and build-system integration:** `emcmake`, `emconfigure`, `emmake`, file locking, symlinks, Windows `.cmd` wrappers, and standalone zero-`emsdk` distributions.
 
 For Tier 3, our test suites remain essential and permanently complementary to the proof suite:
-- Unit tests: `.lake/build/bin/lean-emscripten-test` (490 / 490)
+- Unit tests: `.lake/build/bin/lean-emscripten-test` (506 / 506)
 - E2E & strict `env -i` LLVM-only isolation suite: [`scripts/verify_e2e.sh`](../scripts/verify_e2e.sh) (235 / 235)
-- Elastic Linear Stack, Local Coloring & Tail-Call E2E suite: [`scripts/verify_elastic_stack.sh`](../scripts/verify_elastic_stack.sh) (14 / 14) + headless Chrome 159 DedicatedWorker/pthread test [`scripts/verify_chrome_worker_elastic.mjs`](../scripts/verify_chrome_worker_elastic.mjs)
+- Elastic Linear Stack, Local Coloring & Tail-Call E2E suite: [`scripts/verify_elastic_stack.sh`](../scripts/verify_elastic_stack.sh) (27 / 27) + headless Chrome 159 DedicatedWorker/pthread test [`scripts/verify_chrome_worker_elastic.mjs`](../scripts/verify_chrome_worker_elastic.mjs)
 - Official upstream Emscripten 7.0.3 differential parity: [`scripts/verify_upstream_core.sh`](../scripts/verify_upstream_core.sh) (246 / 246)
 - Real-world stress test: `FawadHa1der/lean4@qed64-wasm64` + `QED64` (97 / 97 `GATE PASSED`)
 

@@ -505,9 +505,9 @@ else
 fi
 
 # ==============================================================================
-# TEST 9: Pillar 2 Tail-Call Promotion (`-mtail-call` / `-sWASM_TAIL_CALL=1`)
+# TEST 9: Pillar 2 Tail-Call Promotion (`-mtail-call -sWASM_TAIL_CALL=1 -sWASM_TAIL_CALL_HOIST_SP=1`)
 # ==============================================================================
-echo "--- Test 9: -mtail-call mutual tail recursion (depth 500,000, NO ELASTIC_STACK) under 384 KiB ---"
+echo "--- Test 9: -mtail-call + -sWASM_TAIL_CALL=1 mutual tail recursion (depth 500,000) + B3 SP escape ---"
 cat > "$TMP_DIR/t9_tail.c" <<'EOF'
 #include <stdio.h>
 #include <stdint.h>
@@ -532,11 +532,53 @@ int main(void) {
 }
 EOF
 
-if "$BIN/emcc" -O2 -mtail-call "$TMP_DIR/t9_tail.c" -o "$TMP_DIR/t9_tc.js" >"$TMP_DIR/t9_tc.log" 2>&1; then
+if "$BIN/emcc" -O2 -mtail-call -sWASM_TAIL_CALL=1 -sWASM_TAIL_CALL_HOIST_SP=1 \
+    "$TMP_DIR/t9_tail.c" -o "$TMP_DIR/t9_tc.js" >"$TMP_DIR/t9_tc.log" 2>&1; then
   OUT9="$("$NODE_BIN" --stack-size=384 "$TMP_DIR/t9_tc.js" 2>&1)"
-  check_eq "T9: -mtail-call mutual tail recursion depth 500,000 succeeds in O(1) stack" "$OUT9" "TAIL_500K=125000250000"
+  check_eq "T9a: -mtail-call -sWASM_TAIL_CALL=1 mutual tail recursion depth 500,000 succeeds in O(1) stack" "$OUT9" "TAIL_500K=125000250000"
 else
-  fail "T9: -mtail-call compile" "$(tail -n 8 "$TMP_DIR/t9_tc.log")"
+  fail "T9a: -mtail-call compile" "$(tail -n 8 "$TMP_DIR/t9_tc.log")"
+fi
+
+# Test 9b (Bug B3): indirect __stack_pointer escape via emscripten_stack_get_current()
+# Compile to .o without Clang -mtail-call so LLVM emits `call tail_callee; sp += K; return`,
+# then link with -sWASM_TAIL_CALL=1 -sWASM_TAIL_CALL_HOIST_SP=1 to verify our post-link
+# TailCallOpt pass refuses to hoist when an intervening call (`emscripten_stack_get_current`) exists!
+cat > "$TMP_DIR/t9_b3.c" <<'EOF'
+#include <stdio.h>
+#include <stdint.h>
+#include <emscripten/stack.h>
+
+__attribute__((noinline))
+int tail_callee(volatile int* p) {
+  volatile int clobber[16];
+  for (int i = 0; i < 16; i++) clobber[i] = 0x12345678;
+  return *p + (clobber[0] - 0x12345678);
+}
+
+__attribute__((noinline))
+int caller(int x) {
+  volatile int buf[8];
+  buf[0] = x;
+  uintptr_t sp = emscripten_stack_get_current();
+  volatile int* p = (volatile int*)sp;
+  *p = 0;
+  return tail_callee(p);
+}
+
+int main(void) {
+  printf("B3=%d\n", caller(0));
+  return 0;
+}
+EOF
+
+if "$BIN/emcc" -O2 -c "$TMP_DIR/t9_b3.c" -o "$TMP_DIR/t9_b3.o" >"$TMP_DIR/t9_b3.log" 2>&1 && \
+   "$BIN/emcc" -O2 -sWASM_TAIL_CALL=1 -sWASM_TAIL_CALL_HOIST_SP=1 \
+     "$TMP_DIR/t9_b3.o" -o "$TMP_DIR/t9_b3.js" >>"$TMP_DIR/t9_b3.log" 2>&1; then
+  OUT9B="$("$NODE_BIN" "$TMP_DIR/t9_b3.js" 2>&1)"
+  check_eq "T9b (B3): post-link TailCallOpt refuses SP hoist across emscripten_stack_get_current()" "$OUT9B" "B3=0"
+else
+  fail "T9b (B3): compile" "$(tail -n 8 "$TMP_DIR/t9_b3.log")"
 fi
 
 # ==============================================================================
@@ -590,6 +632,285 @@ if "$BIN/em++" -O2 -sMEMORY64=1 -fwasm-exceptions -sWASM_LEGACY_EXCEPTIONS=1 \
   check_eq "T10: differential trace/memory/float/EH hash matches uninstrumented byte-for-byte" "$ES10" "$ORIG10"
 else
   fail "T10: differential compile" "$(tail -n 10 "$TMP_DIR/t10_es.log")"
+fi
+
+# ==============================================================================
+# TEST 11: Opt-In Flag Gating, Fail-Closed Compatibility, & -sELASTIC_STACK_STATS=1
+# ==============================================================================
+echo "--- Test 11: Opt-in flag gating, fail-closed modes, and -sELASTIC_STACK_STATS=1 ---"
+"$BIN/emcc" -O2 "$TMP_DIR/t2_mutual.c" -o "$TMP_DIR/t11_def.js" >"$TMP_DIR/t11_def.log" 2>&1
+"$BIN/emcc" -O2 -sWASM_LOCAL_COLORING=0 "$TMP_DIR/t2_mutual.c" -o "$TMP_DIR/t11_off.js" >"$TMP_DIR/t11_off.log" 2>&1
+if cmp -s "$TMP_DIR/t11_def.wasm" "$TMP_DIR/t11_off.wasm"; then
+  pass "T11a: plain -O2 emits byte-identical .wasm to -O2 -sWASM_LOCAL_COLORING=0 (opt-in)"
+else
+  fail "T11a: plain -O2 differs from -sWASM_LOCAL_COLORING=0" "wasm bytes differ"
+fi
+
+if "$BIN/emcc" -O2 -sWASM_LOCAL_COLORING=1 "$TMP_DIR/t2_mutual.c" -o "$TMP_DIR/t11_lc.js" >"$TMP_DIR/t11_lc.log" 2>&1; then
+  OUT11LC="$("$NODE_BIN" --stack-size=8192 "$TMP_DIR/t11_lc.js" 2>&1)"
+  check_eq "T11b: opt-in -sWASM_LOCAL_COLORING=1 produces identical runtime output" "$OUT11LC" "$REF2"
+else
+  fail "T11b: -sWASM_LOCAL_COLORING=1 compile" "$(tail -n 6 "$TMP_DIR/t11_lc.log")"
+fi
+
+for bad_flag in "-sASYNCIFY=1" "-sWASM=0" "-sSIDE_MODULE=1"; do
+  if "$BIN/emcc" -O2 -sELASTIC_STACK=1 "$bad_flag" "$TMP_DIR/t1_deep.c" -o "$TMP_DIR/t11_bad.js" >"$TMP_DIR/t11_bad.log" 2>&1; then
+    fail "T11c: -sELASTIC_STACK=1 $bad_flag should fail closed" "exited 0"
+  else
+    if grep -q "error:" "$TMP_DIR/t11_bad.log"; then
+      pass "T11c: -sELASTIC_STACK=1 $bad_flag fails closed with explicit error"
+    else
+      fail "T11c: -sELASTIC_STACK=1 $bad_flag missing error message" "$(cat "$TMP_DIR/t11_bad.log")"
+    fi
+  fi
+done
+
+if "$BIN/emcc" -O2 -sELASTIC_STACK=1 -sELASTIC_STACK_STATS=1 "$TMP_DIR/t1_deep.c" -o "$TMP_DIR/t11_stats.js" >"$TMP_DIR/t11_stats.log" 2>&1; then
+  if grep -q "elastic-stack:" "$TMP_DIR/t11_stats.log"; then
+    pass "T11d: -sELASTIC_STACK_STATS=1 reports instrumentation summary"
+  else
+    fail "T11d: -sELASTIC_STACK_STATS=1 missing summary" "$(cat "$TMP_DIR/t11_stats.log")"
+  fi
+else
+  fail "T11d: -sELASTIC_STACK_STATS=1 compile" "$(tail -n 6 "$TMP_DIR/t11_stats.log")"
+fi
+
+# ==============================================================================
+# TEST 12 (Bug B4): Uncaught C++ Exception Escaping Instrumented Function Into Uninstrumented main
+# ==============================================================================
+echo "--- Test 12 (B4): Uncaught C++ exception escaping instrumented callee into uninstrumented caller ---"
+cat > "$TMP_DIR/t12_b4.cpp" <<'EOF'
+#include <cstdio>
+#include <stdexcept>
+
+__attribute__((noinline))
+static int rec(int n, int boom) {
+  volatile int x = n;
+  if (boom && n == 1) throw std::runtime_error("escape");
+  if (n <= 0) return 0;
+  return rec(n - 1, boom) + x;
+}
+
+int main() {
+  int caught = 0;
+  try {
+    rec(20, 1);
+  } catch (const std::runtime_error&) {
+    caught = 1;
+  }
+  int r1 = rec(20, 0);
+  int r2 = rec(5, 0);
+  std::printf("caught=%d r1=%d r2=%d\n", caught, r1, r2);
+  return 0;
+}
+EOF
+
+"$BIN/em++" -O2 -fwasm-exceptions -sWASM_LEGACY_EXCEPTIONS=1 "$TMP_DIR/t12_b4.cpp" -o "$TMP_DIR/t12_orig.js" >"$TMP_DIR/t12_orig.log" 2>&1
+ORIG12="$("$NODE_BIN" "$TMP_DIR/t12_orig.js" 2>&1)"
+if "$BIN/em++" -O2 -fwasm-exceptions -sWASM_LEGACY_EXCEPTIONS=1 \
+    -sELASTIC_STACK=1 -sELASTIC_STACK_SEGMENT_DEPTH=8 \
+    "$TMP_DIR/t12_b4.cpp" -o "$TMP_DIR/t12_es.js" >"$TMP_DIR/t12_es.log" 2>&1; then
+  ES12="$("$NODE_BIN" "$TMP_DIR/t12_es.js" 2>&1)"
+  check_eq "T12 (B4): uncaught C++ exception into main preserves gDepth/gState for subsequent calls" "$ES12" "$ORIG12"
+else
+  fail "T12 (B4): compile" "$(tail -n 8 "$TMP_DIR/t12_es.log")"
+fi
+
+# ==============================================================================
+# TEST 13 (Bug B5): Wasm -> JS -> wasmTable.get(fnPtr) Callback While gDepth != 0
+# ==============================================================================
+echo "--- Test 13 (B5): Wasm -> JS -> wasmTable.get(fnPtr) callback while gDepth != 0 ---"
+cat > "$TMP_DIR/t13_b5.c" <<'EOF'
+#include <stdio.h>
+#include <emscripten.h>
+
+typedef int (*rec_fn)(int);
+
+__attribute__((noinline))
+static int rec_b(int n) {
+  volatile int x = n;
+  if (n <= 0) return 1;
+  return rec_b(n - 1) * 3 + x;
+}
+
+__attribute__((noinline))
+static int rec_a(int n, rec_fn cb) {
+  volatile int x = n;
+  if (n == 5) {
+    int r = EM_ASM_INT({ return wasmTable.get($0)($1); }, cb, 15);
+    return rec_a(n - 1, cb) + r + x;
+  }
+  if (n <= 0) return 0;
+  return rec_a(n - 1, cb) + x;
+}
+
+int main(void) {
+  int r1 = rec_a(20, rec_b);
+  int r2 = rec_a(18, rec_b);
+  printf("B5 r1=%d r2=%d\n", r1, r2);
+  return 0;
+}
+EOF
+
+"$BIN/emcc" -O2 -sEXPORTED_RUNTIME_METHODS=wasmTable "$TMP_DIR/t13_b5.c" -o "$TMP_DIR/t13_orig.js" >"$TMP_DIR/t13_orig.log" 2>&1
+ORIG13="$("$NODE_BIN" "$TMP_DIR/t13_orig.js" 2>&1)"
+if "$BIN/emcc" -O2 -sEXPORTED_RUNTIME_METHODS=wasmTable \
+    -sELASTIC_STACK=1 -sELASTIC_STACK_SEGMENT_DEPTH=8 \
+    "$TMP_DIR/t13_b5.c" -o "$TMP_DIR/t13_es.js" >"$TMP_DIR/t13_es.log" 2>&1; then
+  ES13="$("$NODE_BIN" "$TMP_DIR/t13_es.js" 2>&1)"
+  check_eq "T13 (B5): Wasm -> JS -> wasmTable.get(fnPtr) callback while gDepth != 0 matches uninstrumented" "$ES13" "$ORIG13"
+else
+  fail "T13 (B5): compile" "$(tail -n 8 "$TMP_DIR/t13_es.log")"
+fi
+
+# ==============================================================================
+# TEST 14 (Bug B7): Modern Exnref EH RAII Destructor Spilling Across Segment Boundary
+# ==============================================================================
+echo "--- Test 14 (B7): Modern Exnref EH RAII destructor spilling across segment boundary ---"
+cat > "$TMP_DIR/t14_b7.cpp" <<'EOF'
+#include <cstdio>
+#include <stdexcept>
+
+static int g_dtor_val = 0;
+
+__attribute__((noinline))
+static int helper_rec(int n) {
+  volatile int x = n;
+  if (n <= 0) return 0;
+  return helper_rec(n - 1) + x;
+}
+
+struct SpillingDtor {
+  int k;
+  explicit SpillingDtor(int v) : k(v) {}
+  ~SpillingDtor() {
+    g_dtor_val += helper_rec(k);
+  }
+};
+
+__attribute__((noinline))
+static int outer_exn(int n) {
+  SpillingDtor g(20);
+  if (n <= 0) throw std::runtime_error("b7");
+  return outer_exn(n - 1) + 1;
+}
+
+int main() {
+  int caught = 0;
+  try {
+    outer_exn(3);
+  } catch (const std::runtime_error&) {
+    caught = 1;
+  }
+  std::printf("B7 caught=%d dtor_val=%d\n", caught, g_dtor_val);
+  return 0;
+}
+EOF
+
+"$BIN/em++" -O2 -fwasm-exceptions -sWASM_LEGACY_EXCEPTIONS=0 "$TMP_DIR/t14_b7.cpp" -o "$TMP_DIR/t14_orig.js" >"$TMP_DIR/t14_orig.log" 2>&1
+ORIG14="$("$NODE_BIN" "$TMP_DIR/t14_orig.js" 2>&1)"
+if "$BIN/em++" -O2 -fwasm-exceptions -sWASM_LEGACY_EXCEPTIONS=0 \
+    -sELASTIC_STACK=1 -sELASTIC_STACK_SEGMENT_DEPTH=8 \
+    "$TMP_DIR/t14_b7.cpp" -o "$TMP_DIR/t14_es.js" >"$TMP_DIR/t14_es.log" 2>&1; then
+  ES14="$("$NODE_BIN" "$TMP_DIR/t14_es.js" 2>&1)"
+  check_eq "T14 (B7): Modern Exnref RAII cleanup pad preserves exnref local across spills" "$ES14" "$ORIG14"
+else
+  fail "T14 (B7): compile" "$(tail -n 8 "$TMP_DIR/t14_es.log")"
+fi
+
+# ==============================================================================
+# TEST 15 (Bug B9): Modern Exnref try_table Catch Arm Restores gDepth in Loop
+# ==============================================================================
+echo "--- Test 15 (B9): Modern Exnref try_table catch loop restores gDepth ---"
+cat > "$TMP_DIR/t15_b9.cpp" <<'EOF'
+#include <cstdio>
+#include <stdexcept>
+
+__attribute__((noinline))
+static int thrower(int n) {
+  volatile int x = n;
+  if (n <= 0) throw std::runtime_error("b9");
+  return thrower(n - 1) + x;
+}
+
+__attribute__((noinline))
+static int catch_loop(int iters) {
+  int sum = 0;
+  for (int i = 0; i < iters; i++) {
+    try {
+      sum += thrower(5);
+    } catch (const std::runtime_error&) {
+      sum += 1;
+    }
+  }
+  return sum;
+}
+
+int main() {
+  std::printf("B9 sum=%d\n", catch_loop(3));
+  return 0;
+}
+EOF
+
+"$BIN/em++" -O2 -fwasm-exceptions -sWASM_LEGACY_EXCEPTIONS=0 "$TMP_DIR/t15_b9.cpp" -o "$TMP_DIR/t15_orig.js" >"$TMP_DIR/t15_orig.log" 2>&1
+ORIG15="$("$NODE_BIN" "$TMP_DIR/t15_orig.js" 2>&1)"
+if "$BIN/em++" -O2 -fwasm-exceptions -sWASM_LEGACY_EXCEPTIONS=0 \
+    -sELASTIC_STACK=1 -sELASTIC_STACK_SEGMENT_DEPTH=8 \
+    "$TMP_DIR/t15_b9.cpp" -o "$TMP_DIR/t15_es.js" >"$TMP_DIR/t15_es.log" 2>&1; then
+  ES15="$("$NODE_BIN" "$TMP_DIR/t15_es.js" 2>&1)"
+  check_eq "T15 (B9): Modern Exnref try_table catch loop restores gDepth identically" "$ES15" "$ORIG15"
+else
+  fail "T15 (B9): compile" "$(tail -n 8 "$TMP_DIR/t15_es.log")"
+fi
+
+# ==============================================================================
+# TEST 16 (Bug B10): -sSUPPORT_LONGJMP=wasm (2-param __c_longjmp) Across Spills (Legacy & Exnref)
+# ==============================================================================
+echo "--- Test 16 (B10): -sSUPPORT_LONGJMP=wasm across spilled segments (Legacy & Exnref EH) ---"
+cat > "$TMP_DIR/t16_b10.c" <<'EOF'
+#include <stdio.h>
+#include <setjmp.h>
+
+static jmp_buf g_jb;
+
+__attribute__((noinline))
+static int rec_lj(int n, int do_jump) {
+  volatile int x = n;
+  if (do_jump && n == 1) longjmp(g_jb, 42);
+  if (n <= 0) return 0;
+  return rec_lj(n - 1, do_jump) + x;
+}
+
+int main(void) {
+  int v = setjmp(g_jb);
+  if (v == 0) {
+    rec_lj(20, 1);
+  }
+  int after = rec_lj(20, 0);
+  printf("B10 v=%d after=%d\n", v, after);
+  return 0;
+}
+EOF
+
+"$BIN/emcc" -O2 -sSUPPORT_LONGJMP=wasm -sWASM_LEGACY_EXCEPTIONS=1 "$TMP_DIR/t16_b10.c" -o "$TMP_DIR/t16_orig.js" >"$TMP_DIR/t16_orig.log" 2>&1
+ORIG16="$("$NODE_BIN" "$TMP_DIR/t16_orig.js" 2>&1)"
+
+if "$BIN/emcc" -O2 -sSUPPORT_LONGJMP=wasm -sWASM_LEGACY_EXCEPTIONS=1 \
+    -sELASTIC_STACK=1 -sELASTIC_STACK_SEGMENT_DEPTH=8 \
+    "$TMP_DIR/t16_b10.c" -o "$TMP_DIR/t16_leg.js" >"$TMP_DIR/t16_leg.log" 2>&1; then
+  ES16A="$("$NODE_BIN" "$TMP_DIR/t16_leg.js" 2>&1)"
+  check_eq "T16a (B10): -sSUPPORT_LONGJMP=wasm (Legacy EH) matches uninstrumented" "$ES16A" "$ORIG16"
+else
+  fail "T16a (B10): Legacy EH longjmp compile" "$(tail -n 8 "$TMP_DIR/t16_leg.log")"
+fi
+
+if "$BIN/emcc" -O2 -sSUPPORT_LONGJMP=wasm -sWASM_LEGACY_EXCEPTIONS=0 \
+    -sELASTIC_STACK=1 -sELASTIC_STACK_SEGMENT_DEPTH=8 \
+    "$TMP_DIR/t16_b10.c" -o "$TMP_DIR/t16_exn.js" >"$TMP_DIR/t16_exn.log" 2>&1; then
+  ES16B="$("$NODE_BIN" "$TMP_DIR/t16_exn.js" 2>&1)"
+  check_eq "T16b (B10): -sSUPPORT_LONGJMP=wasm (Exnref EH) matches uninstrumented" "$ES16B" "$ORIG16"
+else
+  fail "T16b (B10): Exnref EH longjmp compile" "$(tail -n 8 "$TMP_DIR/t16_exn.log")"
 fi
 
 echo ""

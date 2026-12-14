@@ -1,6 +1,7 @@
 import Std.Data.HashMap
 import Std.Data.HashSet
 import LeanEmscripten.Wasm.Types
+import LeanEmscripten.Wasm.Parser
 import LeanEmscripten.Wasm.SizePasses
 
 namespace LeanEmscripten.Wasm
@@ -11,25 +12,22 @@ namespace LeanEmscripten.Wasm
 
 Eliminates unnecessary native call frames by promoting tail-position `call` and
 `call_indirect` instructions to WebAssembly `return_call` / `return_call_indirect`
-when `-mtail-call` / `-sWASM_TAIL_CALL=1` is enabled:
+when `-sWASM_TAIL_CALL=1` is explicitly enabled (and optionally hoisting non-escaping
+`__stack_pointer` epilogues when `-sWASM_TAIL_CALL_HOIST_SP=1` is also enabled):
 
-1. **Direct & Indirect Tail-Call Promotion**:
+1. **Direct & Indirect Tail-Call Promotion** (`-sWASM_TAIL_CALL=1`):
    Outside active `try` / `try_table` exception-handler bodies, any `call $g` or
    `call_indirect $t $tbl` whose result signature matches the enclosing function's
    result signature and whose control flow exits the function immediately (via
    `return` or closing `end`s / `else` jumps to function end) is promoted to
    `return_call $g` / `return_call_indirect $t $tbl`.
-2. **Safe Shadow-Stack (`__stack_pointer`) Epilogue Hoisting**:
-   When Clang/LLVM allocates a local shadow-stack frame in the function prologue
-   (`$sp = $__stack_pointer - K; $__stack_pointer = $sp`) and restores it right
-   after a tail-position call (`$__stack_pointer = $sp + K; return`), if `$sp`
-   provably never escapes the function (only used as direct load/store base
-   address and in the epilogue restore), we hoist the stack-pointer restore
-   immediately before the call (after all call arguments are evaluated onto the
-   operand stack) and promote the call to `return_call` / `return_call_indirect`.
-   This achieves O(1) native stack AND O(1) linear shadow stack!
+2. **Safe Shadow-Stack (`__stack_pointer`) Epilogue Hoisting** (`-sWASM_TAIL_CALL_HOIST_SP=1`):
+   Only operates on the module's positively verified `__stack_pointer` global (from
+   export, import, or `name` section — never arbitrary globals). Rejects any function
+   whose `$sp` escapes directly OR contains any intervening non-tail call that could
+   observe `__stack_pointer` (e.g., `emscripten_stack_get_current()`).
 
-Mechanically verified in `LeanEmscripten/Proofs/TailCallOpt.lean`.
+Direct production invariants are mechanically proved in `LeanEmscripten/Proofs/TailCallOpt.lean`.
 -/
 
 /-- Control-flow frame kind tracked during tail-call analysis. -/
@@ -84,61 +82,111 @@ def emitSpRestore (sf : ShadowSpFrame) : Array Instr :=
   let addIns : Instr := if sf.is64 then .simple 0x7c else .simple 0x6a
   #[.localGet sf.spLocal, cIns, addIns, .globalSet sf.spGlobal]
 
+/-- Check whether global index `gIdx` in `m` is a mutable `i32` or `i64` global. -/
+def isMutableSpGlobalType (m : WasmModule) (gIdx : Nat) : Bool := Id.run do
+  let mut impIdx : Nat := 0
+  for imp in m.imports do
+    if let .global vt isMut := imp.desc then
+      if impIdx == gIdx then
+        return isMut && (vt == .i32 || vt == .i64)
+      impIdx := impIdx + 1
+  if gIdx >= impIdx then
+    let di := gIdx - impIdx
+    if let some g := m.globals[di]? then
+      return g.mutable && (g.valType == .i32 || g.valType == .i64)
+  return false
+
 /--
-Detect an LLVM/Emscripten shadow-stack prologue at the beginning of `instrs` and verify
-that `spLocal` is immutable after the prologue and NEVER escapes the function.
+Positively identify the module's `__stack_pointer` global index from:
+1. Exported global `"__stack_pointer"`
+2. Imported global `"__stack_pointer"`
+3. `name` custom section global name `"__stack_pointer"`
+Returns `none` if `"__stack_pointer"` cannot be positively identified as a mutable `i32`/`i64`
+global (never blindly assumes global 0 — prevents hoisting arbitrary user globals, Bug B2).
 -/
-def detectNonEscapingShadowSp (instrs : Array Instr) : Option ShadowSpFrame := Id.run do
-  -- Pattern 1 (5 instrs): global.get g; const K; sub; local.tee sp; global.set g
-  -- Pattern 2 (6 instrs): global.get g; const K; sub; local.set sp; local.get sp; global.set g
-  let sfOpt : Option ShadowSpFrame :=
-    if instrs.size >= 5 then
-      match instrs[0]!, instrs[1]!, instrs[2]!, instrs[3]!, instrs[4]! with
-      | .globalGet g, .i64Const k, .simple 0x7d, .localTee sp, .globalSet g2 =>
-        if g == g2 && k > 0 then some { spGlobal := g, spLocal := sp, frameSize := k, is64 := true, prologueEnd := 5 }
-        else none
-      | .globalGet g, .i32Const k, .simple 0x6b, .localTee sp, .globalSet g2 =>
-        if g == g2 && k > 0 then some { spGlobal := g, spLocal := sp, frameSize := k, is64 := false, prologueEnd := 5 }
-        else none
-      | .globalGet g, .i64Const k, .simple 0x7d, .localSet sp, .localGet sp2 =>
-        if instrs.size >= 6 && sp == sp2 && k > 0 then
-          match instrs[5]! with
-          | .globalSet g2 =>
-            if g == g2 then some { spGlobal := g, spLocal := sp, frameSize := k, is64 := true, prologueEnd := 6 }
-            else none
-          | _ => none
-        else none
-      | .globalGet g, .i32Const k, .simple 0x6b, .localSet sp, .localGet sp2 =>
-        if instrs.size >= 6 && sp == sp2 && k > 0 then
-          match instrs[5]! with
-          | .globalSet g2 =>
-            if g == g2 then some { spGlobal := g, spLocal := sp, frameSize := k, is64 := false, prologueEnd := 6 }
-            else none
-          | _ => none
-        else none
-      | _, _, _, _, _ => none
-    else none
+def findVerifiedStackPointerGlobal (m : WasmModule) : Option Nat := Id.run do
+  for ex in m.exports do
+    if ex.kind == .global && ex.name == "__stack_pointer" then
+      if isMutableSpGlobalType m ex.index then return some ex.index
+  let mut impIdx : Nat := 0
+  for imp in m.imports do
+    if let .global vt isMut := imp.desc then
+      if imp.field == "__stack_pointer" && isMut && (vt == .i32 || vt == .i64) then
+        return some impIdx
+      impIdx := impIdx + 1
+  let ns := parseNameSection m
+  for (gIdx, nm) in ns.globalNames.toList do
+    if nm == "__stack_pointer" && isMutableSpGlobalType m gIdx then
+      return some gIdx
+  return none
 
-  let some sf := sfOpt | return none
+/-- Pure prologue matcher for LLVM/Emscripten shadow-stack allocation on a verified `spGlobalIdx`. -/
+def matchShadowSpPrologue (instrs : Array Instr) (spGlobalIdx : Nat) : Option ShadowSpFrame :=
+  if instrs.size >= 5 then
+    match instrs[0]!, instrs[1]!, instrs[2]!, instrs[3]!, instrs[4]! with
+    | .globalGet g, .i64Const k, .simple 0x7d, .localTee sp, .globalSet g2 =>
+      if g == spGlobalIdx && g2 == spGlobalIdx && k > 0 then
+        some { spGlobal := spGlobalIdx, spLocal := sp, frameSize := k, is64 := true, prologueEnd := 5 }
+      else none
+    | .globalGet g, .i32Const k, .simple 0x6b, .localTee sp, .globalSet g2 =>
+      if g == spGlobalIdx && g2 == spGlobalIdx && k > 0 then
+        some { spGlobal := spGlobalIdx, spLocal := sp, frameSize := k, is64 := false, prologueEnd := 5 }
+      else none
+    | .globalGet g, .i64Const k, .simple 0x7d, .localSet sp, .localGet sp2 =>
+      if instrs.size >= 6 && g == spGlobalIdx && sp == sp2 && k > 0 then
+        match instrs[5]! with
+        | .globalSet g2 =>
+          if g2 == spGlobalIdx then
+            some { spGlobal := spGlobalIdx, spLocal := sp, frameSize := k, is64 := true, prologueEnd := 6 }
+          else none
+        | _ => none
+      else none
+    | .globalGet g, .i32Const k, .simple 0x6b, .localSet sp, .localGet sp2 =>
+      if instrs.size >= 6 && g == spGlobalIdx && sp == sp2 && k > 0 then
+        match instrs[5]! with
+        | .globalSet g2 =>
+          if g2 == spGlobalIdx then
+            some { spGlobal := spGlobalIdx, spLocal := sp, frameSize := k, is64 := false, prologueEnd := 6 }
+          else none
+        | _ => none
+      else none
+    | _, _, _, _, _ => none
+  else none
 
-  -- Verify after `sf.prologueEnd`:
-  -- 1. `sf.spLocal` is NEVER written again (`localSet`/`localTee`).
-  -- 2. `sf.spGlobal` is ONLY written as part of an exact `matchSpRestoreAt` sequence.
-  -- 3. Every `localGet sf.spLocal` is ONLY used in:
-  --    (a) immediate load: `localGet sp; memOp load`
-  --    (b) simple scalar store: `localGet sp; <pureNonSpVal>; memOp store`
-  --    (c) exact epilogue restore: `matchSpRestoreAt`
+/-- Predicate: is `instrs[i]` a call immediately followed by an exact SP-restore epilogue? -/
+def isCallFollowedBySpRestore (instrs : Array Instr) (sf : ShadowSpFrame) (i : Nat) : Bool :=
+  -- 0-result call: `call; spRestore`
+  if matchSpRestoreAt instrs sf (i + 1) then true
+  -- 1-result call: `call; local.set r1; spRestore; local.get r2` with r1 == r2 && r1 != sf.spLocal
+  else if i + 6 < instrs.size then
+    match instrs[i + 1]!, instrs[i + 6]! with
+    | .localSet r1, .localGet r2 =>
+      r1 == r2 && r1 != sf.spLocal && matchSpRestoreAt instrs sf (i + 2)
+    | _, _ => false
+  else false
+
+/-- Predicate: does `instrs` contain any non-tail call after `sf.prologueEnd` (which could read `__stack_pointer`, Bug B3)? -/
+def hasNonTailCallAfterPrologue (instrs : Array Instr) (sf : ShadowSpFrame) : Bool :=
+  Nat.any instrs.size fun i _ =>
+    decide (sf.prologueEnd ≤ i) &&
+    match instrs[i]! with
+    | .call _ | .callIndirect _ _ => !isCallFollowedBySpRestore instrs sf i
+    | .callRef _ | .returnCall _ | .returnCallIndirect _ _ | .returnCallRef _ => true
+    | _ => false
+
+/-- Verify that after `sf.prologueEnd`, `sf.spLocal` and `sf.spGlobal` never escape directly. -/
+def verifyNonEscapingShadowSpBody (instrs : Array Instr) (sf : ShadowSpFrame) : Bool := Id.run do
   let mut i := sf.prologueEnd
   while i < instrs.size do
     match instrs[i]! with
     | .localSet x | .localTee x =>
-      if x == sf.spLocal then return none
+      if x == sf.spLocal then return false
       i := i + 1
     | .globalSet g =>
-      if g == sf.spGlobal then return none -- not part of a skipped `matchSpRestoreAt`!
+      if g == sf.spGlobal then return false
       i := i + 1
     | .globalGet g =>
-      if g == sf.spGlobal then return none -- conservative: no other reads of `__stack_pointer`
+      if g == sf.spGlobal then return false
       i := i + 1
     | .localGet x =>
       if x == sf.spLocal then
@@ -148,21 +196,33 @@ def detectNonEscapingShadowSp (instrs : Array Instr) : Option ShadowSpFrame := I
           match instrs[i + 1]! with
           | .memOp op _ =>
             if isMemLoadOp op then i := i + 2
-            else return none
+            else return false
           | vIns =>
             if isPureNonSpVal sf.spLocal sf.spGlobal vIns && i + 2 < instrs.size then
               match instrs[i + 2]! with
               | .memOp op _ =>
                 if isMemStoreOp op then i := i + 3
-                else return none
-              | _ => return none
-            else return none
-        else return none
+                else return false
+              | _ => return false
+            else return false
+        else return false
       else
         i := i + 1
     | _ => i := i + 1
+  return true
 
-  return some sf
+/--
+Detect an LLVM/Emscripten shadow-stack prologue on the verified `__stack_pointer` global `spGlobalIdx`
+and verify that `spLocal` is immutable after the prologue, NEVER escapes directly, and NO intervening
+non-tail call can read `__stack_pointer` (fixing Bugs B2 and B3).
+-/
+def detectNonEscapingShadowSp (instrs : Array Instr) (spGlobalIdx : Nat) : Option ShadowSpFrame :=
+  match matchShadowSpPrologue instrs spGlobalIdx with
+  | none => none
+  | some sf =>
+    if hasNonTailCallAfterPrologue instrs sf then none
+    else if verifyNonEscapingShadowSpBody instrs sf then some sf
+    else none
 
 /-- Check whether `afterIdx` flows immediately to function return with no intervening work. -/
 private def flowsToFuncReturn (instrs : Array Instr) (_matchEnd : Array Nat)
@@ -195,13 +255,18 @@ private def flowsToFuncReturn (instrs : Array Instr) (_matchEnd : Array Nat)
     | _ => return false
   return stack.isEmpty
 
-/-- Promote eligible tail calls (and safe shadow-stack epilogue tail calls) in one function body. -/
+/-- Promote eligible tail calls (and optionally safe shadow-stack epilogue tail calls) in one function body. -/
 def promoteTailCallsInBody (m : WasmModule) (ft : FuncType) (body : FuncBody)
-    (hoistShadowSp : Bool := true) : FuncBody × Nat := Id.run do
+    (hoistShadowSp : Bool := false) (spGlobalIdx? : Option Nat := none) : FuncBody × Nat := Id.run do
   let instrs := body.instrs
   if instrs.isEmpty then return (body, 0)
   let matchEnd := buildMatchEnd instrs
-  let sf? := if hoistShadowSp then detectNonEscapingShadowSp instrs else none
+  let sf? :=
+    if hoistShadowSp then
+      match spGlobalIdx? with
+      | some spG => detectNonEscapingShadowSp instrs spG
+      | none => none
+    else none
 
   let mut stack : Array TailCtrlFrame := #[{ kind := 0, openIdx := 0, endIdx := instrs.size - 1 }]
   let mut out : Array Instr := Array.mkEmpty instrs.size
@@ -319,12 +384,13 @@ def promoteTailCallsInBody (m : WasmModule) (ft : FuncType) (body : FuncBody)
   return ({ body with instrs := out }, promoted)
 
 /-- Run post-link tail-call promotion across all defined functions in a `WasmModule`. -/
-def applyTailCallOptPass (m : WasmModule) (hoistShadowSp : Bool := true) : WasmModule := Id.run do
+def applyTailCallOptPass (m : WasmModule) (hoistShadowSp : Bool := false) : WasmModule := Id.run do
+  let spGlobalIdx? := if hoistShadowSp then findVerifiedStackPointerGlobal m else none
   let nImp := m.numImportedFuncs
   let mut newCodes : Array FuncBody := Array.mkEmpty m.codes.size
   for ci in [:m.codes.size] do
     let ft := m.getFunctionType? (nImp + ci) |>.getD { params := #[], results := #[] }
-    let (b', _) := promoteTailCallsInBody m ft m.codes[ci]! hoistShadowSp
+    let (b', _) := promoteTailCallsInBody m ft m.codes[ci]! hoistShadowSp spGlobalIdx?
     newCodes := newCodes.push b'
   return { m with codes := newCodes }
 
