@@ -19,13 +19,15 @@ Zero `sorry`, zero `native_decide`, zero `bv_decide`, standard Lean kernel axiom
 3. **Structural Translation-Validation Soundness** (`validateElasticStructural_sound`):
    Whenever `validateElasticStructural orig out = true`, imports match, data-segment count is
    preserved, exactly one private non-shared 32-bit 0-initial-page spill memory is appended,
-   original tables are preserved, and export count is preserved.
+   original tables are preserved, `out.funcTypes.size = out.codes.size`, export count is preserved,
+   and every function export index is strictly in bounds.
 4. **Memory 0 Isolation** (`validateElasticModule_mem0_isolation`):
    Whenever `validateElasticModule` succeeds, every instruction in every generated helper,
    trampoline, or wrapper function only touches `spillMemIdx` (never Memory 0).
-5. **Bug B8 Overflow & Capacity Guards** (`buildEnsureHelperBody_has_overflow_and_capacity_guards`):
-   Every generated `$__elastic_ensure` body contains immediate `u32` wrap trapping, strict
-   `availPages < pagesNeeded` trapping before slab clamping, and `memory.grow == -1` trapping.
+5. **Bug B8 Overflow & Capacity Arithmetic Soundness** (`computeEnsureGrowPlan_sound`):
+   Direct proof over `computeEnsureGrowPlan` that `u32` wrap (`curSp + needed ≥ 2^32`) returns
+   `none` (traps) and every `some (growPages, newLimit)` satisfies `curPages + growPages ≤ maxPages`
+   and `curSp + needed ≤ newLimit` (zero partial-grow OOB).
 
 ## Abstract Algorithm-Level Models
 6. **Arbitrary `K`-Segment Unwind/Rewind Bijection** (`elastic_singleSegment_roundtrip`,
@@ -254,18 +256,30 @@ Whenever `validateElasticStructural orig out = true`:
 2. Data segment count is preserved (`out.datas.size = orig.datas.size`);
 3. Exactly one private non-shared 32-bit 0-initial-page memory is appended;
 4. Original tables are preserved (`orig.tables.size ≤ out.tables.size`);
-5. Export count is preserved (`out.exports.size = orig.exports.size`). -/
+5. Function type table matches defined code count (`out.funcTypes.size = out.codes.size`);
+6. Export count is preserved (`out.exports.size = orig.exports.size`) and every function export
+   index is strictly in bounds (`< out.numImportedFuncs + out.codes.size`). -/
 theorem validateElasticStructural_sound (orig out : WasmModule)
     (h : validateElasticStructural orig out = true) :
     (out.imports == orig.imports) = true ∧
     out.datas.size = orig.datas.size ∧
     out.memories.size = orig.memories.size + 1 ∧
     orig.tables.size ≤ out.tables.size ∧
-    out.exports.size = orig.exports.size := by
+    out.funcTypes.size = out.codes.size ∧
+    out.exports.size = orig.exports.size ∧
+    (∀ i, i < orig.exports.size →
+      orig.exports[i]!.kind = .func →
+      out.exports[i]!.index < out.numImportedFuncs + out.codes.size) := by
   unfold validateElasticStructural at h
   simp only [Bool.and_eq_true, decide_eq_true_eq] at h
-  exact ⟨h.1.1.1.1.1.1.1.1.1.1, h.1.1.1.1.1.1.1.1.1.2, h.1.1.1.1.1.1.1.2,
-    h.1.1.1.1.2, h.1.2⟩
+  refine ⟨h.1.1.1.1.1.1.1.1.1.1.1, h.1.1.1.1.1.1.1.1.1.1.2, h.1.1.1.1.1.1.1.1.2,
+    h.1.1.1.1.1.2, h.1.1.2, h.1.2, ?_⟩
+  intro i hi hkind
+  have hex := nat_all_true_es h.2 i hi
+  simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, hkind] at hex
+  rcases hex.2 with hne | hlt
+  · exact absurd hne (by decide)
+  · exact hlt
 
 /-- **Theorem ES-5 (Direct Production `Wasm.validateElasticModule` Memory 0 Isolation)**:
 Whenever `validateElasticModule orig out targetSet spillMemIdx = true` for a non-empty
@@ -289,23 +303,58 @@ theorem validateElasticModule_mem0_isolation (orig out : WasmModule)
   rcases Array.mem_iff_getElem.mp hins with ⟨idx, hidx, hget⟩
   simpa [hget] using hArr idx hidx
 
-/-- **Theorem ES-6 (Direct Production Bug B8 Guard on `Wasm.buildEnsureHelperBody`)**:
-For EVERY `(spillMemIdx, gSp, gLimit, slabPages, maxPages)`, production `buildEnsureHelperBody`
-emits:
-1. Immediate `u32` wrap guard (`i32.lt_u` against `gSp` → `unreachable`) right at the entry;
-2. Strict `availPages < pagesNeeded` trap (`unreachable`) before `memory.grow`;
-3. `memory.grow == -1` trap (`unreachable`). -/
-theorem buildEnsureHelperBody_has_overflow_and_capacity_guards
-    (spillMemIdx gSp gLimit slabPages maxPages : Nat) :
-    let body := buildEnsureHelperBody spillMemIdx gSp gLimit slabPages maxPages
-    body.instrs[4]? = some (.globalGet gSp) ∧
-    body.instrs[5]? = some (.simple 0x49) ∧
-    body.instrs[7]? = some (.simple 0x00) ∧
-    body.instrs[28]? = some (.simple 0x49) ∧
-    body.instrs[30]? = some (.simple 0x00) ∧
-    body.instrs[47]? = some (.memoryGrow spillMemIdx) ∧
-    body.instrs[52]? = some (.simple 0x00) := by
-  refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+/-- **Theorem ES-6 (Direct Production `Wasm.computeEnsureGrowPlan` Overflow & Capacity Soundness)**:
+For EVERY `(curSp, needed, curLimit, curPages, slabPages, maxPages)` with `curLimit = curPages * 65536`
+and `curPages ≤ maxPages`:
+1. If `curSp + needed ≥ 2^32` (`u32` wrap), `computeEnsureGrowPlan` returns `none` (must trap);
+2. Whenever `computeEnsureGrowPlan` returns `some (growPages, newLimit)`:
+   - `curSp + needed < 2^32` (no `u32` wrap),
+   - `curPages + growPages ≤ maxPages` (never exceeds ceiling),
+   - `curSp + needed ≤ newLimit` (guaranteed sufficient capacity — zero partial-grow OOB, Bug B8!). -/
+theorem computeEnsureGrowPlan_sound
+    (curSp needed curLimit curPages slabPages maxPages : Nat)
+    (hLim : curLimit = curPages * 65536) (hLeMax : curPages ≤ maxPages) :
+    (curSp + needed ≥ 0x100000000 →
+      computeEnsureGrowPlan curSp needed curLimit curPages slabPages maxPages = none) ∧
+    (∀ growPages newLimit,
+      computeEnsureGrowPlan curSp needed curLimit curPages slabPages maxPages = some (growPages, newLimit) →
+      curSp + needed < 0x100000000 ∧
+      curPages + growPages ≤ maxPages ∧
+      curSp + needed ≤ newLimit) := by
+  constructor
+  · intro hov
+    unfold computeEnsureGrowPlan
+    simp [hov]
+  · intro growPages newLimit hsome
+    unfold computeEnsureGrowPlan at hsome
+    split at hsome
+    · cases hsome
+    · rename_i hNoOv
+      dsimp only at hsome
+      split at hsome
+      · rename_i hFits
+        injection hsome with hp
+        injection hp with hg hl
+        subst hg hl
+        omega
+      · rename_i hNeedGrow
+        split at hsome
+        · cases hsome
+        · rename_i hAvail
+          injection hsome with hp
+          injection hp with hg hl
+          subst hg hl
+          refine ⟨by omega, by omega, ?_⟩
+          have hGrowGe : (curSp + needed - curLimit - 1) / 65536 + 1 ≤
+              min (maxPages - curPages) (max ((curSp + needed - curLimit - 1) / 65536 + 1) slabPages) := by
+            omega
+          have hDiffPos : 1 ≤ curSp + needed - curLimit := by omega
+          have hCeil : curSp + needed - curLimit ≤ ((curSp + needed - curLimit - 1) / 65536 + 1) * 65536 := by
+            omega
+          have hMul : ((curSp + needed - curLimit - 1) / 65536 + 1) * 65536 ≤
+              min (maxPages - curPages) (max ((curSp + needed - curLimit - 1) / 65536 + 1) slabPages) * 65536 :=
+            Nat.mul_le_mul_right 65536 hGrowGe
+          omega
 
 -- ============================================================================
 -- Section 4: Abstract Algorithm-Level CEK Model — Segmented Unwind/Rewind

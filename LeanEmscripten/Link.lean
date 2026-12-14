@@ -350,18 +350,22 @@ def phaseLinkerSetup (s : SettingsManager) (fm : FeatureMatrix) (opts : EmccOpti
   cur := cur.setRaw "EXPORTED_FUNCTIONS" (.list ef)
 
   -- Fail-closed compatibility checks for Elastic Linear Stack (requires Multi-Memory, incompatible with
-  -- Asyncify, WASM2JS, dynamic linking, and split modules)
+  -- Asyncify, WASM2JS, dynamic linking, split modules, JS exceptions, and JS longjmp)
   if cur.getBool "ELASTIC_STACK" then
     if cur.getInt "ASYNCIFY" != 0 then
-      throw (IO.userError "emcc: error: ELASTIC_STACK=1 cannot be combined with ASYNCIFY")
+      throw (IO.userError "ELASTIC_STACK=1 cannot be combined with ASYNCIFY")
     if !cur.getBool "WASM" then
-      throw (IO.userError "emcc: error: ELASTIC_STACK=1 requires WebAssembly Multi-Memory and cannot be combined with WASM=0 (WASM2JS)")
+      throw (IO.userError "ELASTIC_STACK=1 requires WebAssembly Multi-Memory and cannot be combined with WASM=0 (WASM2JS)")
     if cur.getBool "SIDE_MODULE" then
-      throw (IO.userError "emcc: error: ELASTIC_STACK=1 is not supported with SIDE_MODULE")
+      throw (IO.userError "ELASTIC_STACK=1 is not supported with SIDE_MODULE")
     if cur.getBool "MAIN_MODULE" then
-      throw (IO.userError "emcc: error: ELASTIC_STACK=1 is not supported with MAIN_MODULE")
+      throw (IO.userError "ELASTIC_STACK=1 is not supported with MAIN_MODULE")
     if cur.getBool "SPLIT_MODULE" then
-      throw (IO.userError "emcc: error: ELASTIC_STACK=1 is not supported with SPLIT_MODULE")
+      throw (IO.userError "ELASTIC_STACK=1 is not supported with SPLIT_MODULE")
+    if !cur.getBool "WASM_EXCEPTIONS" && (cur.getInt "DISABLE_EXCEPTION_CATCHING" == 0 || !(cur.getList "EXCEPTION_CATCHING_ALLOWED").isEmpty) then
+      throw (IO.userError "ELASTIC_STACK=1 cannot be combined with Emscripten JS exceptions (-fexceptions / DISABLE_EXCEPTION_CATCHING=0); use -fwasm-exceptions instead")
+    if cur.getStr "SUPPORT_LONGJMP" == "emscripten" && cur.userSettings.contains "SUPPORT_LONGJMP" then
+      throw (IO.userError "ELASTIC_STACK=1 cannot be combined with JS longjmp (-sSUPPORT_LONGJMP=emscripten); use -sSUPPORT_LONGJMP=wasm instead")
 
   return cur
 
@@ -492,6 +496,7 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
         excludeList := s.getList "ELASTIC_STACK_EXCLUDE"
         ignoreIndirect := s.getBool "ELASTIC_STACK_IGNORE_INDIRECT"
         validate := s.getBool "ELASTIC_STACK_VALIDATE"
+        useLegacyExceptions := some (s.getBool "WASM_LEGACY_EXCEPTIONS")
       }
       minifyImports := false
       minifyExports := false

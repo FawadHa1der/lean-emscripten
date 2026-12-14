@@ -1,0 +1,391 @@
+import Std.Data.HashMap
+import Std.Data.HashSet
+import LeanEmscripten.Utils
+import LeanEmscripten.Wasm.Types
+import LeanEmscripten.Wasm.Parser
+import LeanEmscripten.Wasm.Asyncify
+
+namespace LeanEmscripten.Wasm
+
+/-!
+# Elastic Linear Stack — Target Selection, EH ABI Detection & ModuleBuilder
+(`LeanEmscripten.Wasm.ElasticStack.Target`)
+
+Contains:
+1. Configuration & result types (`ElasticStackConfig`, `ElasticStackResult`, `RefSpillTable`,
+   `ElasticExnMode`, `DetectedEhKind`).
+2. Iterative Tarjan SCC analysis (`computeTarjanSccs`) and surgical target-set selection
+   (`computeElasticTargetSet`).
+3. Explicit exception ABI detection (`detectExceptionInfo`), honoring `useLegacyExceptions`
+   from `WASM_LEGACY_EXCEPTIONS` (R2-5) so throw-only Legacy EH modules are never upgraded
+   to `exnref`/`try_table`.
+4. Stateful `ElasticModuleBuilder` producing appended memory/global/table/function indices
+   by construction so parallel index arithmetic can never drift.
+-/
+
+/-- Configuration options for the Elastic Linear Stack pass. -/
+structure ElasticStackConfig where
+  segmentDepth        : Nat := 128
+  slabBytes           : Nat := 1048576      -- 1 MiB growth step
+  maxBytes            : Nat := 67108864     -- 64 MiB cap per thread
+  onlyList            : Array String := #[]
+  excludeList         : Array String := #[]
+  ignoreIndirect      : Bool := false
+  validate            : Bool := true
+  /-- Explicit EH ABI override from `WASM_LEGACY_EXCEPTIONS`:
+  - `some true`  → Legacy Wasm EH (`try`/`catch`/`rethrow`, never emits `exnref`/`try_table`)
+  - `some false` → Modern Exnref EH (`try_table`/`catch_all_ref`/`throw_ref`)
+  - `none`       → Heuristic detection defaulting throw-only modules to Legacy EH (safe fallback) -/
+  useLegacyExceptions : Option Bool := none
+  deriving Repr, Inhabited
+
+/-- Summary statistics returned alongside the transformed module. -/
+structure ElasticStackResult where
+  wasmModule        : WasmModule
+  instrumentedCount : Nat := 0
+  totalFuncs        : Nat := 0
+  targetSet         : Std.HashSet Nat := {}
+  spillMemIdx       : Nat := 0
+  validated         : Bool := true
+  error?            : Option String := none
+  deriving Inhabited
+
+/-- Check whether every type in `ts` can be serialized into linear memory (`memory[spillMemIdx]`). -/
+def allStorableTypes (ts : Array ValType) : Bool :=
+  ts.all fun vt => (valTypeByteSize vt).isSome
+
+/-- Heap-type immediate for `ref.null` of a spillable reference `ValType`. -/
+def spillableRefHeapType? : ValType → Option Int
+  | .funcref   => some (-16)
+  | .externref => some (-17)
+  | .exnref    => some (-23)
+  | _          => none
+
+/-- Check whether a local `ValType` can be spilled (either in linear `memory[spillMemIdx]` or a private ref table). -/
+def isSpillableLocalType (vt : ValType) : Bool :=
+  (valTypeByteSize vt).isSome || (spillableRefHeapType? vt).isSome
+
+/-- Private per-reftype spill table bookkeeping (one per ref type actually used in target locals). -/
+structure RefSpillTable where
+  valType   : ValType
+  heapType  : Int
+  tableIdx  : Nat
+  gSp       : Nat
+  gLimit    : Nat
+  ensureFn  : Nat
+  deriving Repr, Inhabited
+
+/-- Exception propagation strategy selected for the module (handles multi-tag Legacy EH & Exnref `catch_all_ref`). -/
+inductive ElasticExnMode where
+  | none
+  | exnref (gPendingExn : Nat)
+  | legacy (tags : Array (Nat × Array ValType)) (gPendingTag : Nat)
+  deriving Repr, Inhabited
+
+/-- Raw module EH inspection result before allocating Elastic Stack globals. -/
+inductive DetectedEhKind where
+  | none
+  | exnref
+  | legacy (tags : Array (Nat × Array ValType))
+  | unsupported (reason : String)
+  deriving Repr, Inhabited
+
+/-- Compute byte offsets for staging an array of `ValType`s starting at offset `0`. -/
+def computeStageOffsets (ts : Array ValType) : Array (Nat × ValType) × Nat := Id.run do
+  let mut off : Nat := 0
+  let mut out : Array (Nat × ValType) := Array.mkEmpty ts.size
+  for vt in ts do
+    let sz := (valTypeByteSize vt).getD 4
+    out := out.push (off, vt)
+    off := off + sz
+  return (out, off)
+
+/--
+Stateful builder for appending memories, globals, tables, function types, and functions
+to a `WasmModule`. Every appended entity receives its exact Wasm index **by construction**,
+maintaining `mod.funcTypes.size == mod.codes.size` and eliminating manual index arithmetic.
+-/
+structure ElasticModuleBuilder where
+  mod : WasmModule
+
+def ElasticModuleBuilder.addMemory (b : ElasticModuleBuilder) (lim : Limits) : ElasticModuleBuilder × Nat :=
+  let idx := b.mod.numImportedMemories + b.mod.memories.size
+  ({ mod := { b.mod with memories := b.mod.memories.push lim } }, idx)
+
+def ElasticModuleBuilder.addGlobal (b : ElasticModuleBuilder) (g : GlobalDef) : ElasticModuleBuilder × Nat :=
+  let idx := b.mod.numImportedGlobals + b.mod.globals.size
+  ({ mod := { b.mod with globals := b.mod.globals.push g } }, idx)
+
+def ElasticModuleBuilder.addTable (b : ElasticModuleBuilder) (tt : TableType) : ElasticModuleBuilder × Nat :=
+  let idx := b.mod.numImportedTables + b.mod.tables.size
+  ({ mod := { b.mod with tables := b.mod.tables.push tt } }, idx)
+
+def ElasticModuleBuilder.internFuncType (b : ElasticModuleBuilder) (ft : FuncType) : ElasticModuleBuilder × Nat :=
+  let (m', tid) := b.mod.internFuncType ft
+  ({ mod := m' }, tid)
+
+/-- Reserve a defined function slot (placeholder body `{ locals := #[], instrs := #[.simple 0x0b] }`)
+and return its exact Wasm function index. Call `setFuncBody` once the body is built. -/
+def ElasticModuleBuilder.reserveFunc (b : ElasticModuleBuilder) (typeIdx : Nat) : ElasticModuleBuilder × Nat :=
+  let fIdx := b.mod.numImportedFuncs + b.mod.funcTypes.size
+  let placeholder : FuncBody := { locals := #[], instrs := #[.simple 0x0b] }
+  ({ mod := { b.mod with funcTypes := b.mod.funcTypes.push typeIdx, codes := b.mod.codes.push placeholder } }, fIdx)
+
+/-- Replace the body of defined function `fIdx`. -/
+def ElasticModuleBuilder.setFuncBody (b : ElasticModuleBuilder) (fIdx : Nat) (body : FuncBody) : ElasticModuleBuilder :=
+  let ci := fIdx - b.mod.numImportedFuncs
+  if ci < b.mod.codes.size then
+    { mod := { b.mod with codes := b.mod.codes.set! ci body } }
+  else b
+
+/-- Append a complete function and return its exact Wasm function index. -/
+def ElasticModuleBuilder.addFunc (b : ElasticModuleBuilder) (typeIdx : Nat) (body : FuncBody) : ElasticModuleBuilder × Nat :=
+  let (b1, fIdx) := b.reserveFunc typeIdx
+  (b1.setFuncBody fIdx body, fIdx)
+
+/--
+Iterative Tarjan's Strongly Connected Components over directed graph `adj : Array (Array Nat)`
+on vertices `0 .. n - 1`. Returns array of SCCs (each SCC is an array of vertex indices).
+Purely iterative so it handles 50,000+ function modules without exhausting Lean's stack.
+-/
+def computeTarjanSccs (adj : Array (Array Nat)) : Array (Array Nat) := Id.run do
+  let n := adj.size
+  let mut indexOf : Array Nat := Array.replicate n 0 -- 0 = unvisited, else 1-based discovery time
+  let mut lowlink : Array Nat := Array.replicate n 0
+  let mut onStack : Array Bool := Array.replicate n false
+  let mut tarjanStack : Array Nat := #[]
+  let mut nextIdx : Nat := 1
+  let mut sccs : Array (Array Nat) := #[]
+
+  -- Explicit DFS work stack: `(vertex, nextNeighborIdx)`
+  let mut dfs : Array (Nat × Nat) := #[]
+
+  for start in [:n] do
+    if indexOf[start]! != 0 then continue
+    indexOf := indexOf.set! start nextIdx
+    lowlink := lowlink.set! start nextIdx
+    nextIdx := nextIdx + 1
+    tarjanStack := tarjanStack.push start
+    onStack := onStack.set! start true
+    dfs := dfs.push (start, 0)
+
+    while h : dfs.size > 0 do
+      let (v, ei) := dfs[dfs.size - 1]
+      let nbrs := adj[v]!
+      if ei < nbrs.size then
+        dfs := dfs.set! (dfs.size - 1) (v, ei + 1)
+        let w := nbrs[ei]!
+        if w < n then
+          if indexOf[w]! == 0 then
+            indexOf := indexOf.set! w nextIdx
+            lowlink := lowlink.set! w nextIdx
+            nextIdx := nextIdx + 1
+            tarjanStack := tarjanStack.push w
+            onStack := onStack.set! w true
+            dfs := dfs.push (w, 0)
+          else if onStack[w]! then
+            if indexOf[w]! < lowlink[v]! then
+              lowlink := lowlink.set! v indexOf[w]!
+      else
+        dfs := dfs.pop
+        if h2 : dfs.size > 0 then
+          let (p, _) := dfs[dfs.size - 1]
+          if lowlink[v]! < lowlink[p]! then
+            lowlink := lowlink.set! p lowlink[v]!
+        if lowlink[v]! == indexOf[v]! then
+          let mut comp : Array Nat := #[]
+          while h3 : tarjanStack.size > 0 do
+            let w := tarjanStack[tarjanStack.size - 1]
+            tarjanStack := tarjanStack.pop
+            onStack := onStack.set! w false
+            comp := comp.push w
+            if w == v then break
+          sccs := sccs.push comp
+
+  return sccs
+
+/--
+Compute the exact set of defined function indices (`nImp + ci`) to instrument with
+Elastic Linear Stack:
+- Builds the intra-module call graph (direct calls + exact-signature-matched `call_indirect`
+  targets unless `cfg.ignoreIndirect`).
+- Finds all cyclic SCCs (size > 1, or self-loop) via iterative Tarjan's algorithm.
+- When `cfg.onlyList` is empty: adds between-SCC bridges (`reachFromCyc ∩ canReachCyc`)
+  so no uninstrumented function ever sits on a path between two instrumented functions.
+- When `cfg.onlyList` is non-empty: surgically instruments ONLY functions matching `onlyList`!
+- Excludes `cfg.excludeList` and any function with non-storable reference-typed params/results.
+-/
+def computeElasticTargetSet (m : WasmModule) (cfg : ElasticStackConfig) : Std.HashSet Nat := Id.run do
+  let nImp := m.numImportedFuncs
+  let nDef := m.codes.size
+  if nDef == 0 then return {}
+
+  -- Collect function names from `name` section and exports for glob filtering
+  let ns := parseNameSection m
+  let mut exportNameByFunc : Std.HashMap Nat String := {}
+  for ex in m.exports do
+    if ex.kind == .func then exportNameByFunc := exportNameByFunc.insert ex.index ex.name
+  let funcNameOf (fIdx : Nat) : Option String :=
+    match ns.funcNames.get? fIdx with
+    | some nm => some nm
+    | none => exportNameByFunc.get? fIdx
+
+  let isStorableFunc (ci : Nat) : Bool :=
+    match m.getFunctionType? (nImp + ci) with
+    | some ft => allStorableTypes ft.params && allStorableTypes ft.results
+    | none => false
+
+  let matchesExclude (ci : Nat) : Bool :=
+    match funcNameOf (nImp + ci) with
+    | some nm => cfg.excludeList.any (fun pat => globMatch pat nm)
+    | none => false
+
+  let matchesOnly (ci : Nat) : Bool :=
+    if cfg.onlyList.isEmpty then true
+    else
+      match funcNameOf (nImp + ci) with
+      | some nm => cfg.onlyList.any (fun pat => globMatch pat nm)
+      | none => false
+
+  -- Collect table-referenced defined functions grouped by canonical FuncType
+  let mut tblFuncsByType : Std.HashMap FuncType (Array Nat) := {}
+  if !cfg.ignoreIndirect then
+    let mut addrTaken : Std.HashSet Nat := {}
+    for el in m.elements do
+      if let .activeFuncs _ fidxs := el then
+        for f in fidxs do
+          if f >= nImp && f - nImp < nDef then addrTaken := addrTaken.insert (f - nImp)
+    for body in m.codes do
+      for ins in body.instrs do
+        if let .refFunc f := ins then
+          if f >= nImp && f - nImp < nDef then addrTaken := addrTaken.insert (f - nImp)
+    for ci in addrTaken.toList do
+      if let some ft := m.getFunctionType? (nImp + ci) then
+        tblFuncsByType := tblFuncsByType.insert ft ((tblFuncsByType.getD ft #[]).push ci)
+
+  -- Build directed adjacency lists `adj : Array (Array Nat)` on vertices `0 .. nDef - 1`
+  let mut adj : Array (Array Nat) := Array.mkEmpty nDef
+  let mut revAdj : Array (Array Nat) := Array.replicate nDef #[]
+  for ci in [:nDef] do
+    let mut edges : Array Nat := #[]
+    let mut seen : Std.HashSet Nat := {}
+    for ins in m.codes[ci]!.instrs do
+      match ins with
+      | .call g | .returnCall g =>
+        if g >= nImp && g - nImp < nDef then
+          let dj := g - nImp
+          if !seen.contains dj then
+            seen := seen.insert dj
+            edges := edges.push dj
+      | .callIndirect tidx _ | .returnCallIndirect tidx _ =>
+        if !cfg.ignoreIndirect then
+          if let some ft := m.types[tidx]? then
+            for dj in tblFuncsByType.getD ft #[] do
+              if !seen.contains dj then
+                seen := seen.insert dj
+                edges := edges.push dj
+      | _ => pure ()
+    adj := adj.push edges
+    for dj in edges do
+      revAdj := revAdj.set! dj (revAdj[dj]!.push ci)
+
+  -- Explicit surgical whitelist mode (`-sELASTIC_STACK_ONLY`)
+  if !cfg.onlyList.isEmpty then
+    let mut res : Std.HashSet Nat := {}
+    for ci in [:nDef] do
+      if matchesOnly ci && !matchesExclude ci && isStorableFunc ci then
+        res := res.insert (nImp + ci)
+    return res
+
+  -- Automatic Tarjan SCC mode: select all cyclic SCCs
+  let sccs := computeTarjanSccs adj
+  let mut cycVerts : Std.HashSet Nat := {}
+  for comp in sccs do
+    if comp.size > 1 then
+      for v in comp do cycVerts := cycVerts.insert v
+    else if comp.size == 1 then
+      let v := comp[0]!
+      if adj[v]!.contains v then
+        cycVerts := cycVerts.insert v
+
+  if cycVerts.isEmpty then return {}
+
+  -- Between-SCC closure: add any vertex `u` that is BOTH reachable from `cycVerts`
+  -- AND can reach `cycVerts` (guarantees no uninstrumented node sits between instrumented nodes!)
+  let bfsReach (graph : Array (Array Nat)) (seeds : Std.HashSet Nat) : Std.HashSet Nat := Id.run do
+    let mut vis := seeds
+    let mut queue : Array Nat := seeds.toList.toArray
+    let mut qi : Nat := 0
+    while qi < queue.size do
+      let u := queue[qi]!
+      qi := qi + 1
+      for w in graph[u]! do
+        if !vis.contains w then
+          vis := vis.insert w
+          queue := queue.push w
+    return vis
+
+  let reachFwd := bfsReach adj cycVerts
+  let reachBwd := bfsReach revAdj cycVerts
+
+  let mut targetSet : Std.HashSet Nat := {}
+  for ci in [:nDef] do
+    if reachFwd.contains ci && reachBwd.contains ci && !matchesExclude ci && isStorableFunc ci then
+      targetSet := targetSet.insert (nImp + ci)
+  return targetSet
+
+/--
+Inspect module tags, EH instructions, and explicit `useLegacyOpt` (`WASM_LEGACY_EXCEPTIONS`) to
+choose the exact Elastic Stack exception mode:
+- Pure MVP modules (no EH instructions and no tags) → `.none` (emits zero EH instructions;
+  catching JS exceptions thrown across spilled segments in `-fno-exceptions` builds is unsupported).
+- Legacy Wasm EH (`useLegacyOpt = some true`, or legacy ops / throw-only module without `try_table`/`throw_ref`)
+  → `.legacy tags` covering ALL declared Wasm tags (e.g. `__cpp_exception`, 2-param `__c_longjmp`),
+  never emitting `exnref` globals or `try_table` (fixes R2-5!). Note: unwinding foreign JS exceptions
+  through parent-segment C++ RAII destructors requires Modern Exnref EH (`-sWASM_LEGACY_EXCEPTIONS=0`).
+- Modern Exnref EH (`useLegacyOpt = some false` or `try_table`/`throw_ref` present) → `.exnref`
+  (`catch_all_ref` + private `exnref` global + `throw_ref`), transparently propagating ALL Wasm tags
+  (any arity) AND foreign JS exceptions across arbitrary spilled segments!
+-/
+def detectExceptionInfo (m : WasmModule) (useLegacyOpt : Option Bool := none) : DetectedEhKind := Id.run do
+  let mut usesLegacy := false
+  let mut usesExnref := false
+  let mut usesThrow := false
+  for body in m.codes do
+    for ins in body.instrs do
+      match ins with
+      | .tryLegacy _ | .catchLegacy _ | .simple 0x19 | .rethrow _ | .delegate _ => usesLegacy := true
+      | .tryTable _ _ | .simple 0x0a => usesExnref := true
+      | .throw _ => usesThrow := true
+      | _ => pure ()
+
+  let mut allTags : Array (Nat × Array ValType) := #[]
+  let mut tagIdx : Nat := 0
+  for imp in m.imports do
+    if let .tag tt := imp.desc then
+      let ps := (m.types[tt.typeIdx]?.map (·.params)).getD #[]
+      allTags := allTags.push (tagIdx, ps)
+      tagIdx := tagIdx + 1
+  for tt in m.tags do
+    let ps := (m.types[tt.typeIdx]?.map (·.params)).getD #[]
+    allTags := allTags.push (tagIdx, ps)
+    tagIdx := tagIdx + 1
+
+  if !usesLegacy && !usesExnref && !usesThrow && allTags.isEmpty then
+    return .none
+
+  let chooseLegacy : Bool :=
+    match useLegacyOpt with
+    | some true  => true
+    | some false => usesLegacy -- respect actual legacy instructions if present
+    | none       => usesLegacy || !usesExnref
+
+  if chooseLegacy then
+    for (ti, ps) in allTags do
+      if !allStorableTypes ps then
+        return .unsupported s!"Legacy Wasm EH tag {ti} has non-storable parameter types; cannot spill across Elastic Stack segments"
+    return .legacy allTags
+  else
+    return .exnref
+
+end LeanEmscripten.Wasm

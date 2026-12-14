@@ -153,26 +153,84 @@ def matchShadowSpPrologue (instrs : Array Instr) (spGlobalIdx : Nat) : Option Sh
     | _, _, _, _, _ => none
   else none
 
-/-- Predicate: is `instrs[i]` a call immediately followed by an exact SP-restore epilogue? -/
-def isCallFollowedBySpRestore (instrs : Array Instr) (sf : ShadowSpFrame) (i : Nat) : Bool :=
+/-- Check whether `afterIdx` flows immediately to function return with no intervening work. -/
+def flowsToFuncReturn (instrs : Array Instr) (_matchEnd : Array Nat)
+    (initStack : Array TailCtrlFrame) (afterIdx : Nat) : Bool := Id.run do
+  let mut stack := initStack
+  let mut p := afterIdx
+  let mut steps : Nat := 0
+  while p < instrs.size && steps < instrs.size + 4 do
+    steps := steps + 1
+    match instrs[p]! with
+    | .simple 0x01 => p := p + 1 -- nop
+    | .simple 0x0f => return true -- return
+    | .simple 0x05 => -- else: jump past the matching `if`'s `end`
+      let some top := stack.back? | return false
+      if top.kind != 3 then return false
+      stack := stack.pop
+      p := top.endIdx + 1
+      if stack.isEmpty then return true
+    | .catchLegacy _ | .simple 0x19 => -- end of try body / catch arm -> jump past try's `end`
+      let some top := stack.back? | return false
+      if top.kind != 4 && top.kind != 5 then return false
+      stack := stack.pop
+      p := top.endIdx + 1
+      if stack.isEmpty then return true
+    | .simple 0x0b => -- end
+      if stack.isEmpty then return true
+      stack := stack.pop
+      p := p + 1
+      if stack.isEmpty then return true
+    | _ => return false
+  return stack.isEmpty
+
+/-- Return the instruction index right after an exact SP-restore epilogue following `instrs[i]`, if any. -/
+def spRestoreAfterCall? (instrs : Array Instr) (sf : ShadowSpFrame) (i : Nat) : Option Nat :=
   -- 0-result call: `call; spRestore`
-  if matchSpRestoreAt instrs sf (i + 1) then true
+  if matchSpRestoreAt instrs sf (i + 1) then some (i + 5)
   -- 1-result call: `call; local.set r1; spRestore; local.get r2` with r1 == r2 && r1 != sf.spLocal
   else if i + 6 < instrs.size then
     match instrs[i + 1]!, instrs[i + 6]! with
     | .localSet r1, .localGet r2 =>
-      r1 == r2 && r1 != sf.spLocal && matchSpRestoreAt instrs sf (i + 2)
-    | _, _ => false
-  else false
+      if r1 == r2 && r1 != sf.spLocal && matchSpRestoreAt instrs sf (i + 2) then some (i + 7)
+      else none
+    | _, _ => none
+  else none
 
-/-- Predicate: does `instrs` contain any non-tail call after `sf.prologueEnd` (which could read `__stack_pointer`, Bug B3)? -/
-def hasNonTailCallAfterPrologue (instrs : Array Instr) (sf : ShadowSpFrame) : Bool :=
-  Nat.any instrs.size fun i _ =>
-    decide (sf.prologueEnd ≤ i) &&
-    match instrs[i]! with
-    | .call _ | .callIndirect _ _ => !isCallFollowedBySpRestore instrs sf i
-    | .callRef _ | .returnCall _ | .returnCallIndirect _ _ | .returnCallRef _ => true
-    | _ => false
+/-- Predicate: does `instrs` contain any non-tail call after `sf.prologueEnd` (which could read
+`__stack_pointer`, Bugs B3 & R2-6.2)? Verifies BOTH an exact SP-restore epilogue AND that control
+immediately flows to function return (not a fallthrough `if`/`block` arm) outside any active `try`. -/
+def hasNonTailCallAfterPrologue (instrs : Array Instr) (sf : ShadowSpFrame) : Bool := Id.run do
+  if instrs.isEmpty then return false
+  let matchEnd := buildMatchEnd instrs
+  let mut stack : Array TailCtrlFrame := #[{ kind := 0, openIdx := 0, endIdx := instrs.size - 1 }]
+  for i in [:instrs.size] do
+    let ins := instrs[i]!
+    match ins with
+    | .block _ => stack := stack.push { kind := 1, openIdx := i, endIdx := matchEnd[i]! }
+    | .loop _ => stack := stack.push { kind := 2, openIdx := i, endIdx := matchEnd[i]! }
+    | .«if» _ => stack := stack.push { kind := 3, openIdx := i, endIdx := matchEnd[i]! }
+    | .tryLegacy _ => stack := stack.push { kind := 4, openIdx := i, endIdx := matchEnd[i]! }
+    | .catchLegacy _ | .simple 0x19 =>
+      if h : stack.size > 0 then
+        let top := stack[stack.size - 1]
+        stack := stack.set! (stack.size - 1) { top with kind := 5 }
+    | .tryTable _ _ => stack := stack.push { kind := 6, openIdx := i, endIdx := matchEnd[i]! }
+    | .simple 0x0b | .delegate _ =>
+      if stack.size > 1 then stack := stack.pop
+    | .call _ | .callIndirect _ _ =>
+      if i ≥ sf.prologueEnd then
+        let inTry := stack.any fun f => f.kind == 4 || f.kind == 6
+        if inTry then return true
+        match spRestoreAfterCall? instrs sf i with
+        | some afterIdx =>
+          if !flowsToFuncReturn instrs matchEnd stack afterIdx then
+            return true
+        | none => return true
+    | .callRef _ | .returnCall _ | .returnCallIndirect _ _ | .returnCallRef _ =>
+      if i ≥ sf.prologueEnd then return true
+    | _ => pure ()
+  return false
 
 /-- Verify that after `sf.prologueEnd`, `sf.spLocal` and `sf.spGlobal` never escape directly. -/
 def verifyNonEscapingShadowSpBody (instrs : Array Instr) (sf : ShadowSpFrame) : Bool := Id.run do
@@ -214,7 +272,7 @@ def verifyNonEscapingShadowSpBody (instrs : Array Instr) (sf : ShadowSpFrame) : 
 /--
 Detect an LLVM/Emscripten shadow-stack prologue on the verified `__stack_pointer` global `spGlobalIdx`
 and verify that `spLocal` is immutable after the prologue, NEVER escapes directly, and NO intervening
-non-tail call can read `__stack_pointer` (fixing Bugs B2 and B3).
+non-tail call can read `__stack_pointer` (fixing Bugs B2, B3, and R2-6.2).
 -/
 def detectNonEscapingShadowSp (instrs : Array Instr) (spGlobalIdx : Nat) : Option ShadowSpFrame :=
   match matchShadowSpPrologue instrs spGlobalIdx with
@@ -223,37 +281,6 @@ def detectNonEscapingShadowSp (instrs : Array Instr) (spGlobalIdx : Nat) : Optio
     if hasNonTailCallAfterPrologue instrs sf then none
     else if verifyNonEscapingShadowSpBody instrs sf then some sf
     else none
-
-/-- Check whether `afterIdx` flows immediately to function return with no intervening work. -/
-private def flowsToFuncReturn (instrs : Array Instr) (_matchEnd : Array Nat)
-    (initStack : Array TailCtrlFrame) (afterIdx : Nat) : Bool := Id.run do
-  let mut stack := initStack
-  let mut p := afterIdx
-  let mut steps : Nat := 0
-  while p < instrs.size && steps < instrs.size + 4 do
-    steps := steps + 1
-    match instrs[p]! with
-    | .simple 0x01 => p := p + 1 -- nop
-    | .simple 0x0f => return true -- return
-    | .simple 0x05 => -- else: jump past the matching `if`'s `end`
-      let some top := stack.back? | return false
-      if top.kind != 3 then return false
-      stack := stack.pop
-      p := top.endIdx + 1
-      if stack.isEmpty then return true
-    | .catchLegacy _ | .simple 0x19 => -- end of try body / catch arm -> jump past try's `end`
-      let some top := stack.back? | return false
-      if top.kind != 4 && top.kind != 5 then return false
-      stack := stack.pop
-      p := top.endIdx + 1
-      if stack.isEmpty then return true
-    | .simple 0x0b => -- end
-      if stack.isEmpty then return true
-      stack := stack.pop
-      p := p + 1
-      if stack.isEmpty then return true
-    | _ => return false
-  return stack.isEmpty
 
 /-- Promote eligible tail calls (and optionally safe shadow-stack epilogue tail calls) in one function body. -/
 def promoteTailCallsInBody (m : WasmModule) (ft : FuncType) (body : FuncBody)

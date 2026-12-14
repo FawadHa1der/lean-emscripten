@@ -913,6 +913,136 @@ else
   fail "T16b (B10): Exnref EH longjmp compile" "$(tail -n 8 "$TMP_DIR/t16_exn.log")"
 fi
 
+# ==============================================================================
+# TEST 17 (Bug R2-1): -sELASTIC_STACK_IGNORE_INDIRECT=1 Through Uninstrumented Intermediary
+# ==============================================================================
+echo "--- Test 17 (R2-1): -sELASTIC_STACK_IGNORE_INDIRECT=1 through uninstrumented intermediary ---"
+cat > "$TMP_DIR/t17_r21.c" <<'EOF'
+#include <stdio.h>
+
+typedef int (*rec_fn)(int);
+
+__attribute__((noinline))
+static int rec_b(int n) {
+  volatile int x = n;
+  if (n <= 0) return 1;
+  return rec_b(n - 1) * 3 + x;
+}
+
+static volatile rec_fn g_b = rec_b;
+
+__attribute__((noinline))
+static int uninst_mid(int n) {
+  return g_b(n) + 100;
+}
+
+__attribute__((noinline))
+static int rec_a(int n) {
+  volatile int x = n;
+  if (n == 5) {
+    int r = uninst_mid(15);
+    return rec_a(n - 1) + r + x;
+  }
+  if (n <= 0) return 0;
+  return rec_a(n - 1) + x;
+}
+
+int main(void) {
+  printf("R21 r1=%d r2=%d\n", rec_a(20), rec_a(18));
+  return 0;
+}
+EOF
+
+"$BIN/emcc" -O2 "$TMP_DIR/t17_r21.c" -o "$TMP_DIR/t17_orig.js" >"$TMP_DIR/t17_orig.log" 2>&1
+ORIG17="$("$NODE_BIN" "$TMP_DIR/t17_orig.js" 2>&1)"
+if "$BIN/emcc" -O2 -sELASTIC_STACK=1 -sELASTIC_STACK_SEGMENT_DEPTH=8 -sELASTIC_STACK_IGNORE_INDIRECT=1 \
+    "$TMP_DIR/t17_r21.c" -o "$TMP_DIR/t17_es.js" >"$TMP_DIR/t17_es.log" 2>&1; then
+  ES17="$("$NODE_BIN" "$TMP_DIR/t17_es.js" 2>&1)"
+  check_eq "T17 (R2-1): IGNORE_INDIRECT=1 isolates uninstrumented direct intermediary" "$ES17" "$ORIG17"
+else
+  fail "T17 (R2-1): compile" "$(tail -n 8 "$TMP_DIR/t17_es.log")"
+fi
+
+# ==============================================================================
+# TEST 18 (Bug R2-2): -sELASTIC_STACK_EXCLUDE Called Indirectly (Zero Duplicate Side Effects!)
+# ==============================================================================
+echo "--- Test 18 (R2-2): -sELASTIC_STACK_EXCLUDE called indirectly preserves exact post-call side effects ---"
+cat > "$TMP_DIR/t18_r22.c" <<'EOF'
+#include <stdio.h>
+
+typedef int (*rec_fn)(int);
+static int g_post_calls = 0;
+
+__attribute__((noinline))
+static int rec_b(int n) {
+  volatile int x = n;
+  if (n <= 0) return 1;
+  return rec_b(n - 1) * 3 + x;
+}
+
+static volatile rec_fn g_b = rec_b;
+
+__attribute__((noinline))
+int uninst_mid(int n) {
+  int r = g_b(n);
+  g_post_calls++;
+  return r + 100;
+}
+
+static volatile rec_fn g_mid = uninst_mid;
+
+__attribute__((noinline))
+static int rec_a(int n) {
+  volatile int x = n;
+  if (n == 5) {
+    int r = g_mid(15);
+    return rec_a(n - 1) + r + x;
+  }
+  if (n <= 0) return 0;
+  return rec_a(n - 1) + x;
+}
+
+int main(void) {
+  int r = rec_a(20);
+  printf("R22 r=%d post=%d\n", r, g_post_calls);
+  return 0;
+}
+EOF
+
+"$BIN/emcc" -O2 "$TMP_DIR/t18_r22.c" -o "$TMP_DIR/t18_orig.js" >"$TMP_DIR/t18_orig.log" 2>&1
+ORIG18="$("$NODE_BIN" "$TMP_DIR/t18_orig.js" 2>&1)"
+if "$BIN/emcc" -O2 -sELASTIC_STACK=1 -sELASTIC_STACK_SEGMENT_DEPTH=8 -sELASTIC_STACK_EXCLUDE=uninst_mid \
+    "$TMP_DIR/t18_r22.c" -o "$TMP_DIR/t18_es.js" >"$TMP_DIR/t18_es.log" 2>&1; then
+  ES18="$("$NODE_BIN" "$TMP_DIR/t18_es.js" 2>&1)"
+  check_eq "T18 (R2-2): EXCLUDE called indirectly executes post-call side effects exactly once" "$ES18" "$ORIG18"
+else
+  fail "T18 (R2-2): compile" "$(tail -n 8 "$TMP_DIR/t18_es.log")"
+fi
+
+# ==============================================================================
+# TEST 19 (Bug R2-6.1): Fail Closed on Emscripten JS Exceptions & JS Longjmp
+# ==============================================================================
+echo "--- Test 19 (R2-6.1): Fail closed on JS exceptions (-fexceptions) and JS longjmp ---"
+if "$BIN/em++" -O2 -fexceptions -sELASTIC_STACK=1 "$TMP_DIR/t12_b4.cpp" -o "$TMP_DIR/t19_jse.js" >"$TMP_DIR/t19_jse.log" 2>&1; then
+  fail "T19a (R2-6.1): -fexceptions -sELASTIC_STACK=1 should fail closed" "exited 0"
+else
+  if grep -q "fwasm-exceptions" "$TMP_DIR/t19_jse.log"; then
+    pass "T19a (R2-6.1): -fexceptions -sELASTIC_STACK=1 fails closed directing to -fwasm-exceptions"
+  else
+    fail "T19a (R2-6.1): unexpected error" "$(cat "$TMP_DIR/t19_jse.log")"
+  fi
+fi
+
+if "$BIN/emcc" -O2 -sSUPPORT_LONGJMP=emscripten -sELASTIC_STACK=1 "$TMP_DIR/t16_b10.c" -o "$TMP_DIR/t19_jslj.js" >"$TMP_DIR/t19_jslj.log" 2>&1; then
+  fail "T19b (R2-6.1): -sSUPPORT_LONGJMP=emscripten -sELASTIC_STACK=1 should fail closed" "exited 0"
+else
+  if grep -q "SUPPORT_LONGJMP=wasm" "$TMP_DIR/t19_jslj.log"; then
+    pass "T19b (R2-6.1): -sSUPPORT_LONGJMP=emscripten -sELASTIC_STACK=1 fails closed directing to wasm longjmp"
+  else
+    fail "T19b (R2-6.1): unexpected error" "$(cat "$TMP_DIR/t19_jslj.log")"
+  fi
+fi
+
 echo ""
 echo "================================================================"
 echo "  Elastic Stack E2E Summary: $PASS passed, $FAIL failed"

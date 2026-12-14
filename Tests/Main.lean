@@ -1937,6 +1937,77 @@ def testLocalColoringTailCallAndElasticStack (r : TestRunner) : IO Unit := do
   let b11ElemRes := Wasm.applyElasticStackPass b11ElemMod esCfg
   r.check "ElasticStack (B11): non-activeFuncs element segment fails closed with error?" b11ElemRes.error?.isSome
 
+  -- Bug R2-5 regression: throw-only Legacy-EH module (imported tag + `.throw 0`, NO `tryLegacy`)
+  -- MUST NOT emit `exnref` globals or `try_table` and MUST pass Legacy-EH `wasm-validate`!
+  let r25Mod : Wasm.WasmModule := {
+    types := #[
+      { params := #[.i32], results := #[] },
+      { params := #[.i32], results := #[.i32] }
+    ]
+    imports := #[{ module := "env", field := "__cpp_exception", desc := .tag { attr := 0, typeIdx := 0 } }]
+    funcTypes := #[1]
+    memories := #[{ flags := 0, initial := 1 }]
+    exports := #[{ name := "rec_throw", kind := .func, index := 0 }]
+    codes := #[{
+      locals := #[]
+      instrs := #[
+        .localGet 0, .i32Const 0, .simple 0x4c, .«if» .empty,
+          .i32Const 99, .throw 0,
+        .simple 0x0b,
+        .localGet 0, .i32Const 1, .simple 0x6b, .call 0, .i32Const 1, .simple 0x6a, .simple 0x0b
+      ]
+    }]
+  }
+  let r25Res := Wasm.applyElasticStackPass r25Mod { segmentDepth := 8, validate := true, useLegacyExceptions := some true }
+  r.check "ElasticStack (R2-5): throw-only Legacy EH validated" (r25Res.validated && r25Res.error?.isNone)
+  r.check "ElasticStack (R2-5): throw-only Legacy EH emits ZERO exnref globals"
+    (!(r25Res.wasmModule.globals.any fun g => g.valType == .exnref))
+  r.check "ElasticStack (R2-5): throw-only Legacy EH emits ZERO try_table instructions"
+    (!(r25Res.wasmModule.codes.any fun c => c.instrs.any fun i => match i with | .tryTable _ _ => true | _ => false))
+  r.check "ElasticStack (R2-5): throw-only Legacy EH passes wasm-validate --enable-multi-memory --enable-exceptions"
+    (← validateWasmBytesWith (Wasm.encodeModule r25Res.wasmModule) #["--enable-multi-memory", "--enable-exceptions"])
+
+  -- Bug R2-6.2 regression: TailCallOpt MUST reject non-returning `if (cond) { call 0; spRestore; }` falling through to a later tail call!
+  let r262Instrs : Array Wasm.Instr := #[
+    .globalGet 0, .i32Const 16, .simple 0x6b, .localTee 1, .globalSet 0,
+    .localGet 0, .«if» .empty,
+      .i32Const 0, .call 0, .localSet 2,
+      .localGet 1, .i32Const 16, .simple 0x6a, .globalSet 0,
+      .localGet 2, .simple 0x1a, -- drop; falls through to later tail call!
+    .simple 0x0b,
+    .localGet 0, .call 0, .localSet 2,
+    .localGet 1, .i32Const 16, .simple 0x6a, .globalSet 0,
+    .localGet 2, .simple 0x0f, .simple 0x0b
+  ]
+  r.check "TailCallOpt (R2-6.2): non-returning if-guarded call+spRestore rejected by detectNonEscapingShadowSp"
+    ((Wasm.detectNonEscapingShadowSp r262Instrs 0).isNone)
+
+  -- Maintainability #2 regression: import calls in uninstrumented callers (`main`) are NOT wrapped!
+  let impMod : Wasm.WasmModule := {
+    types := #[{ params := #[.i32], results := #[.i32] }]
+    imports := #[{ module := "env", field := "host_fn", desc := .func 0 }]
+    funcTypes := #[0, 0]
+    memories := #[{ flags := 0, initial := 1 }]
+    exports := #[{ name := "main_uninst", kind := .func, index := 1 }]
+    codes := #[
+      -- func 1 (uninstrumented): calls import 0 directly AND calls rec func 2
+      { locals := #[], instrs := #[.localGet 0, .call 0, .call 2, .simple 0x0b] },
+      -- func 2 (cyclic target): calls import 0 AND recurses
+      { locals := #[], instrs := #[
+          .localGet 0, .i32Const 0, .simple 0x4c, .«if» (.valType .i32),
+            .localGet 0, .call 0,
+          .simple 0x05,
+            .localGet 0, .i32Const 1, .simple 0x6b, .call 2, .i32Const 1, .simple 0x6a,
+          .simple 0x0b, .simple 0x0b
+        ] }
+    ]
+  }
+  let impRes := Wasm.applyElasticStackPass impMod esCfg
+  r.check "ElasticStack (Maint #2): uninstrumented caller keeps direct import call 0 unwrapped"
+    (impRes.wasmModule.codes[0]!.instrs.any fun i => match i with | .call 0 => true | _ => false)
+  r.check "ElasticStack (Maint #2): cyclic target redirects import call 0 to depthIsoWrap"
+    (!(impRes.wasmModule.codes[1]!.instrs.any fun i => match i with | .call 0 => true | _ => false))
+
   -- 4. CLI & Settings parsing for opt-in defaults and explicit configurable flags
   let cfg ← Config.load
   let diag ← DiagnosticsState.init "emcc"
