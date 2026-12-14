@@ -989,7 +989,7 @@ theorem getCflags_lsr_and_ignore_exceptions (cfg : Config) (cache : Cache)
 private def getCflagsStaticFlagsNoVis : List String := [
   "-target", "wasm64-unknown-emscripten", "wasm32-unknown-emscripten",
   "-fwasm-exceptions", "-fignore-exceptions", "-femscripten-exceptions",
-  "-fno-inline-functions", "-pthread", "-matomics", "-mbulk-memory", "-fPIC",
+  "-fno-inline-functions", "-mtail-call", "-pthread", "-matomics", "-mbulk-memory", "-fPIC",
   "-D__EMSCRIPTEN_TRACING__=1", "-D__EMSCRIPTEN_SHARED_MEMORY__=1",
   "-D__EMSCRIPTEN_WASM_WORKERS__=1", "-msimd128",
   "-D__SSE__=1", "-D__SSE2__=1", "-D__SSE3__=1", "-D__SSSE3__=1",
@@ -1035,7 +1035,7 @@ theorem getCflags_no_mthread_model_and_no_default_vis_without_pic
     rw [mem_flatten_iff] at hmem
     rcases hmem with ⟨seg, hseg, hx⟩
     simp only [List.mem_cons, List.not_mem_nil, or_false] at hseg
-    rcases hseg with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+    rcases hseg with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
     · -- target triple
       unfold getTargetTriple at hx
       cases h64 : s.getBool "MEMORY64"
@@ -1054,6 +1054,10 @@ theorem getCflags_no_mthread_model_and_no_default_vis_without_pic
           · simp at hx
         · exact hNe _ (by simpa using hx) (by simp [getCflagsStaticFlagsNoVis])
     · -- inlining limit
+      split at hx
+      · exact hNe _ (by simpa using hx) (by simp [getCflagsStaticFlagsNoVis])
+      · simp at hx
+    · -- tail-call
       split at hx
       · exact hNe _ (by simpa using hx) (by simp [getCflagsStaticFlagsNoVis])
       · simp at hx

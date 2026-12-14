@@ -22,6 +22,9 @@ import LeanEmscripten.Wasm.Finalize
 import LeanEmscripten.Wasm.MetaDce
 import LeanEmscripten.Wasm.Asyncify
 import LeanEmscripten.Wasm.SizePasses
+import LeanEmscripten.Wasm.LocalColoring
+import LeanEmscripten.Wasm.TailCallOpt
+import LeanEmscripten.Wasm.ElasticStack
 import LeanEmscripten.Wasm.Optimize
 import LeanEmscripten.Wasm.CtorEval
 import LeanEmscripten.Wasm.Wasm2Js
@@ -59,6 +62,9 @@ import LeanEmscripten.Proofs
 import LeanEmscripten.Proofs.Encodings
 import LeanEmscripten.Proofs.WasmBinary
 import LeanEmscripten.Proofs.WasmPasses
+import LeanEmscripten.Proofs.LocalColoring
+import LeanEmscripten.Proofs.TailCallOpt
+import LeanEmscripten.Proofs.ElasticStack
 import LeanEmscripten.Proofs.ConfigAndPorts
 import LeanEmscripten.Proofs.JsAndCompiler
 import LeanEmscripten.Proofs.IssueFixes

@@ -25,7 +25,7 @@ Complete Pure Lean 4 replacement for Binaryen's `--asyncify` pass:
 -/
 
 /-- Catch clause inside a lowered `try_table` statement. -/
-private structure ASTryTableCatch where
+structure ASTryTableCatch where
   kind         : UInt8 -- 0=catch, 1=catch_ref, 2=catch_all, 3=catch_all_ref
   tagIdx?      : Option Nat
   targetFid    : Nat
@@ -33,7 +33,7 @@ private structure ASTryTableCatch where
   deriving Inhabited
 
 /-- Structured statement IR with explicit `frameId`s and empty operand stack between statements. -/
-private inductive ASStmt where
+inductive ASStmt where
   | atomic      (instrs : Array Instr)
   | asyncCall   (callId : Nat) (callInstrs : Array Instr) (retLocals : Array (Nat × ValType))
   | block       (fid : Nat) (body : Array ASStmt)
@@ -53,7 +53,7 @@ private inductive ASStmt where
   deriving Inhabited
 
 /-- Look up the parameter types of a Wasm tag (imported or defined). -/
-private def getTagParamTypes (m : WasmModule) (tagIdx : Nat) : Array ValType := Id.run do
+def getTagParamTypes (m : WasmModule) (tagIdx : Nat) : Array ValType := Id.run do
   let mut idx : Nat := 0
   for imp in m.imports do
     if let .tag tt := imp.desc then
@@ -244,7 +244,7 @@ private def instrStackSig (_m : WasmModule) (localTypes : Array ValType) (global
     else none
   | _ => none
 
-private def valTypeByteSize : ValType → Option Nat
+def valTypeByteSize : ValType → Option Nat
   | .i32 => some 4
   | .i64 => some 8
   | .f32 => some 4
@@ -340,7 +340,7 @@ Flatten a linear Wasm function body into `(bodyStmts, funcRetLocals, finalLocalT
 Supports full structured control flow, Wasm EH (`try`/`catch`/`catch_all`/`delegate`/`try_table`/`throw`/`throw_ref`/`rethrow`),
 and reference-typed locals.
 -/
-private def flattenToASStmt (m : WasmModule) (ft : FuncType) (body : FuncBody)
+def flattenToASStmt (m : WasmModule) (ft : FuncType) (body : FuncBody)
     (globalTypes : Array ValType) (memIs64 : Bool) (tbl64 : Nat → Bool) (tblElem : Nat → ValType)
     (asyncFuncs : Std.HashSet Nat) (ignoreIndirect : Bool)
     : Option (Array ASStmt × Array (Nat × ValType) × Array ValType × Nat) := Id.run do
@@ -943,7 +943,7 @@ private def flattenToASStmt (m : WasmModule) (ft : FuncType) (body : FuncBody)
   return none
 
 /-- Collect all async `callId`s inside a single statement. -/
-private partial def stmtCallIds : ASStmt → Array Nat
+partial def stmtCallIds : ASStmt → Array Nat
   | .atomic _ => #[]
   | .asyncCall cid _ _ => #[cid]
   | .block _ body => body.foldl (init := #[]) fun acc s => acc ++ stmtCallIds s
@@ -959,11 +959,11 @@ private partial def stmtCallIds : ASStmt → Array Nat
   | .throwStmt _ _ | .throwRef _ | .rethrow _ => #[]
   | .br _ | .brIf _ _ | .brTable _ _ _ | .unreachable => #[]
 
-private def stmtsCallIds (ss : Array ASStmt) : Array Nat :=
+def stmtsCallIds (ss : Array ASStmt) : Array Nat :=
   ss.foldl (init := #[]) fun acc s => acc ++ stmtCallIds s
 
 /-- Collect multi-value result signatures needed for `try_table` trampoline blocks. -/
-private partial def collectMultiResultSigs (s : ASStmt) (acc : Array (Array ValType)) : Array (Array ValType) :=
+partial def collectMultiResultSigs (s : ASStmt) (acc : Array (Array ValType)) : Array (Array ValType) :=
   match s with
   | .block _ body | .loop _ body =>
     body.foldl (init := acc) fun a st => collectMultiResultSigs st a
@@ -981,7 +981,7 @@ private partial def collectMultiResultSigs (s : ASStmt) (acc : Array (Array ValT
   | _ => acc
 
 /-- Check whether any statement in `ss` contains a `rethrow` targeting `fid`. -/
-private partial def stmtsHasRethrow (fid : Nat) (ss : Array ASStmt) : Bool :=
+partial def stmtsHasRethrow (fid : Nat) (ss : Array ASStmt) : Bool :=
   ss.any fun s =>
     match s with
     | .rethrow tfid => tfid == fid
@@ -992,7 +992,7 @@ private partial def stmtsHasRethrow (fid : Nat) (ss : Array ASStmt) : Bool :=
     | _ => false
 
 /-- Rewrite `.rethrow fid` inside a hoisted typed `catch $tag` arm into `.throwStmt tag cLocs`. -/
-private partial def rewriteRethrow (fid tagIdx : Nat) (cLocs : Array (Nat × ValType))
+partial def rewriteRethrow (fid tagIdx : Nat) (cLocs : Array (Nat × ValType))
     (ss : Array ASStmt) : Array ASStmt :=
   ss.map fun s =>
     match s with
@@ -1009,7 +1009,7 @@ private partial def rewriteRethrow (fid tagIdx : Nat) (cLocs : Array (Nat × Val
     | _ => s
 
 /-- Resolve an explicit `targetFid` to its current Wasm de Bruijn label depth. -/
-private def resolveFrameDepth (emittedFrames : Array (Option Nat)) (targetFid : Nat) : Nat := Id.run do
+def resolveFrameDepth (emittedFrames : Array (Option Nat)) (targetFid : Nat) : Nat := Id.run do
   let n := emittedFrames.size
   for k in [:n] do
     if emittedFrames[n - 1 - k]! == some targetFid then
@@ -1017,7 +1017,7 @@ private def resolveFrameDepth (emittedFrames : Array (Option Nat)) (targetFid : 
   return 0
 
 /-- Emit boolean `i32` condition checking `callIdxLocal ∈ ids` (uses compact range check when contiguous!). -/
-private def emitInCallIdSet (callIdxLocal : Nat) (ids : Array Nat) : Array Instr := Id.run do
+def emitInCallIdSet (callIdxLocal : Nat) (ids : Array Nat) : Array Instr := Id.run do
   if ids.isEmpty then return #[.i32Const 0]
   let sorted := ids.qsort (· < ·)
   let lo := sorted[0]!
@@ -1047,7 +1047,7 @@ private def emitInCallIdSet (callIdxLocal : Nat) (ids : Array Nat) : Array Instr
     return out
 
 /-- Emit a `try_table` with typed trampoline blocks for non-empty catch payloads. -/
-private def emitTryTableCore (blockTypeFor : Array ValType → BlockType)
+def emitTryTableCore (blockTypeFor : Array ValType → BlockType)
     (emittedFrames : Array (Option Nat)) (fid : Nat) (catches : Array ASTryTableCatch)
     (emitBody : Array (Option Nat) → Array Instr) : Array Instr := Id.run do
   let trampCatches := catches.filter fun c => !c.targetLocals.isEmpty
@@ -1106,7 +1106,7 @@ private def emitTryTableCore (blockTypeFor : Array ValType → BlockType)
     return out
 
 /-- Emit a purely synchronous subtree directly without Asyncify guards (already inside `if (state == 0)`). -/
-private partial def emitSyncStmt (blockTypeFor : Array ValType → BlockType)
+partial def emitSyncStmt (blockTypeFor : Array ValType → BlockType)
     (emittedFrames : Array (Option Nat)) (s : ASStmt) : Array Instr :=
   match s with
   | .atomic ins => ins
@@ -1355,7 +1355,7 @@ private partial def emitAsyncStmts (ctx : EmitCtx) (emittedFrames : Array (Optio
       | _ => pure ()
   return out
 
-private def emitDummyConst : ValType → Instr
+def emitDummyConst : ValType → Instr
   | .i32 => .i32Const 0
   | .i64 => .i64Const 0
   | .f32 => .f32Const 0

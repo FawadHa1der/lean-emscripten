@@ -1577,6 +1577,570 @@ def testIssues1To7Regression (r : TestRunner) : IO Unit := do
   finally
     removeRecursive parDir
 
+def validateWasmBytesWith (bytes : ByteArray) (extraArgs : Array String) : IO Bool := do
+  let tmp ← IO.FS.createTempDir
+  try
+    let p := tmp / "check.wasm"
+    IO.FS.writeBinFile p bytes
+    let out ← IO.Process.output { cmd := "wasm-validate", args := extraArgs.push p.toString }
+    return out.exitCode == 0
+  finally
+    removeRecursive tmp
+
+def testLocalColoringTailCallAndElasticStack (r : TestRunner) : IO Unit := do
+  -- 1. Pillar 1: LocalColoring coalesces disjoint-branch locals & protects zero-initialized reads
+  let disjointFt : Wasm.FuncType := { params := #[.i32], results := #[.i32] }
+  -- 8 non-param i32 locals (indices 1..8) used in 4 disjoint branches of an if-else chain + 1 live result local (index 9)
+  let disjointBody : Wasm.FuncBody := {
+    locals := #[{ count := 9, valType := .i32 }]
+    instrs := #[
+      .localGet 0, .i32Const 0, .simple 0x46, .«if» .empty,
+        .localGet 0, .i32Const 10, .simple 0x6a, .localSet 1,
+        .localGet 1, .i32Const 2, .simple 0x6c, .localSet 2,
+        .localGet 2, .localSet 9,
+      .simple 0x05,
+        .localGet 0, .i32Const 1, .simple 0x46, .«if» .empty,
+          .localGet 0, .i32Const 20, .simple 0x6a, .localSet 3,
+          .localGet 3, .i32Const 3, .simple 0x6c, .localSet 4,
+          .localGet 4, .localSet 9,
+        .simple 0x05,
+          .localGet 0, .i32Const 30, .simple 0x6a, .localSet 5,
+          .localGet 5, .i32Const 4, .simple 0x6c, .localSet 6,
+          .localGet 6, .localSet 7,
+          .localGet 7, .localSet 8,
+          .localGet 8, .localSet 9,
+        .simple 0x0b,
+      .simple 0x0b,
+      .localGet 9, .simple 0x0b
+    ]
+  }
+  let coloredBody := Wasm.colorFunctionLocals disjointFt disjointBody 2
+  let newLocCount := (Wasm.unpackNonParamLocals coloredBody).size
+  r.check s!"LocalColoring: shrank 9 disjoint locals to {newLocCount} (<= 3)" (newLocCount <= 3)
+  let lcMod : Wasm.WasmModule := {
+    types := #[disjointFt]
+    funcTypes := #[0]
+    exports := #[{ name := "f", kind := .func, index := 0 }]
+    codes := #[coloredBody]
+  }
+  r.check "LocalColoring: disjoint-branch output passes wasm-validate"
+    (← validateWasmBytes (Wasm.encodeModule lcMod))
+
+  -- Zero-initialized local protection: local 1 written (42), local 2 NEVER written before read!
+  -- local 1 & local 2 MUST NOT share a color, otherwise reading local 2 returns 42 instead of 0!
+  let zeroInitBody : Wasm.FuncBody := {
+    locals := #[{ count := 5, valType := .i32 }] -- locals 1..5
+    instrs := #[
+      .i32Const 42, .localSet 1,
+      .localGet 1, .localSet 3,
+      .localGet 3, .localSet 4,
+      .localGet 4, .localSet 5,
+      .localGet 2, -- MUST still read implicit 0!
+      .localGet 5, .simple 0x6a,
+      .simple 0x0b
+    ]
+  }
+  let zColored := Wasm.colorFunctionLocals { params := #[.i32], results := #[.i32] } zeroInitBody 2
+  let zMod : Wasm.WasmModule := {
+    types := #[{ params := #[.i32], results := #[.i32] }]
+    funcTypes := #[0]
+    exports := #[{ name := "z", kind := .func, index := 0 }]
+    codes := #[zColored]
+  }
+  r.check "LocalColoring: zero-init protected output passes wasm-validate"
+    (← validateWasmBytes (Wasm.encodeModule zMod))
+  -- Execute z(0) in Node to verify it returns 42 (0 + 42), NOT 84 (42 + 42)!
+  let tmpZ ← IO.FS.createTempDir
+  try
+    let zp := tmpZ / "z.wasm"
+    IO.FS.writeBinFile zp (Wasm.encodeModule zMod)
+    let out ← IO.Process.output {
+      cmd := "node"
+      args := #["-e", s!"const fs=require('fs');const m=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync('{zp}')));console.log(m.exports.z(0));"]
+    }
+    r.checkEq "LocalColoring: zero-init local still evaluates to 0 (42 + 0 = 42)" (strTrim out.stdout) "42"
+  finally
+    removeRecursive tmpZ
+
+  -- Bug B1 regression: `instrs[0]` is a `.block .empty` opener (previously collided with function frame key `0` in `endOf`)!
+  -- If `br_if 0` inside `instrs[0]` wrongly gets CFG edge to func end instead of block end, locals 1..4 get falsely coalesced!
+  let b1Body : Wasm.FuncBody := {
+    locals := #[{ count := 4, valType := .i32 }] -- locals 1..4
+    instrs := #[
+      .block .empty,
+        .i32Const 111, .localSet 1,
+        .i32Const 222, .localSet 2,
+        .localGet 0, .brIf 0,
+        .i32Const 333, .localSet 1,
+        .i32Const 444, .localSet 2,
+      .simple 0x0b,
+      .localGet 2, .localSet 3,
+      .localGet 1, .localSet 4,
+      .localGet 4,
+      .simple 0x0b
+    ]
+  }
+  let b1Colored := Wasm.colorFunctionLocals { params := #[.i32], results := #[.i32] } b1Body 1
+  let b1OrigMod : Wasm.WasmModule := {
+    types := #[{ params := #[.i32], results := #[.i32] }]
+    funcTypes := #[0]
+    exports := #[{ name := "f", kind := .func, index := 0 }]
+    codes := #[b1Body]
+  }
+  let b1ColMod : Wasm.WasmModule := { b1OrigMod with codes := #[b1Colored] }
+  r.check "LocalColoring (B1): block-at-index-0 colored module passes wasm-validate"
+    (← validateWasmBytes (Wasm.encodeModule b1ColMod))
+  let tmpB1 ← IO.FS.createTempDir
+  try
+    let pOrig := tmpB1 / "orig.wasm"
+    let pCol := tmpB1 / "col.wasm"
+    IO.FS.writeBinFile pOrig (Wasm.encodeModule b1OrigMod)
+    IO.FS.writeBinFile pCol (Wasm.encodeModule b1ColMod)
+    let out ← IO.Process.output {
+      cmd := "node"
+      args := #["-e", s!"const fs=require('fs');const o=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync('{pOrig}'))).exports.f;const c=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync('{pCol}'))).exports.f;console.log([o(0),o(1),c(0),c(1)].join(','));"]
+    }
+    r.checkEq "LocalColoring (B1): block-at-index-0 preserves exact outputs (333,111)"
+      (strTrim out.stdout) "333,111,333,111"
+  finally
+    removeRecursive tmpB1
+
+  -- 2. Pillar 2: TailCallOpt direct, indirect, verified __stack_pointer hoist, escaping rejection, B2 non-SP rejection, B3 intervening call rejection, and try-body rejection
+  let tcFt : Wasm.FuncType := { params := #[.i32], results := #[.i32] }
+  -- Function 0: direct tail call `call 1; return`
+  -- Function 1: shadow-SP non-escaping frame with tail call `call 0; local.set 2; sp += 16; local.get 2; return`
+  -- Function 2: escaping shadow-SP frame (`local.get 1` passed as arg to `call 0`) -> MUST NOT hoist!
+  -- Function 3: `try { call 0; return } catch_all { ... }` -> MUST NOT promote!
+  -- Function 4 (B3): intervening non-tail call (`call 0`) before tail call -> MUST NOT hoist!
+  let tcMod0 : Wasm.WasmModule := {
+    types := #[tcFt]
+    funcTypes := #[0, 0, 0, 0, 0]
+    globals := #[{ valType := .i32, mutable := true, init := #[.i32Const 4096, .simple 0x0b] }]
+    memories := #[{ flags := 0, initial := 1 }]
+    exports := #[
+      { name := "__stack_pointer", kind := .global, index := 0 },
+      { name := "f0", kind := .func, index := 0 },
+      { name := "f1", kind := .func, index := 1 },
+      { name := "f2", kind := .func, index := 2 },
+      { name := "f4", kind := .func, index := 4 }
+    ]
+    codes := #[
+      -- f0: direct tail call to f1
+      { locals := #[], instrs := #[.localGet 0, .call 1, .simple 0x0f, .simple 0x0b] },
+      -- f1: non-escaping shadow-SP frame of 16 bytes + tail call to f0
+      { locals := #[{ count := 2, valType := .i32 }]
+        instrs := #[
+          .globalGet 0, .i32Const 16, .simple 0x6b, .localTee 1, .globalSet 0,
+          .localGet 1, .i32Const 7, .memOp 0x36 { align := 2, offset := 0 },
+          .localGet 1, .memOp 0x28 { align := 2, offset := 0 },
+          .call 0, .localSet 2,
+          .localGet 1, .i32Const 16, .simple 0x6a, .globalSet 0,
+          .localGet 2, .simple 0x0f, .simple 0x0b
+        ] },
+      -- f2: escaping shadow-SP (passes `local.get 1` directly into `call 0`!)
+      { locals := #[{ count := 2, valType := .i32 }]
+        instrs := #[
+          .globalGet 0, .i32Const 16, .simple 0x6b, .localTee 1, .globalSet 0,
+          .localGet 1, .call 0, .localSet 2,
+          .localGet 1, .i32Const 16, .simple 0x6a, .globalSet 0,
+          .localGet 2, .simple 0x0f, .simple 0x0b
+        ] },
+      -- f3: call inside tryLegacy body -> must NOT promote
+      { locals := #[], instrs := #[
+          .tryLegacy .empty, .localGet 0, .call 0, .simple 0x0f,
+          .simple 0x19, .i32Const 0, .simple 0x0f, .simple 0x0b,
+          .i32Const 0, .simple 0x0b
+        ] },
+      -- f4 (B3): intervening non-tail call (e.g. emscripten_stack_get_current) before tail call -> MUST NOT hoist!
+      { locals := #[{ count := 2, valType := .i32 }]
+        instrs := #[
+          .globalGet 0, .i32Const 16, .simple 0x6b, .localTee 1, .globalSet 0,
+          .i32Const 0, .call 0,
+          .call 0, .localSet 2,
+          .localGet 1, .i32Const 16, .simple 0x6a, .globalSet 0,
+          .localGet 2, .simple 0x0f, .simple 0x0b
+        ] }
+    ]
+  }
+  let tcMod1 := Wasm.applyTailCallOptPass tcMod0 true
+  r.check "TailCallOpt: direct call promoted to return_call"
+    (tcMod1.codes[0]!.instrs.any fun i => match i with | .returnCall 1 => true | _ => false)
+  r.check "TailCallOpt: verified __stack_pointer non-escaping epilogue hoisted + promoted to return_call"
+    (tcMod1.codes[1]!.instrs.any fun i => match i with | .returnCall 0 => true | _ => false)
+  r.check "TailCallOpt: escaping shadow-SP NOT unsafely hoisted"
+    (!(tcMod1.codes[2]!.instrs.any fun i => match i with | .returnCall _ => true | _ => false))
+  r.check "TailCallOpt: call inside tryLegacy body NOT promoted"
+    (!(tcMod1.codes[3]!.instrs.any fun i => match i with | .returnCall _ => true | _ => false))
+  r.check "TailCallOpt (B3): intervening non-tail call rejects SP hoisting"
+    (!(tcMod1.codes[4]!.instrs.any fun i => match i with | .returnCall _ => true | _ => false))
+  -- Bug B2 regression: same module WITHOUT `"__stack_pointer"` export/name MUST NOT hoist global 0!
+  let tcModNoSpName : Wasm.WasmModule := { tcMod0 with exports := tcMod0.exports.filter (·.name != "__stack_pointer") }
+  let tcModNoSpOut := Wasm.applyTailCallOptPass tcModNoSpName true
+  r.check "TailCallOpt (B2): unverified mutable global 0 is NEVER hoisted"
+    (!(tcModNoSpOut.codes[1]!.instrs.any fun i => match i with | .returnCall _ => true | _ => false))
+  r.check "TailCallOpt: output passes wasm-validate --enable-tail-call --enable-exceptions"
+    (← validateWasmBytesWith (Wasm.encodeModule tcMod1) #["--enable-tail-call", "--enable-exceptions"])
+
+  -- 3. Pillar 3: ElasticStack Tarjan SCC surgical targeting + runtime validation + execution at depth 5000 (D=8!)
+  -- Module with:
+  --   func 0 (entry, acyclic caller): calls func 1
+  --   func 1 (rec_a, cyclic SCC): if n <= 0 return leaf(0); else return n + rec_b(n - 1)
+  --   func 2 (rec_b, cyclic SCC): if n <= 0 return leaf(0); else return n + rec_a(n - 1)
+  --   func 3 (leaf, acyclic leaf): returns x + 0
+  let esMod0 : Wasm.WasmModule := {
+    types := #[{ params := #[.i32], results := #[.i32] }]
+    funcTypes := #[0, 0, 0, 0]
+    memories := #[{ flags := 0, initial := 1 }]
+    exports := #[
+      { name := "memory", kind := .memory, index := 0 },
+      { name := "entry", kind := .func, index := 0 },
+      { name := "rec_a", kind := .func, index := 1 },
+      { name := "leaf", kind := .func, index := 3 }
+    ]
+    codes := #[
+      -- 0: entry(n) = rec_a(n)
+      { locals := #[], instrs := #[.localGet 0, .call 1, .simple 0x0b] },
+      -- 1: rec_a(n) = if n <= 0 then leaf(0) else n + rec_b(n - 1)
+      { locals := #[], instrs := #[
+          .localGet 0, .i32Const 0, .simple 0x4c, .«if» (.valType .i32),
+            .i32Const 0, .call 3,
+          .simple 0x05,
+            .localGet 0, .localGet 0, .i32Const 1, .simple 0x6b, .call 2, .simple 0x6a,
+          .simple 0x0b, .simple 0x0b
+        ] },
+      -- 2: rec_b(n) = if n <= 0 then leaf(0) else n + rec_a(n - 1)
+      { locals := #[], instrs := #[
+          .localGet 0, .i32Const 0, .simple 0x4c, .«if» (.valType .i32),
+            .i32Const 0, .call 3,
+          .simple 0x05,
+            .localGet 0, .localGet 0, .i32Const 1, .simple 0x6b, .call 1, .simple 0x6a,
+          .simple 0x0b, .simple 0x0b
+        ] },
+      -- 3: leaf(x) = x
+      { locals := #[], instrs := #[.localGet 0, .simple 0x0b] }
+    ]
+  }
+  let esCfg : Wasm.ElasticStackConfig := { segmentDepth := 8, slabBytes := 65536, maxBytes := 4194304, validate := true }
+  let esRes := Wasm.applyElasticStackPass esMod0 esCfg
+  r.checkEq "ElasticStack: Tarjan SCC instruments ONLY cyclic {rec_a, rec_b} (count=2)" esRes.instrumentedCount 2
+  r.check "ElasticStack: entry (acyclic caller) NOT in targetSet" (!esRes.targetSet.contains 0)
+  r.check "ElasticStack: rec_a in targetSet" (esRes.targetSet.contains 1)
+  r.check "ElasticStack: rec_b in targetSet" (esRes.targetSet.contains 2)
+  r.check "ElasticStack: leaf (acyclic leaf) NOT in targetSet" (!esRes.targetSet.contains 3)
+  r.check "ElasticStack: verified translation validator passed" esRes.validated
+  r.check "ElasticStack: appended private memory 1" (esRes.wasmModule.memories.size == 2)
+  let esBytes := Wasm.encodeModule esRes.wasmModule
+  r.check "ElasticStack: output passes wasm-validate --enable-multi-memory"
+    (← validateWasmBytesWith esBytes #["--enable-multi-memory"])
+
+  -- Execute depth 5000 (625 spilled segments at D=8!) in Node with tight stack!
+  let tmpE ← IO.FS.createTempDir
+  try
+    let ep := tmpE / "es.wasm"
+    IO.FS.writeBinFile ep esBytes
+    let out ← IO.Process.output {
+      cmd := "node"
+      args := #["--stack-size=384", "-e",
+        s!"const fs=require('fs');const m=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync('{ep}')));console.log(m.exports.entry(5000)+','+m.exports.rec_a(5000)+','+m.exports.leaf(99));"]
+    }
+    r.checkEq "ElasticStack: depth 5000 (625 spills) via entry & direct export returns exact sum"
+      (strTrim out.stdout) "12502500,12502500,99"
+  finally
+    removeRecursive tmpE
+
+  -- Bug B6 regression: multi-value `(i32, i32)` recursive callee must NOT clobber shared scratch local!
+  let mvMod0 : Wasm.WasmModule := {
+    types := #[
+      { params := #[.i32], results := #[.i32] },
+      { params := #[.i32], results := #[.i32, .i32] },
+      { params := #[], results := #[.i32, .i32] }
+    ]
+    funcTypes := #[0, 1]
+    memories := #[{ flags := 0, initial := 1 }]
+    exports := #[{ name := "entry", kind := .func, index := 0 }]
+    codes := #[
+      -- 0: entry(n) -> let (a, b) = pair_rec(n); return a * 1000 + b
+      { locals := #[{ count := 2, valType := .i32 }]
+        instrs := #[
+          .localGet 0, .call 1, .localSet 2, .localSet 1,
+          .localGet 1, .i32Const 1000, .simple 0x6c, .localGet 2, .simple 0x6a, .simple 0x0b
+        ] },
+      -- 1: pair_rec(n) -> if n <= 0 return (100, 200) else let (a,b) = pair_rec(n-1); return (a+10, b+10)
+      { locals := #[{ count := 2, valType := .i32 }]
+        instrs := #[
+          .localGet 0, .i32Const 0, .simple 0x4c, .«if» (.typeIdx 2),
+            .i32Const 100, .i32Const 200,
+          .simple 0x05,
+            .localGet 0, .i32Const 1, .simple 0x6b, .call 1, .localSet 2, .localSet 1,
+            .localGet 1, .i32Const 10, .simple 0x6a,
+            .localGet 2, .i32Const 10, .simple 0x6a,
+          .simple 0x0b, .simple 0x0b
+        ] }
+    ]
+  }
+  let mvRes := Wasm.applyElasticStackPass mvMod0 { segmentDepth := 4, slabBytes := 65536, maxBytes := 4194304, validate := true }
+  r.check s!"ElasticStack (B6): multi-value (i32,i32) validated (err={mvRes.error?})" (mvRes.validated && mvRes.error?.isNone)
+  let tmpB6 ← IO.FS.createTempDir
+  try
+    let pOrig := tmpB6 / "orig.wasm"
+    let pEs := tmpB6 / "es.wasm"
+    IO.FS.writeBinFile pOrig (Wasm.encodeModule mvMod0)
+    IO.FS.writeBinFile pEs (Wasm.encodeModule mvRes.wasmModule)
+    let out ← IO.Process.output {
+      cmd := "node"
+      args := #["-e", s!"const fs=require('fs');const o=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync('{pOrig}'))).exports.entry;const e=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync('{pEs}'))).exports.entry;console.log([o(2),o(10),e(2),e(10)].join(','));"]
+    }
+    r.checkEq "ElasticStack (B6): multi-value (i32,i32) matches uninstrumented (120220,200300)"
+      (strTrim out.stdout) "120220,200300,120220,200300"
+  finally
+    removeRecursive tmpB6
+
+  -- Bug B8 regression: `buildEnsureHelperBody` traps cleanly via `unreachable` (NOT OOB!) when
+  -- `0 < availPages < pagesNeeded` or `gSp + needed` overflows u32!
+  let ensureBody := Wasm.buildEnsureHelperBody 0 0 1 1 2 -- slab=1 page, max=2 pages
+  let b8Mod : Wasm.WasmModule := {
+    types := #[{ params := #[.i32], results := #[] }]
+    funcTypes := #[0]
+    memories := #[{ flags := 0, initial := 0 }]
+    globals := #[
+      { valType := .i32, mutable := true, init := #[.i32Const 65536, .simple 0x0b] }, -- gSp = 64KiB
+      { valType := .i32, mutable := true, init := #[.i32Const 0, .simple 0x0b] }      -- gLimit = 0
+    ]
+    exports := #[{ name := "ensure", kind := .func, index := 0 }]
+    codes := #[ensureBody]
+  }
+  let tmpB8 ← IO.FS.createTempDir
+  try
+    let pB8 := tmpB8 / "b8.wasm"
+    IO.FS.writeBinFile pB8 (Wasm.encodeModule b8Mod)
+    let out ← IO.Process.output {
+      cmd := "node"
+      args := #["-e", s!"const fs=require('fs');const e=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync('{pB8}'))).exports.ensure;let r1='ok',r2='ok';try\{e(131072);}catch(err)\{r1=err.message;}try\{e(-1);}catch(err)\{r2=err.message;}console.log(r1+'|'+r2);"]
+    }
+    r.checkEq "ElasticStack (B8): ensureHelper traps via unreachable on capacity & u32 overflow"
+      (strTrim out.stdout) "unreachable|unreachable"
+  finally
+    removeRecursive tmpB8
+
+  -- Bug B11 regression: fail closed on `.callRef` and non-`activeFuncs` element segments
+  let b11CallRefMod : Wasm.WasmModule := {
+    esMod0 with
+    codes := esMod0.codes.push { locals := #[], instrs := #[.refNull (-16), .callRef 0, .simple 0x0b] }
+    funcTypes := esMod0.funcTypes.push 0
+  }
+  let b11CallRefRes := Wasm.applyElasticStackPass b11CallRefMod esCfg
+  r.check "ElasticStack (B11): call_ref fails closed with error?" b11CallRefRes.error?.isSome
+  let b11ElemMod : Wasm.WasmModule := {
+    esMod0 with
+    elements := #[.raw 1 (ByteArray.mk #[0x00, 0x00])]
+  }
+  let b11ElemRes := Wasm.applyElasticStackPass b11ElemMod esCfg
+  r.check "ElasticStack (B11): non-activeFuncs element segment fails closed with error?" b11ElemRes.error?.isSome
+
+  -- Bug R2-5 regression: throw-only Legacy-EH module (imported tag + `.throw 0`, NO `tryLegacy`)
+  -- MUST NOT emit `exnref` globals or `try_table` and MUST pass Legacy-EH `wasm-validate`!
+  let r25Mod : Wasm.WasmModule := {
+    types := #[
+      { params := #[.i32], results := #[] },
+      { params := #[.i32], results := #[.i32] }
+    ]
+    imports := #[{ module := "env", field := "__cpp_exception", desc := .tag { attr := 0, typeIdx := 0 } }]
+    funcTypes := #[1]
+    memories := #[{ flags := 0, initial := 1 }]
+    exports := #[{ name := "rec_throw", kind := .func, index := 0 }]
+    codes := #[{
+      locals := #[]
+      instrs := #[
+        .localGet 0, .i32Const 0, .simple 0x4c, .«if» .empty,
+          .i32Const 99, .throw 0,
+        .simple 0x0b,
+        .localGet 0, .i32Const 1, .simple 0x6b, .call 0, .i32Const 1, .simple 0x6a, .simple 0x0b
+      ]
+    }]
+  }
+  let r25Res := Wasm.applyElasticStackPass r25Mod { segmentDepth := 8, validate := true, useLegacyExceptions := some true }
+  r.check "ElasticStack (R2-5): throw-only Legacy EH validated" (r25Res.validated && r25Res.error?.isNone)
+  r.check "ElasticStack (R2-5): throw-only Legacy EH emits ZERO exnref globals"
+    (!(r25Res.wasmModule.globals.any fun g => g.valType == .exnref))
+  r.check "ElasticStack (R2-5): throw-only Legacy EH emits ZERO try_table instructions"
+    (!(r25Res.wasmModule.codes.any fun c => c.instrs.any fun i => match i with | .tryTable _ _ => true | _ => false))
+  r.check "ElasticStack (R2-5): throw-only Legacy EH passes wasm-validate --enable-multi-memory --enable-exceptions"
+    (← validateWasmBytesWith (Wasm.encodeModule r25Res.wasmModule) #["--enable-multi-memory", "--enable-exceptions"])
+
+  -- Bug R2-6.2 regression: TailCallOpt MUST reject non-returning `if (cond) { call 0; spRestore; }` falling through to a later tail call!
+  let r262Instrs : Array Wasm.Instr := #[
+    .globalGet 0, .i32Const 16, .simple 0x6b, .localTee 1, .globalSet 0,
+    .localGet 0, .«if» .empty,
+      .i32Const 0, .call 0, .localSet 2,
+      .localGet 1, .i32Const 16, .simple 0x6a, .globalSet 0,
+      .localGet 2, .simple 0x1a, -- drop; falls through to later tail call!
+    .simple 0x0b,
+    .localGet 0, .call 0, .localSet 2,
+    .localGet 1, .i32Const 16, .simple 0x6a, .globalSet 0,
+    .localGet 2, .simple 0x0f, .simple 0x0b
+  ]
+  r.check "TailCallOpt (R2-6.2): non-returning if-guarded call+spRestore rejected by detectNonEscapingShadowSp"
+    ((Wasm.detectNonEscapingShadowSp r262Instrs 0).isNone)
+
+  -- Maintainability #2 regression: import calls in uninstrumented callers (`main`) are NOT wrapped!
+  let impMod : Wasm.WasmModule := {
+    types := #[{ params := #[.i32], results := #[.i32] }]
+    imports := #[{ module := "env", field := "host_fn", desc := .func 0 }]
+    funcTypes := #[0, 0]
+    memories := #[{ flags := 0, initial := 1 }]
+    exports := #[{ name := "main_uninst", kind := .func, index := 1 }]
+    codes := #[
+      -- func 1 (uninstrumented): calls import 0 directly AND calls rec func 2
+      { locals := #[], instrs := #[.localGet 0, .call 0, .call 2, .simple 0x0b] },
+      -- func 2 (cyclic target): calls import 0 AND recurses
+      { locals := #[], instrs := #[
+          .localGet 0, .i32Const 0, .simple 0x4c, .«if» (.valType .i32),
+            .localGet 0, .call 0,
+          .simple 0x05,
+            .localGet 0, .i32Const 1, .simple 0x6b, .call 2, .i32Const 1, .simple 0x6a,
+          .simple 0x0b, .simple 0x0b
+        ] }
+    ]
+  }
+  let impRes := Wasm.applyElasticStackPass impMod esCfg
+  r.check "ElasticStack (Maint #2): uninstrumented caller keeps direct import call 0 unwrapped"
+    (impRes.wasmModule.codes[0]!.instrs.any fun i => match i with | .call 0 => true | _ => false)
+  r.check "ElasticStack (Maint #2): cyclic target redirects import call 0 to depthIsoWrap"
+    (!(impRes.wasmModule.codes[1]!.instrs.any fun i => match i with | .call 0 => true | _ => false))
+
+  -- R3-1 regression: Legacy EH `try { throw 0 } catch_all { local.get 0; br_if 0; i32.const 0; call_indirect 0 0; rethrow 0 } end`
+  -- With `d ≥ relDepth` fixed, `br_if 0` restores `gDepth := entryDepthLocal + 1` so rec(50000) spills cleanly under 384 KiB!
+  let r31Mod : Wasm.WasmModule := {
+    types := #[
+      { params := #[.i32], results := #[.i32] }, -- type 0: (i32) -> (i32)
+      { params := #[], results := #[] }         -- type 1: () -> () (tag)
+    ]
+    funcTypes := #[0, 0] -- func 0 = rec, func 1 = dummy indirect callee
+    tables := #[{ elemType := .funcref, limits := { flags := 0, initial := 1 } }]
+    memories := #[{ flags := 0, initial := 1 }]
+    tags := #[{ attr := 0, typeIdx := 1 }]
+    elements := #[.activeFuncs #[.i32Const 0, .simple 0x0b] #[1]]
+    exports := #[{ name := "rec", kind := .func, index := 0 }]
+    codes := #[
+      -- func 0: if n <= 0 return 0; try { throw 0 } catch_all { if (n != 0) br 0; call_indirect 0 0; drop; rethrow 0 } end; return rec(n - 1) + 1
+      { locals := #[], instrs := #[
+          .localGet 0, .i32Const 0, .simple 0x4c, .«if» (.valType .i32),
+            .i32Const 0, .simple 0x0f,
+          .simple 0x0b,
+          .tryLegacy .empty,
+            .throw 0,
+          .simple 0x19,
+            .localGet 0, .brIf 0,
+            .i32Const 0, .i32Const 0, .callIndirect 0 0, .simple 0x1a,
+            .rethrow 0,
+          .simple 0x0b,
+          .localGet 0, .i32Const 1, .simple 0x6b, .call 0, .i32Const 1, .simple 0x6a,
+          .simple 0x0b
+        ] },
+      -- func 1: identity
+      { locals := #[], instrs := #[.localGet 0, .simple 0x0b] }
+    ]
+  }
+  let r31Res := Wasm.applyElasticStackPass r31Mod { segmentDepth := 8, slabBytes := 65536, maxBytes := 8388608, useLegacyExceptions := some true }
+  r.check "ElasticStack (R3-1): Legacy EH catch_all br_if 0 + call_indirect validated" r31Res.validated
+  let tmpR31 ← IO.FS.createTempDir
+  try
+    let p31 := tmpR31 / "r31.wasm"
+    IO.FS.writeBinFile p31 (Wasm.encodeModule r31Res.wasmModule)
+    let out ← IO.Process.output {
+      cmd := "node"
+      args := #["--stack-size=384", "-e", s!"const fs=require('fs');const m=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync('{p31}')));console.log(m.exports.rec(50000));"]
+    }
+    r.checkEq "ElasticStack (R3-1): catch_all br_if 0 survives rec(50000) under 384 KiB stack"
+      (strTrim out.stdout) "50000"
+  finally
+    removeRecursive tmpR31
+
+  -- R3-1 companion unit check: nested `try ... delegate 0` decrements `relDepth`, and mixed `br_table` re-zeroes after `.loop`
+  let r31Ctx : Wasm.ElasticEmitCtx := {
+    spillMemIdx := 1, gState := 1, gDepth := 0, gIsLeaf := 5,
+    callIdxLocal := 0, isLeafLocal := 1, entryDepthLocal := 2, unwindFid := 99,
+    retTmpFor := fun _ _ => 0, blockTypeFor := fun _ => .empty,
+    exnMode := .legacy #[(0, #[])] 7, exportWrapOf := {}
+  }
+  let delArm : Array Wasm.Instr := #[
+    .tryLegacy .empty, .simple 0x01, .delegate 0,
+    .br 0, -- at relDepth == 0 after delegate, MUST restore gDepth before br 0!
+    .i32Const 0, .callIndirect 0 0, .rethrow 0
+  ]
+  let delOut := Wasm.isolateCallsForRethrow r31Ctx delArm
+  let brPos? := delOut.findIdx? fun i => match i with | .br 0 => true | _ => false
+  r.check "ElasticStack (R3-1): .delegate decrements relDepth so subsequent br 0 restores gDepth"
+    (match brPos? with | some idx => idx >= 1 && (match delOut[idx - 1]! with | .globalSet 0 => true | _ => false) | none => false)
+
+  let mixLoopArm : Array Wasm.Instr := #[
+    .loop .empty,
+      .i32Const 0, .callIndirect 0 0, .simple 0x1a,
+      .i32Const 0, .brTable #[0, 1] 0, -- 0=inner loop (< 1), 1=exiting tryLegacy (>= 1)
+    .simple 0x0b,
+    .rethrow 0
+  ]
+  let mixOut := Wasm.isolateCallsForRethrow r31Ctx mixLoopArm
+  let loopPos? := mixOut.findIdx? fun i => match i with | .loop _ => true | _ => false
+  r.check "ElasticStack (R3-1): mixed br_table re-zeroes gDepth right after inner .loop header"
+    (match loopPos? with
+     | some idx => idx + 2 < mixOut.size &&
+       (match mixOut[idx + 1]!, mixOut[idx + 2]! with | .i32Const 0, .globalSet 0 => true | _, _ => false)
+     | none => false)
+
+  -- R3-2 regression: validateElasticStructural MUST reject in-bounds export with mismatched FuncType!
+  let r32Orig : Wasm.WasmModule := {
+    types := #[{ params := #[.i32], results := #[.i32] }, { params := #[], results := #[] }]
+    funcTypes := #[0, 1]
+    memories := #[{ flags := 0, initial := 1 }]
+    exports := #[{ name := "rec", kind := .func, index := 0 }]
+    codes := #[
+      { locals := #[], instrs := #[.localGet 0, .i32Const 0, .simple 0x4c, .«if» (.valType .i32), .i32Const 0, .simple 0x05, .localGet 0, .i32Const 1, .simple 0x6b, .call 0, .simple 0x0b, .simple 0x0b] },
+      { locals := #[], instrs := #[.simple 0x0b] }
+    ]
+  }
+  let r32Res := Wasm.applyElasticStackPass r32Orig esCfg
+  r.check "ElasticStack (R3-2): valid transformed module passes validateElasticStructural"
+    (Wasm.validateElasticStructural r32Orig r32Res.wasmModule)
+  let r32Corrupt : Wasm.WasmModule := {
+    r32Res.wasmModule with
+    exports := #[{ name := "rec", kind := .func, index := 1 }] -- in-bounds index 1, but wrong FuncType () -> ()!
+  }
+  r.check "ElasticStack (R3-2): validateElasticStructural rejects in-bounds export with mismatched FuncType"
+    (!(Wasm.validateElasticStructural r32Orig r32Corrupt))
+
+  -- 4. CLI & Settings parsing for opt-in defaults and explicit configurable flags
+  let cfg ← Config.load
+  let diag ← DiagnosticsState.init "emcc"
+  let sm ← SettingsManager.load cfg.emscriptenRoot
+  -- Default `-O2 -mtail-call` MUST leave all 3 new passes OFF (zero silent behavior changes!)
+  let parsedDefault ← parseArguments cfg diag {} sm #["-O2", "-mtail-call", "test.c"]
+  r.checkEq "Settings: WASM_LOCAL_COLORING defaults to 0 (opt-in)" (parsedDefault.settings.getInt "WASM_LOCAL_COLORING") 0
+  r.check "Settings: -mtail-call alone does NOT activate WASM_TAIL_CALL" (!(parsedDefault.settings.getBool "WASM_TAIL_CALL"))
+  r.check "Settings: WASM_TAIL_CALL_HOIST_SP defaults to false" (!(parsedDefault.settings.getBool "WASM_TAIL_CALL_HOIST_SP"))
+  r.check "Settings: ELASTIC_STACK defaults to false" (!(parsedDefault.settings.getBool "ELASTIC_STACK"))
+  r.check "Settings: ELASTIC_STACK_STATS defaults to false" (!(parsedDefault.settings.getBool "ELASTIC_STACK_STATS"))
+  -- Explicit opt-in flags parse cleanly
+  let rawArgs : Array String := #[
+    "-O2", "-mtail-call",
+    "-sWASM_LOCAL_COLORING=1",
+    "-sWASM_TAIL_CALL=1", "-sWASM_TAIL_CALL_HOIST_SP=1",
+    "-sELASTIC_STACK=1", "-sELASTIC_STACK_SEGMENT_DEPTH=64",
+    "-sELASTIC_STACK_SLAB_BYTES=2MB", "-sELASTIC_STACK_MAX_BYTES=32MB",
+    "-sELASTIC_STACK_ONLY=foo,bar", "-sELASTIC_STACK_STATS=1",
+    "test.c"
+  ]
+  let parsed ← parseArguments cfg diag {} sm rawArgs
+  r.check "Settings: -sELASTIC_STACK=1 parsed" (parsed.settings.getBool "ELASTIC_STACK")
+  r.checkEq "Settings: -sELASTIC_STACK_SEGMENT_DEPTH=64" (parsed.settings.getNat "ELASTIC_STACK_SEGMENT_DEPTH") 64
+  r.checkEq "Settings: -sELASTIC_STACK_SLAB_BYTES=2MB" (parsed.settings.getNat "ELASTIC_STACK_SLAB_BYTES") (2 * 1024 * 1024)
+  r.checkEq "Settings: -sELASTIC_STACK_MAX_BYTES=32MB" (parsed.settings.getNat "ELASTIC_STACK_MAX_BYTES") (32 * 1024 * 1024)
+  r.checkEq "Settings: -sELASTIC_STACK_ONLY=foo,bar" (parsed.settings.getList "ELASTIC_STACK_ONLY").size 2
+  r.checkEq "Settings: -sWASM_LOCAL_COLORING=1" (parsed.settings.getInt "WASM_LOCAL_COLORING") 1
+  r.check "Settings: -sWASM_TAIL_CALL=1 parsed" (parsed.settings.getBool "WASM_TAIL_CALL")
+  r.check "Settings: -sWASM_TAIL_CALL_HOIST_SP=1 parsed" (parsed.settings.getBool "WASM_TAIL_CALL_HOIST_SP")
+  r.check "Settings: -sELASTIC_STACK_STATS=1 parsed" (parsed.settings.getBool "ELASTIC_STACK_STATS")
+
 def main : IO UInt32 := do
   let r : TestRunner := { passed := ← IO.mkRef 0, failed := ← IO.mkRef 0 }
   testEncodings r
@@ -1589,8 +2153,10 @@ def main : IO UInt32 := do
   testWasmSizePasses r
   testFormalizationHardening r
   testIssues1To7Regression r
+  testLocalColoringTailCallAndElasticStack r
   let p ← r.passed.get
   let f ← r.failed.get
   IO.println s!"LeanEmscripten tests: {p} passed, {f} failed"
   return if f == 0 then 0 else 1
+
 
