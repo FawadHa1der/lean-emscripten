@@ -133,6 +133,13 @@ def applyElasticStackPass (m : WasmModule) (cfg : ElasticStackConfig := {}) : El
     let mOut := rewriteAcyclicElasticLimitIntrinsics m cfgEffectiveMaxBytes
     return { wasmModule := mOut, instrumentedCount := 0, totalFuncs := m.codes.size, targetSet := {}, spillMemIdx := 0, validated := true }
 
+  if cfg.maxTargets > 0 && initTargets.size > cfg.maxTargets then
+    return {
+      wasmModule := m, instrumentedCount := 0, totalFuncs := m.codes.size,
+      targetSet := initTargets, spillMemIdx := 0, validated := false,
+      error? := some s!"ELASTIC_STACK=1: target set size ({initTargets.size}/{m.codes.size} functions) exceeds ELASTIC_STACK_MAX_TARGETS={cfg.maxTargets}; use -sELASTIC_STACK_IGNORE_INDIRECT=1 or -sELASTIC_STACK_ONLY=... to scope closure-table indirect SCCs"
+    }
+
   -- R2-6.1 fail-closed check: reject Emscripten JS exceptions / JS setjmp-longjmp (`env.invoke_*` imports)
   -- which bounce recursive frames through JS and defeat Elastic Stack native-depth bounding.
   for imp in m.imports do
@@ -258,20 +265,33 @@ def applyElasticStackPass (m : WasmModule) (cfg : ElasticStackConfig := {}) : El
             if isElasticIntrinsicName nm then
               intrinsicFnNames := intrinsicFnNames.insert fIdx nm
 
-  -- Unified `depthIsoSet` (fixes B5, R2-1, R2-2, and Maintainability #2):
-  -- Isolate EVERY non-target callee reachable from `finalTargetSet` (except leaf introspection
-  -- intrinsics) so NO code outside `finalTargetSet` can ever execute with `gDepth != 0`, while
-  -- leaving import calls inside uninstrumented code (`main`, `printf`, syscalls) 100% unwrapped:
-  -- 1. Any direct `.call g` / `.returnCall g` inside `finalTargetList` where `g ∉ finalTargetSet`
-  --    (imports, `IGNORE_INDIRECT` intermediaries, `!isStorableFunc` helpers, `EXCLUDE` helpers).
-  -- 2. Any non-target function `f ∉ finalTargetSet` in `elements` (or `ref.func` in targets/globals)
-  --    whose `FuncType` matches any `call_indirect`/`return_call_indirect` inside `finalTargetList`.
+  -- Unified `gDepth` isolation (fixes B5, R2-1, R2-2, Maintainability #2, and closure-table scaling!):
+  -- Guarantee NO non-target code that could transitively re-enter `finalTargetSet` (via imports,
+  -- indirect calls, or direct calls to targets) can ever execute with `gDepth != 0`:
+  -- 1. Direct non-target callees `g ∉ finalTargetSet` called from `finalTargetList` are wrapped in
+  --    `depthIsoWrapOf[g]` ONLY when `canReenter[g]` is true (pure closed non-reentrant helpers and
+  --    Elastic Stack introspection intrinsics stay unwrapped with zero overhead!).
+  -- 2. Indirect calls (`call_indirect` / `return_call_indirect`) inside `finalTargetList`:
+  --    - When `forceRootTableWrap = true` (`IGNORE_INDIRECT=1` or `ELASTIC_STACK_ONLY`), EVERY target
+  --      in `m.elements` uses `exportWrapOf` (`alwaysRoot = true`), so we emit ONE tiny
+  --      `depthIsoIndirectOf[(tidx, tblIdx)]` call-site helper per distinct `(typeIdx, tableIdx)`
+  --      signature (~10-50 helpers total!) and leave ALL non-target `m.elements` entries 100% untouched!
+  --      (Eliminates ~125,000 unnecessary `elements` wrappers on Lean 4!)
+  --    - When `forceRootTableWrap = false` (full indirect SCC mode), `call_indirect` inside targets
+  --      is a spillable target call, so matching non-target `canReenter` entries in `m.elements`/
+  --      `ref.func` use `depthIsoWrapOf`.
+  let forceRootTableWrap := !cfg.onlyList.isEmpty || cfg.ignoreIndirect
+  let canReenter := computeCanReenterTarget m finalTargetSet
+
   let mut depthIsoSet : Std.HashSet Nat := {}
   let mut depthIsoList : Array Nat := #[]
   let recordDepthIso (fnIdx : Nat) (s : Std.HashSet Nat) (l : Array Nat) : Std.HashSet Nat × Array Nat :=
-    if s.contains fnIdx || intrinsicFnNames.contains fnIdx then (s, l) else (s.insert fnIdx, l.push fnIdx)
+    if s.contains fnIdx || intrinsicFnNames.contains fnIdx || !canReenter.getD fnIdx true then (s, l)
+    else (s.insert fnIdx, l.push fnIdx)
 
   let mut targetIndirectTypes : Std.HashSet FuncType := {}
+  let mut indirectIsoSeen : Std.HashSet (Nat × Nat) := {}
+  let mut indirectIsoPairs : Array (Nat × Nat) := #[]
   for fIdx in finalTargetList do
     let ci := fIdx - nImp
     for ins in m.codes[ci]!.instrs do
@@ -280,12 +300,17 @@ def applyElasticStackPass (m : WasmModule) (cfg : ElasticStackConfig := {}) : El
         if !finalTargetSet.contains g then
           let (s', l') := recordDepthIso g depthIsoSet depthIsoList
           depthIsoSet := s'; depthIsoList := l'
-      | .callIndirect tidx _ | .returnCallIndirect tidx _ =>
-        if let some ft := m.types[tidx]? then
-          targetIndirectTypes := targetIndirectTypes.insert ft
+      | .callIndirect tidx tblIdx | .returnCallIndirect tidx tblIdx =>
+        if forceRootTableWrap then
+          if !indirectIsoSeen.contains (tidx, tblIdx) then
+            indirectIsoSeen := indirectIsoSeen.insert (tidx, tblIdx)
+            indirectIsoPairs := indirectIsoPairs.push (tidx, tblIdx)
+        else
+          if let some ft := m.types[tidx]? then
+            targetIndirectTypes := targetIndirectTypes.insert ft
       | _ => pure ()
 
-  if !targetIndirectTypes.isEmpty then
+  if !forceRootTableWrap && !targetIndirectTypes.isEmpty then
     for el in m.elements do
       if let .activeFuncs _ fidxs := el then
         for f in fidxs do
@@ -347,6 +372,15 @@ def applyElasticStackPass (m : WasmModule) (cfg : ElasticStackConfig := {}) : El
   let (b', ensureFn) := b.addFunc i32VoidT (buildEnsureHelperBody spillMemIdx gSp gLimit slabPages maxPages)
   b := b'
 
+  let mut rethrowPendingFn? : Option Nat := none
+  match exnMode with
+  | .none => pure ()
+  | _ =>
+    let (b1, voidVoidT) := b.internFuncType { params := #[], results := #[] }
+    let (b2, rf) := b1.addFunc voidVoidT { locals := #[], instrs := emitRewindPendingThrow spillMemIdx exnMode ++ #[.simple 0x0b] }
+    b := b2
+    rethrowPendingFn? := some rf
+
   let mut refTables : Array RefSpillTable := Array.mkEmpty neededRefTypes.size
   for vt in neededRefTypes do
     let ht := (spillableRefHeapType? vt).getD (-23)
@@ -369,10 +403,9 @@ def applyElasticStackPass (m : WasmModule) (cfg : ElasticStackConfig := {}) : El
     b := b'
     chunkFuncs := chunkFuncs.push cf
 
-  let (b', trampFn) := b.addFunc i32VoidT (buildTrampolineBody spillMemIdx gDepth gState gSp gNextFn gSegDepth ensureFn chunkFuncs exnMode refTables)
+  let (b', trampFn) := b.addFunc i32VoidT (buildTrampolineBody spillMemIdx gDepth gState gSp gNextFn gSegDepth ensureFn chunkFuncs exnMode refTables rethrowPendingFn?)
   b := b'
 
-  let forceRootTableWrap := !cfg.onlyList.isEmpty || cfg.ignoreIndirect
   let mut tableWrapOf : Std.HashMap Nat Nat := {}
   let mut exportWrapOf : Std.HashMap Nat Nat := {}
   for k in [:finalTargetList.size] do
@@ -399,6 +432,15 @@ def applyElasticStackPass (m : WasmModule) (cfg : ElasticStackConfig := {}) : El
     let (b', dw) := b.addFunc tidx (buildDepthIsolateWrapperBody ft calleeIdx gDepth exnMode)
     b := b'
     depthIsoWrapOf := depthIsoWrapOf.insert calleeIdx dw
+
+  let mut depthIsoIndirectOf : Std.HashMap (Nat × Nat) Nat := {}
+  for (tidx, tblIdx) in indirectIsoPairs do
+    if let some ft := b.mod.types[tidx]? then
+      let idxVt : ValType := if tbl64 tblIdx then .i64 else .i32
+      let (b1, helperTidx) := b.internFuncType { params := ft.params.push idxVt, results := ft.results }
+      let (b2, iw) := b1.addFunc helperTidx (buildDepthIsolateIndirectBody ft tidx tblIdx gDepth exnMode)
+      b := b2
+      depthIsoIndirectOf := depthIsoIndirectOf.insert (tidx, tblIdx) iw
 
   -- 3. Instrument every target function body in `finalTargetList`
   for k in [:finalTargetList.size] do
@@ -520,19 +562,28 @@ def applyElasticStackPass (m : WasmModule) (cfg : ElasticStackConfig := {}) : El
       blockTypeFor := blockTypeFor
       exnMode := exnMode
       exportWrapOf := exportWrapOf
+      rethrowPendingFn? := rethrowPendingFn?
+      depthIsoWrapOf := depthIsoWrapOf
+      depthIsoIndirectOf := depthIsoIndirectOf
     }
     let initFrames : Array (Option Nat) := #[some unwindFid, some 0]
     let loweredBody0 := emitElasticStmts ctx initFrames stmts
+    -- Note: `.returnCall` / `.returnCallIndirect` are ALREADY handled cleanly by `emitElasticTailCall`
+    -- (preserving direct `entryDepthLocal == 0` tail calls!) and `isolateCallsForRethrow` (wrapping
+    -- all tail calls inside un-hoisted catch arms). Only rewrite non-tail `.call`, `.callIndirect`,
+    -- and `.refFunc` here so we do not clobber the `entryDepthLocal == 0` fast-path!
     let loweredBody := loweredBody0.map fun ins =>
       match ins with
       | .call g =>
         match depthIsoWrapOf.get? g with | some w => .call w | none => ins
-      | .returnCall g =>
-        match depthIsoWrapOf.get? g with | some w => .returnCall w | none => ins
+      | .callIndirect tidx tblIdx =>
+        match depthIsoIndirectOf.get? (tidx, tblIdx) with | some h => .call h | none => ins
       | .refFunc f =>
         match tableWrapOf.get? f with
         | some w => .refFunc w
-        | none => match depthIsoWrapOf.get? f with | some w => .refFunc w | none => ins
+        | none =>
+          if forceRootTableWrap then ins
+          else match depthIsoWrapOf.get? f with | some w => .refFunc w | none => ins
       | other => other
 
     let mut normalRet : Array Instr := #[.localGet entryDepthLocal, .globalSet gDepth]
@@ -605,9 +656,12 @@ def applyElasticStackPass (m : WasmModule) (cfg : ElasticStackConfig := {}) : El
         match tableWrapOf.get? g with
         | some w => outIns := outIns.push (.refFunc w); changed := true
         | none =>
-          match depthIsoWrapOf.get? g with
-          | some w => outIns := outIns.push (.refFunc w); changed := true
-          | none => outIns := outIns.push ins
+          if forceRootTableWrap then
+            outIns := outIns.push ins
+          else
+            match depthIsoWrapOf.get? g with
+            | some w => outIns := outIns.push (.refFunc w); changed := true
+            | none => outIns := outIns.push ins
       | _ => outIns := outIns.push ins
     if changed then
       b := b.setFuncBody fIdx { body with instrs := outIns }
@@ -620,6 +674,8 @@ def applyElasticStackPass (m : WasmModule) (cfg : ElasticStackConfig := {}) : El
       b := b.setFuncBody fIdx intrBody
 
   -- 5. Redirect exports, `start`, element table segments, and global `ref.func` initializers
+  --    When `forceRootTableWrap = true`, non-target entries in `elements`/`globals` stay 100%
+  --    untouched because call-site `depthIsoIndirectOf` handles `gDepth` isolation inside targets!
   let newExports := b.mod.exports.map fun ex =>
     if ex.kind == .func then
       match exportWrapOf.get? ex.index with
@@ -635,7 +691,7 @@ def applyElasticStackPass (m : WasmModule) (cfg : ElasticStackConfig := {}) : El
       .activeFuncs offExpr (fidxs.map fun f =>
         match tableWrapOf.get? f with
         | some w => w
-        | none => depthIsoWrapOf.getD f f)
+        | none => if forceRootTableWrap then f else depthIsoWrapOf.getD f f)
     | other => other
 
   let newGlobals := b.mod.globals.map fun g =>
@@ -644,7 +700,9 @@ def applyElasticStackPass (m : WasmModule) (cfg : ElasticStackConfig := {}) : El
         | .refFunc f =>
           match tableWrapOf.get? f with
           | some w => .refFunc w
-          | none => match depthIsoWrapOf.get? f with | some w => .refFunc w | none => ins
+          | none =>
+            if forceRootTableWrap then ins
+            else match depthIsoWrapOf.get? f with | some w => .refFunc w | none => ins
         | other => other }
 
   let outMod : WasmModule := {
@@ -660,7 +718,9 @@ def applyElasticStackPass (m : WasmModule) (cfg : ElasticStackConfig := {}) : El
   if !isValid then
     return {
       wasmModule := m, instrumentedCount := 0, totalFuncs := m.codes.size,
-      targetSet := finalTargetSet, spillMemIdx := spillMemIdx, validated := false,
+      targetSet := finalTargetSet, spillMemIdx := spillMemIdx,
+      depthIsoDirectCount := depthIsoList.size, depthIsoIndirectCount := indirectIsoPairs.size,
+      validated := false,
       error? := some "ELASTIC_STACK=1 translation validation failed (`validateElasticModule` returned false)"
     }
 
@@ -670,6 +730,8 @@ def applyElasticStackPass (m : WasmModule) (cfg : ElasticStackConfig := {}) : El
     totalFuncs := m.codes.size
     targetSet := finalTargetSet
     spillMemIdx := spillMemIdx
+    depthIsoDirectCount := depthIsoList.size
+    depthIsoIndirectCount := indirectIsoPairs.size
     validated := true
     error? := none
   }

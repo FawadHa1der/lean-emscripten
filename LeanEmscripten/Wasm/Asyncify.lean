@@ -35,6 +35,7 @@ structure ASTryTableCatch where
 /-- Structured statement IR with explicit `frameId`s and empty operand stack between statements. -/
 inductive ASStmt where
   | atomic      (instrs : Array Instr)
+  | tailCall    (argsInstrs : Array Instr) (callInstr : Instr)
   | asyncCall   (callId : Nat) (callInstrs : Array Instr) (retLocals : Array (Nat × ValType))
   | block       (fid : Nat) (body : Array ASStmt)
   | loop        (fid : Nat) (body : Array ASStmt)
@@ -292,6 +293,9 @@ private structure LowerState where
   slotPool       : Std.HashMap (Nat × UInt8) Nat := {}
   frameResPool   : Std.HashMap (Nat × Nat × UInt8) Nat := {}
   frameParamPool : Std.HashMap (Nat × Nat × UInt8) Nat := {}
+  caughtArmPool  : Std.HashMap Nat Nat := {}
+  catchParamPool : Std.HashMap (Nat × Nat × UInt8) Nat := {}
+  brTableCmpPool : Std.HashMap Nat Nat := {}
   nextFid        : Nat := 1
   nextCallId     : Nat := 1
   deriving Inhabited
@@ -323,6 +327,28 @@ private def LowerState.getFrameParamLocal (st : LowerState) (ctrlDepth pIdx : Na
   | none =>
     let (st', idx) := st.allocLocal vt
     ({ st' with frameParamPool := st'.frameParamPool.insert key idx }, idx)
+
+private def LowerState.getCaughtArmLocal (st : LowerState) (ctrlDepth : Nat) : LowerState × Nat :=
+  match st.caughtArmPool.get? ctrlDepth with
+  | some idx => (st, idx)
+  | none =>
+    let (st', idx) := st.allocLocal .i32
+    ({ st' with caughtArmPool := st'.caughtArmPool.insert ctrlDepth idx }, idx)
+
+private def LowerState.getCatchParamLocal (st : LowerState) (ctrlDepth pIdx : Nat) (vt : ValType) : LowerState × Nat :=
+  let key := (ctrlDepth, pIdx, vt.toByte)
+  match st.catchParamPool.get? key with
+  | some idx => (st, idx)
+  | none =>
+    let (st', idx) := st.allocLocal vt
+    ({ st' with catchParamPool := st'.catchParamPool.insert key idx }, idx)
+
+private def LowerState.getBrTableCmpLocal (st : LowerState) (ctrlDepth : Nat) : LowerState × Nat :=
+  match st.brTableCmpPool.get? ctrlDepth with
+  | some idx => (st, idx)
+  | none =>
+    let (st', idx) := st.allocLocal .i32
+    ({ st' with brTableCmpPool := st'.brTableCmpPool.insert ctrlDepth idx }, idx)
 
 /-- Copy `srcs` locals into `dsts` locals (skipping no-op self-copies). -/
 private def emitCopyLocals (srcs dsts : Array (Nat × ValType)) : Array Instr := Id.run do
@@ -555,7 +581,7 @@ def flattenToASStmt (m : WasmModule) (ft : FuncType) (body : FuncBody)
         let (lst', lIdx) := lst.getFrameResLocal cDepth ri rTypes[ri]!
         lst := lst'
         rLocals := rLocals.push (lIdx, rTypes[ri]!)
-      let (lst', caughtArmLoc) := lst.allocLocal .i32
+      let (lst', caughtArmLoc) := lst.getCaughtArmLocal cDepth
       lst := lst'
       let fid := lst.nextFid
       lst := { lst with nextFid := fid + 1 }
@@ -645,9 +671,11 @@ def flattenToASStmt (m : WasmModule) (ft : FuncType) (body : FuncBody)
         else (tNow.tryBodyStmts, tNow.tryCatches.push (tNow.curCatchTag, tNow.curCatchLocals, tNow.curStmts))
       opStack := top.entryStack
       let tagTypes := getTagParamTypes m tagIdx
+      let cDepth := frames.size - 1
       let mut catchLocs : Array (Nat × ValType) := #[]
-      for pt in tagTypes do
-        let (lst', cl) := lst.allocLocal pt
+      for pi in [:tagTypes.size] do
+        let pt := tagTypes[pi]!
+        let (lst', cl) := lst.getCatchParamLocal cDepth pi pt
         lst := lst'
         catchLocs := catchLocs.push (cl, pt)
         opStack := opStack.push (cl, pt)
@@ -826,7 +854,7 @@ def flattenToASStmt (m : WasmModule) (ft : FuncType) (body : FuncBody)
           let lblLocals := tf.labelLocals
           if opStack.size < lblLocals.size then return none
           let vals := opStack.extract (opStack.size - lblLocals.size) opStack.size
-          let (lst1, cmpLocal) := lst.allocLocal .i32
+          let (lst1, cmpLocal) := lst.getBrTableCmpLocal frames.size
           lst := lst1
           frames := pushAtomic frames #[.localGet idxLocal, .i32Const (ti : Int), .simple 0x46, .localSet cmpLocal]
           let copyIns := emitCopyLocals vals lblLocals
@@ -859,31 +887,38 @@ def flattenToASStmt (m : WasmModule) (ft : FuncType) (body : FuncBody)
       let pStart := opStack.size - cft.params.size
       let args := opStack.extract pStart opStack.size
       opStack := opStack.extract 0 pStart
-      let mut callIns : Array Instr := Array.mkEmpty (args.size + 1)
-      for a in args do callIns := callIns.push (.localGet a.1)
-      callIns := callIns.push (.call callee)
-      let mut retLocs : Array (Nat × ValType) := #[]
-      for rt in cft.results do
-        let (lst', sl) := lst.getSlotLocal opStack.size rt
-        lst := lst'
-        retLocs := retLocs.push (sl, rt)
-        opStack := opStack.push (sl, rt)
-      if asyncFuncs.contains callee then
-        let cid := lst.nextCallId
-        lst := { lst with nextCallId := cid + 1 }
-        frames := pushStmt frames (.asyncCall cid callIns retLocs)
-      else
-        for ri in (List.range retLocs.size).reverse do
-          callIns := callIns.push (.localSet retLocs[ri]!.1)
-        frames := pushAtomic frames callIns
-      if isTail then
-        if !funcRetLocals.isEmpty then
-          if opStack.size < funcRetLocals.size then return none
-          let vals := opStack.extract (opStack.size - funcRetLocals.size) opStack.size
-          frames := pushAtomic frames (emitCopyLocals vals funcRetLocals)
-        frames := pushStmt frames (.br 0)
+      if isTail && !asyncFuncs.contains callee then
+        let mut argsIns : Array Instr := Array.mkEmpty args.size
+        for a in args do argsIns := argsIns.push (.localGet a.1)
+        frames := pushStmt frames (.tailCall argsIns (.returnCall callee))
         let t := frames.back!
         frames := frames.set! (frames.size - 1) { t with unreachable := true, skipDepth := 0 }
+      else
+        let mut callIns : Array Instr := Array.mkEmpty (args.size + 1)
+        for a in args do callIns := callIns.push (.localGet a.1)
+        callIns := callIns.push (.call callee)
+        let mut retLocs : Array (Nat × ValType) := #[]
+        for rt in cft.results do
+          let (lst', sl) := lst.getSlotLocal opStack.size rt
+          lst := lst'
+          retLocs := retLocs.push (sl, rt)
+          opStack := opStack.push (sl, rt)
+        if asyncFuncs.contains callee then
+          let cid := lst.nextCallId
+          lst := { lst with nextCallId := cid + 1 }
+          frames := pushStmt frames (.asyncCall cid callIns retLocs)
+        else
+          for ri in (List.range retLocs.size).reverse do
+            callIns := callIns.push (.localSet retLocs[ri]!.1)
+          frames := pushAtomic frames callIns
+        if isTail then
+          if !funcRetLocals.isEmpty then
+            if opStack.size < funcRetLocals.size then return none
+            let vals := opStack.extract (opStack.size - funcRetLocals.size) opStack.size
+            frames := pushAtomic frames (emitCopyLocals vals funcRetLocals)
+          frames := pushStmt frames (.br 0)
+          let t := frames.back!
+          frames := frames.set! (frames.size - 1) { t with unreachable := true, skipDepth := 0 }
 
     | .callIndirect tidx tblIdx | .returnCallIndirect tidx tblIdx =>
       let isTail := match ins with | .returnCallIndirect _ _ => true | _ => false
@@ -893,31 +928,38 @@ def flattenToASStmt (m : WasmModule) (ft : FuncType) (body : FuncBody)
       let pStart := opStack.size - totalPop
       let popped := opStack.extract pStart opStack.size
       opStack := opStack.extract 0 pStart
-      let mut callIns : Array Instr := Array.mkEmpty (popped.size + 1)
-      for p in popped do callIns := callIns.push (.localGet p.1)
-      callIns := callIns.push (.callIndirect tidx tblIdx)
-      let mut retLocs : Array (Nat × ValType) := #[]
-      for rt in cft.results do
-        let (lst', sl) := lst.getSlotLocal opStack.size rt
-        lst := lst'
-        retLocs := retLocs.push (sl, rt)
-        opStack := opStack.push (sl, rt)
-      if !ignoreIndirect then
-        let cid := lst.nextCallId
-        lst := { lst with nextCallId := cid + 1 }
-        frames := pushStmt frames (.asyncCall cid callIns retLocs)
-      else
-        for ri in (List.range retLocs.size).reverse do
-          callIns := callIns.push (.localSet retLocs[ri]!.1)
-        frames := pushAtomic frames callIns
-      if isTail then
-        if !funcRetLocals.isEmpty then
-          if opStack.size < funcRetLocals.size then return none
-          let vals := opStack.extract (opStack.size - funcRetLocals.size) opStack.size
-          frames := pushAtomic frames (emitCopyLocals vals funcRetLocals)
-        frames := pushStmt frames (.br 0)
+      if isTail && ignoreIndirect then
+        let mut argsIns : Array Instr := Array.mkEmpty popped.size
+        for p in popped do argsIns := argsIns.push (.localGet p.1)
+        frames := pushStmt frames (.tailCall argsIns (.returnCallIndirect tidx tblIdx))
         let t := frames.back!
         frames := frames.set! (frames.size - 1) { t with unreachable := true, skipDepth := 0 }
+      else
+        let mut callIns : Array Instr := Array.mkEmpty (popped.size + 1)
+        for p in popped do callIns := callIns.push (.localGet p.1)
+        callIns := callIns.push (.callIndirect tidx tblIdx)
+        let mut retLocs : Array (Nat × ValType) := #[]
+        for rt in cft.results do
+          let (lst', sl) := lst.getSlotLocal opStack.size rt
+          lst := lst'
+          retLocs := retLocs.push (sl, rt)
+          opStack := opStack.push (sl, rt)
+        if !ignoreIndirect then
+          let cid := lst.nextCallId
+          lst := { lst with nextCallId := cid + 1 }
+          frames := pushStmt frames (.asyncCall cid callIns retLocs)
+        else
+          for ri in (List.range retLocs.size).reverse do
+            callIns := callIns.push (.localSet retLocs[ri]!.1)
+          frames := pushAtomic frames callIns
+        if isTail then
+          if !funcRetLocals.isEmpty then
+            if opStack.size < funcRetLocals.size then return none
+            let vals := opStack.extract (opStack.size - funcRetLocals.size) opStack.size
+            frames := pushAtomic frames (emitCopyLocals vals funcRetLocals)
+          frames := pushStmt frames (.br 0)
+          let t := frames.back!
+          frames := frames.set! (frames.size - 1) { t with unreachable := true, skipDepth := 0 }
 
     | other =>
       let some (popTs, pushTs) :=
@@ -944,7 +986,7 @@ def flattenToASStmt (m : WasmModule) (ft : FuncType) (body : FuncBody)
 
 /-- Collect all async `callId`s inside a single statement. -/
 partial def stmtCallIds : ASStmt → Array Nat
-  | .atomic _ => #[]
+  | .atomic _ | .tailCall _ _ => #[]
   | .asyncCall cid _ _ => #[cid]
   | .block _ body => body.foldl (init := #[]) fun acc s => acc ++ stmtCallIds s
   | .loop _ body => body.foldl (init := #[]) fun acc s => acc ++ stmtCallIds s
@@ -1107,31 +1149,33 @@ def emitTryTableCore (blockTypeFor : Array ValType → BlockType)
 
 /-- Emit a purely synchronous subtree directly without Asyncify guards (already inside `if (state == 0)`). -/
 partial def emitSyncStmt (blockTypeFor : Array ValType → BlockType)
-    (emittedFrames : Array (Option Nat)) (s : ASStmt) : Array Instr :=
+    (emittedFrames : Array (Option Nat)) (s : ASStmt)
+    (emitTailCall : Array Instr → Instr → Array Instr := fun args c => args.push c) : Array Instr :=
   match s with
   | .atomic ins => ins
+  | .tailCall argsIns callIns => emitTailCall argsIns callIns
   | .asyncCall _ callIns retLocs =>
     let sets := (List.range retLocs.size).reverse.toArray.map fun ri => Instr.localSet retLocs[ri]!.1
     callIns ++ sets
   | .block fid body =>
     let ef' := emittedFrames.push (some fid)
-    let inner := body.foldl (init := #[]) fun acc st => acc ++ emitSyncStmt blockTypeFor ef' st
+    let inner := body.foldl (init := #[]) fun acc st => acc ++ emitSyncStmt blockTypeFor ef' st emitTailCall
     #[.block .empty] ++ inner ++ #[.simple 0x0b]
   | .loop fid body =>
     let ef' := emittedFrames.push (some fid)
-    let inner := body.foldl (init := #[]) fun acc st => acc ++ emitSyncStmt blockTypeFor ef' st
+    let inner := body.foldl (init := #[]) fun acc st => acc ++ emitSyncStmt blockTypeFor ef' st emitTailCall
     #[.loop .empty] ++ inner ++ #[.simple 0x0b]
   | .ifElse fid condLoc t e =>
     let ef' := emittedFrames.push (some fid)
-    let tIns := t.foldl (init := #[]) fun acc st => acc ++ emitSyncStmt blockTypeFor ef' st
+    let tIns := t.foldl (init := #[]) fun acc st => acc ++ emitSyncStmt blockTypeFor ef' st emitTailCall
     if e.isEmpty then
       #[.localGet condLoc, .«if» .empty] ++ tIns ++ #[.simple 0x0b]
     else
-      let eIns := e.foldl (init := #[]) fun acc st => acc ++ emitSyncStmt blockTypeFor ef' st
+      let eIns := e.foldl (init := #[]) fun acc st => acc ++ emitSyncStmt blockTypeFor ef' st emitTailCall
       #[.localGet condLoc, .«if» .empty] ++ tIns ++ #[.simple 0x05] ++ eIns ++ #[.simple 0x0b]
   | .tryLegacy fid _ body catches delegateFid => Id.run do
     let efTry := emittedFrames.push (some fid)
-    let bodyIns := body.foldl (init := #[]) fun acc st => acc ++ emitSyncStmt blockTypeFor efTry st
+    let bodyIns := body.foldl (init := #[]) fun acc st => acc ++ emitSyncStmt blockTypeFor efTry st emitTailCall
     match delegateFid with
     | some dFid =>
       let dDepth := resolveFrameDepth emittedFrames dFid
@@ -1142,11 +1186,11 @@ partial def emitSyncStmt (blockTypeFor : Array ValType → BlockType)
         out := out.push (match tagOpt with | some t => .catchLegacy t | none => .simple 0x19)
         for ri in (List.range cLocs.size).reverse do
           out := out.push (.localSet cLocs[ri]!.1)
-        out := out ++ cBody.foldl (init := #[]) fun acc st => acc ++ emitSyncStmt blockTypeFor efTry st
+        out := out ++ cBody.foldl (init := #[]) fun acc st => acc ++ emitSyncStmt blockTypeFor efTry st emitTailCall
       return out.push (.simple 0x0b)
   | .tryTable fid catches body =>
     emitTryTableCore blockTypeFor emittedFrames fid catches fun efBody =>
-      body.foldl (init := #[]) fun acc st => acc ++ emitSyncStmt blockTypeFor efBody st
+      body.foldl (init := #[]) fun acc st => acc ++ emitSyncStmt blockTypeFor efBody st emitTailCall
   | .throwStmt tagIdx argLocals =>
     let args := argLocals.map fun (l, _) => Instr.localGet l
     args.push (.throw tagIdx)

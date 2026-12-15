@@ -791,4 +791,144 @@ theorem elastic_equiv_and_bounded_depth {FnId Val Exn Mem0 Event : Type}
   rw [hrun]
   exact ⟨rfl, rfl, by simp, rfl, hp', rfl⟩
 
+-- ============================================================================
+-- Section 5: Production Scaling & Isolation Theorems (`maxTargets`, Virtual
+--            Signature Hubs, & Re-entrancy Pruning Soundness)
+-- ============================================================================
+
+/-- **Theorem ES-7 (Direct Production `ELASTIC_STACK_MAX_TARGETS` Fail-Closed Guarantee)**:
+Whenever `cfg.maxTargets > 0` and the computed target set exceeds `cfg.maxTargets`,
+`applyElasticStackPass` fails closed immediately with `wasmModule = m`, `instrumentedCount = 0`,
+`validated = false`, and an explicit diagnostic error (`error?.isSome = true`) — never partially
+transforming or silently skipping. -/
+theorem applyElasticStackPass_maxTargets_failClosed (m : WasmModule) (cfg : ElasticStackConfig)
+    (hNonEmpty : (computeElasticTargetSet m cfg).isEmpty = false)
+    (hPos : 0 < cfg.maxTargets)
+    (hExceed : cfg.maxTargets < (computeElasticTargetSet m cfg).size) :
+    let res := applyElasticStackPass m cfg
+    res.wasmModule = m ∧ res.instrumentedCount = 0 ∧ res.validated = false ∧ res.error?.isSome = true := by
+  unfold applyElasticStackPass
+  simp [hNonEmpty, hPos, hExceed]
+
+/-- Abstract directed path relation (`u →* v`) over an arbitrary binary edge predicate `E`. -/
+inductive DirPath {α : Type} (E : α → α → Prop) : α → α → Prop where
+  | refl (a : α) : DirPath E a a
+  | step {a b c : α} : E a b → DirPath E b c → DirPath E a c
+
+theorem DirPath.trans {α : Type} {E : α → α → Prop} {a b c : α}
+    (p : DirPath E a b) (q : DirPath E b c) : DirPath E a c := by
+  induction p with
+  | refl _ => exact q
+  | step h _ ih => exact .step h (ih q)
+
+/--
+Vertex type of the virtual-hub call graph (`Target.lean`):
+real defined functions `Fn` plus one virtual hub node per indirect-call signature `Sig`.
+-/
+inductive HubVert (Fn Sig : Type) where
+  | fn  (f : Fn)
+  | hub (s : Sig)
+
+/-- Direct + expanded indirect-clique edge relation (baseline `O(|C|·|T|)` graph). -/
+def cliqueEdge {Fn Sig : Type} (direct : Fn → Fn → Prop)
+    (callsSig : Fn → Sig → Prop) (inTable : Sig → Fn → Prop) (u v : Fn) : Prop :=
+  direct u v ∨ ∃ s, callsSig u s ∧ inTable s v
+
+/-- Virtual-hub edge relation (`O(|V| + |E|)` graph used in `Target.lean`):
+direct `fn u → fn v`, indirect caller `fn u → hub s`, and hub fanout `hub s → fn v`. -/
+def hubEdge {Fn Sig : Type} (direct : Fn → Fn → Prop)
+    (callsSig : Fn → Sig → Prop) (inTable : Sig → Fn → Prop) :
+    HubVert Fn Sig → HubVert Fn Sig → Prop
+  | .fn u,  .fn v  => direct u v
+  | .fn u,  .hub s => callsSig u s
+  | .hub s, .fn v  => inTable s v
+  | .hub _, .hub _ => False
+
+/-- **Theorem ES-8 (Virtual Signature Hub Exact Reachability & SCC Equivalence)**:
+Replacing the `O(|C|·|T|)` bipartite `call_indirect` cliques with `O(|V| + |E|)` per-signature
+virtual hub nodes preserves directed reachability between ALL real functions `u, v : Fn`
+bidirectionally (hence preserves exact Tarjan SCCs, self/mutual cycles, and between-SCC bridges)! -/
+theorem virtualHub_reach_iff {Fn Sig : Type}
+    (direct : Fn → Fn → Prop) (callsSig : Fn → Sig → Prop) (inTable : Sig → Fn → Prop)
+    (u v : Fn) :
+    DirPath (cliqueEdge direct callsSig inTable) u v ↔
+    DirPath (hubEdge direct callsSig inTable) (.fn u) (.fn v) := by
+  constructor
+  · intro h
+    induction h with
+    | refl a => exact .refl (HubVert.fn a)
+    | @step a mid _ hedge _ ih =>
+      rcases hedge with hdir | ⟨s, hcall, htbl⟩
+      · exact DirPath.step (b := HubVert.fn mid) hdir ih
+      · exact DirPath.step (b := HubVert.hub s) hcall (DirPath.step (b := HubVert.fn mid) htbl ih)
+  · intro h
+    have hmut : ∀ x y, DirPath (hubEdge direct callsSig inTable) x y →
+        (∀ a b, x = .fn a → y = .fn b → DirPath (cliqueEdge direct callsSig inTable) a b) ∧
+        (∀ s b, x = .hub s → y = .fn b → ∃ mid, inTable s mid ∧ DirPath (cliqueEdge direct callsSig inTable) mid b) := by
+      intro x y hp
+      induction hp with
+      | refl _ =>
+        refine ⟨?_, ?_⟩
+        · intro a b h1 h2
+          have hab : a = b := HubVert.fn.inj (h1.symm.trans h2)
+          subst hab
+          exact .refl a
+        · intro s b h1 h2
+          have := h1.symm.trans h2
+          cases this
+      | @step x1 x2 x3 hstep _ ih =>
+        refine ⟨?_, ?_⟩
+        · intro a b hx1 hx3
+          subst hx1
+          cases x2 with
+          | fn mid =>
+            exact DirPath.step (Or.inl hstep) (ih.1 mid b rfl hx3)
+          | hub s =>
+            obtain ⟨mid, htbl, hpath⟩ := ih.2 s b rfl hx3
+            exact DirPath.step (Or.inr ⟨s, hstep, htbl⟩) hpath
+        · intro s b hx1 hx3
+          subst hx1
+          cases x2 with
+          | fn mid =>
+            exact ⟨mid, hstep, ih.1 mid b rfl hx3⟩
+          | hub _ =>
+            exact False.elim hstep
+    exact (hmut (.fn u) (.fn v) h).1 u v rfl rfl
+
+/-- **Theorem ES-9 (Soundness of Re-entrancy Pruning `computeCanReenterTarget`)**:
+Whenever a predicate `canReenter : Fn → Prop` contains every seed (`isSeed f`, i.e., imports,
+target functions, and indirect-calling functions) and is backward-closed along direct calls
+(`directCall u v → canReenter v → canReenter u`), ANY function `f` with `¬ canReenter f`
+cannot reach ANY seed `s` along ANY direct call chain of arbitrary length — proving it is 100%
+sound to omit `depthIsoWrap` on non-reentrant pure helpers! -/
+theorem reentrant_pruning_sound {Fn : Type}
+    (directCall : Fn → Fn → Prop) (isSeed canReenter : Fn → Prop)
+    (hSeed : ∀ f, isSeed f → canReenter f)
+    (hBack : ∀ u v, directCall u v → canReenter v → canReenter u)
+    (f s : Fn) (hPath : DirPath directCall f s) (hS : isSeed s) :
+    canReenter f := by
+  induction hPath with
+  | refl a => exact hSeed a hS
+  | step hEdge _ ih => exact hBack _ _ hEdge (ih hS)
+
+/-- **Theorem ES-10 (`emitElasticTailCall` Depth Restoration Prefix Soundness)**:
+For EVERY `ElasticEmitCtx`, argument-push sequence `argsIns`, and tail-call instruction `callIns`,
+`emitElasticTailCall ctx argsIns callIns` ALWAYS begins by restoring `gDepth := entryDepthLocal`
+(`#[.localGet ctx.entryDepthLocal, .globalSet ctx.gDepth]`), guaranteeing exact caller `gDepth`
+preservation across both `entryDepthLocal == 0` direct tail calls and `entryDepthLocal > 0`
+isolated tail calls! -/
+theorem emitElasticTailCall_restores_depth (ctx : ElasticEmitCtx)
+    (argsIns : Array Instr) (callIns : Instr) :
+    ∃ rest, emitElasticTailCall ctx argsIns callIns =
+      #[.localGet ctx.entryDepthLocal, .globalSet ctx.gDepth] ++ rest := by
+  unfold emitElasticTailCall
+  cases callIns with
+  | returnCall g =>
+    dsimp only; split <;> (simp only [Array.append_assoc]; exact ⟨_, rfl⟩)
+  | returnCallIndirect tidx tblIdx =>
+    dsimp only; split <;> (simp only [Array.append_assoc]; exact ⟨_, rfl⟩)
+  | _ =>
+    simp only [Array.append_assoc]
+    exact ⟨_, rfl⟩
+
 end LeanEmscripten.Proofs

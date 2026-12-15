@@ -132,22 +132,60 @@ def emitRewindPendingThrow (spillMemIdx : Nat) (exnMode : ElasticExnMode) : Arra
 
 /-- Context for lowering an `ASStmt` tree into Elastic-Stack unwind/rewind Wasm bytecode. -/
 structure ElasticEmitCtx where
-  spillMemIdx     : Nat
-  gState          : Nat
-  gDepth          : Nat
-  gIsLeaf         : Nat
-  callIdxLocal    : Nat
-  isLeafLocal     : Nat
-  entryDepthLocal : Nat
-  unwindFid       : Nat
-  retTmpFor       : ValType → Nat → Nat
-  blockTypeFor    : Array ValType → BlockType
-  exnMode         : ElasticExnMode
-  exportWrapOf    : Std.HashMap Nat Nat -- used to isolate calls inside non-hoisted catch_all+rethrow
+  spillMemIdx        : Nat
+  gState             : Nat
+  gDepth             : Nat
+  gIsLeaf            : Nat
+  callIdxLocal       : Nat
+  isLeafLocal        : Nat
+  entryDepthLocal    : Nat
+  unwindFid          : Nat
+  retTmpFor          : ValType → Nat → Nat
+  blockTypeFor       : Array ValType → BlockType
+  exnMode            : ElasticExnMode
+  exportWrapOf       : Std.HashMap Nat Nat -- used to isolate calls inside non-hoisted catch_all+rethrow
+  rethrowPendingFn?  : Option Nat := none  -- shared `() -> ()` helper for `emitRewindPendingThrow`
+  depthIsoWrapOf     : Std.HashMap Nat Nat := {}
+  depthIsoIndirectOf : Std.HashMap (Nat × Nat) Nat := {}
 
 /-- Emit instructions restoring `$__elastic_depth = entryDepthLocal + 1` inside a catch handler. -/
 def emitRestoreDepthInCatch (ctx : ElasticEmitCtx) : Array Instr :=
   #[.localGet ctx.entryDepthLocal, .i32Const 1, .simple 0x6a, .globalSet ctx.gDepth]
+
+/--
+Emit a true tail call (`return_call` / `return_call_indirect`) from an instrumented target function
+to a non-target callee (which can NEVER return `gState == 1`), restoring `gDepth := entryDepthLocal`
+and popping the entire instrumented frame:
+- When `entryDepthLocal == 0` (e.g., monadic `bind` called from `lean_apply_*` via `export_wrap`),
+  jumps directly to the raw callee / `return_call_indirect` with ZERO depth-isolation wrapper frame!
+- When `entryDepthLocal > 0`, tail-calls `depthIsoWrap` / `depthIsoIndirect` which saves & restores
+  `entryDepthLocal` across any re-entrant call and exception, STILL popping the instrumented frame!
+-/
+def emitElasticTailCall (ctx : ElasticEmitCtx) (argsIns : Array Instr) (callIns : Instr) : Array Instr :=
+  let restoreDepth : Array Instr := #[.localGet ctx.entryDepthLocal, .globalSet ctx.gDepth]
+  match callIns with
+  | .returnCall g =>
+    match ctx.depthIsoWrapOf.get? g with
+    | some w =>
+      restoreDepth ++ #[
+        .localGet ctx.entryDepthLocal, .simple 0x45, -- i32.eqz
+        .«if» .empty
+      ] ++ argsIns ++ #[.returnCall g, .simple 0x0b] ++
+        argsIns ++ #[.returnCall w]
+    | none =>
+      restoreDepth ++ argsIns ++ #[.returnCall g]
+  | .returnCallIndirect tidx tblIdx =>
+    match ctx.depthIsoIndirectOf.get? (tidx, tblIdx) with
+    | some h =>
+      restoreDepth ++ #[
+        .localGet ctx.entryDepthLocal, .simple 0x45,
+        .«if» .empty
+      ] ++ argsIns ++ #[.returnCallIndirect tidx tblIdx, .simple 0x0b] ++
+        argsIns ++ #[.returnCall h]
+    | none =>
+      restoreDepth ++ argsIns ++ #[.returnCallIndirect tidx tblIdx]
+  | other =>
+    restoreDepth ++ argsIns ++ #[other]
 
 /--
 Emit `try_table` where EVERY catch arm (including 0-payload `catch`/`catch_all` arms!) routes through
@@ -196,29 +234,52 @@ def emitElasticTryTableCore (blockTypeFor : Array ValType → BlockType)
 
 /--
 Isolate calls inside a non-hoisted `catch_all + rethrow` arm (fixes B12, R2-6.3 & R3-1):
-1. Direct `.call`/`.returnCall` targeting `exportWrapOf` are redirected to `export_wrap_f`.
-2. If any `.callIndirect`/`.returnCallIndirect` is present, zeroes `gDepth` for the arm body so
-   `table_wrap_f` runs a self-contained root trampoline, AND tracks structured block nesting
+1. Direct `.call`/`.returnCall` targeting `exportWrapOf` (or `depthIsoWrapOf`) are redirected
+   to their wrapper; `.callIndirect`/`.returnCallIndirect` in `depthIsoIndirectOf` are redirected
+   to their per-signature isolation helper.
+2. If any unisolated `.callIndirect`/`.returnCallIndirect` remains, zeroes `gDepth` for the arm
+   body so `table_wrap_f` runs a self-contained root trampoline, AND tracks structured block nesting
    `relDepth` (incrementing on block/loop/if/tryLegacy/tryTable, decrementing on `end` AND
    `delegate`) to restore:
-   - `gDepth := entryDepthLocal` before `.simple 0x0f` (`return`, exiting the function),
+   - `gDepth := entryDepthLocal` before `.simple 0x0f` (`return`), `.returnCall`, and `.returnCallIndirect`,
    - `gDepth := entryDepthLocal + 1` before `.rethrow`, exiting `.br` (`d ≥ relDepth`), exiting
      `.brIf` (`d ≥ relDepth`, wrapped in `if { restore; br (d + 1) }`), exiting `.brTable`
      (with inner `.loop` header / inner block `end`/`delegate` re-zero when mixed internal &
      exiting targets exist), and at normal arm exit.
 -/
 def isolateCallsForRethrow (ctx : ElasticEmitCtx) (ins : Array Instr) : Array Instr := Id.run do
-  let hasIndirect := ins.any fun i =>
-    match i with | .callIndirect _ _ | .returnCallIndirect _ _ => true | _ => false
+  let restoreOnRet : Array Instr := #[.localGet ctx.entryDepthLocal, .globalSet ctx.gDepth]
   let mapped := ins.map fun i =>
     match i with
-    | .call f => match ctx.exportWrapOf.get? f with | some w => .call w | none => i
-    | .returnCall f => match ctx.exportWrapOf.get? f with | some w => .returnCall w | none => i
+    | .call f =>
+      match ctx.exportWrapOf.get? f with
+      | some w => .call w
+      | none => match ctx.depthIsoWrapOf.get? f with | some w => .call w | none => i
+    | .returnCall f =>
+      match ctx.exportWrapOf.get? f with
+      | some w => .returnCall w
+      | none => match ctx.depthIsoWrapOf.get? f with | some w => .returnCall w | none => i
+    | .callIndirect tidx tblIdx =>
+      match ctx.depthIsoIndirectOf.get? (tidx, tblIdx) with | some h => .call h | none => i
+    | .returnCallIndirect tidx tblIdx =>
+      match ctx.depthIsoIndirectOf.get? (tidx, tblIdx) with | some h => .returnCall h | none => i
     | other => other
+  let hasIndirect := mapped.any fun i =>
+    match i with | .callIndirect _ _ | .returnCallIndirect _ _ => true | _ => false
+  let hasTailCall := mapped.any fun i =>
+    match i with | .returnCall _ | .returnCallIndirect _ _ => true | _ => false
   if !hasIndirect then
-    return mapped
+    if !hasTailCall then
+      return mapped
+    -- Even without indirect calls, a `.returnCall` inside a non-hoisted catch arm skips `normalRet`
+    -- and must restore `gDepth := entryDepthLocal` before tail-calling out of this function!
+    let mut out : Array Instr := Array.mkEmpty mapped.size
+    for i in mapped do
+      match i with
+      | .returnCall _ => out := out ++ restoreOnRet |>.push i
+      | other => out := out.push other
+    return out
   let restoreInFunc := emitRestoreDepthInCatch ctx
-  let restoreOnRet : Array Instr := #[.localGet ctx.entryDepthLocal, .globalSet ctx.gDepth]
   let zeroDepth : Array Instr := #[.i32Const 0, .globalSet ctx.gDepth]
   -- Pre-scan for mixed `br_table` (both `< scanDepth` inner targets and `≥ scanDepth` exiting targets)
   -- so even `.loop` headers opened BEFORE `br_table` emit `zeroDepth` immediately on entry.
@@ -261,6 +322,8 @@ def isolateCallsForRethrow (ctx : ElasticEmitCtx) (ins : Array Instr) : Array In
       out := out ++ restoreInFunc |>.push (.rethrow d)
     | .simple 0x0f =>
       out := out ++ restoreOnRet |>.push (.simple 0x0f)
+    | .returnCall _ | .returnCallIndirect _ _ =>
+      out := out ++ restoreOnRet |>.push i
     | .br d =>
       if d ≥ relDepth then
         out := out ++ restoreInFunc |>.push (.br d)
@@ -296,7 +359,7 @@ partial def emitElasticStmts (ctx : ElasticEmitCtx) (emittedFrames : Array (Opti
       let efGuard := emittedFrames.push none
       let mut inner : Array Instr := #[]
       for s in syncRun do
-        inner := inner ++ emitSyncStmt ctx.blockTypeFor efGuard s
+        inner := inner ++ emitSyncStmt ctx.blockTypeFor efGuard s (emitElasticTailCall ctx)
       if !inner.isEmpty then
         out := out ++ #[.globalGet ctx.gState, .simple 0x45, .«if» .empty] ++ inner ++ #[.simple 0x0b]
     else
@@ -332,24 +395,22 @@ partial def emitElasticStmts (ctx : ElasticEmitCtx) (emittedFrames : Array (Opti
             let (off, vt) := retOffs[ri]!
             out := out ++ emitStageLoadVal ctx.spillMemIdx off vt |>.push (.localSet dstLoc)
         | _ =>
+          let rethrowIns : Array Instr := match ctx.rethrowPendingFn? with
+            | some rf => #[.call rf]
+            | none => emitRewindPendingThrow ctx.spillMemIdx ctx.exnMode
+          -- Check `gState == 3` once, clear state/callIdx/isLeaf once, then call shared `rethrowPendingFn` (never returns!)
           out := out ++ #[
             .globalGet ctx.gState, .i32Const 3, .simple 0x46,
-            .«if» .empty,
-              .i32Const 0, .globalSet ctx.gState,
-              .i32Const 0, .localSet ctx.callIdxLocal,
-              .i32Const 0, .localSet ctx.isLeafLocal
-          ] ++ emitRewindPendingThrow ctx.spillMemIdx ctx.exnMode ++ #[
-            .simple 0x05,
-              .i32Const 0, .globalSet ctx.gState,
-              .i32Const 0, .localSet ctx.callIdxLocal,
-              .i32Const 0, .localSet ctx.isLeafLocal
-          ]
+            .i32Const 0, .globalSet ctx.gState,
+            .i32Const 0, .localSet ctx.callIdxLocal,
+            .i32Const 0, .localSet ctx.isLeafLocal,
+            .«if» .empty
+          ] ++ rethrowIns ++ #[.simple 0x0b]
           let (retOffs, _) := computeStageOffsets (retLocs.map (·.2))
           for ri in [:retLocs.size] do
             let (dstLoc, _) := retLocs[ri]!
             let (off, vt) := retOffs[ri]!
             out := out ++ emitStageLoadVal ctx.spillMemIdx off vt |>.push (.localSet dstLoc)
-          out := out.push (.simple 0x0b)
 
         out := out.push (.simple 0x05) ++ callIns
         let posIndices := computeTypePositionIndices (retLocs.map (·.2))
@@ -712,7 +773,8 @@ return values (in Staging Area `mem1[0..]`) AND exceptions:
   RAII destructors requires Modern Exnref EH `-sWASM_LEGACY_EXCEPTIONS=0`).
 -/
 def buildTrampolineBody (spillMemIdx gDepth gState gSp gNextFn gSegDepth ensureFn : Nat)
-    (chunkFuncs : Array Nat) (exnMode : ElasticExnMode) (refTables : Array RefSpillTable) : FuncBody := Id.run do
+    (chunkFuncs : Array Nat) (exnMode : ElasticExnMode) (refTables : Array RefSpillTable)
+    (rethrowPendingFn? : Option Nat := none) : FuncBody := Id.run do
   let baseSegDepth := 1
   let curFn := 2
   let curState := 3
@@ -787,8 +849,10 @@ def buildTrampolineBody (spillMemIdx gDepth gState gSp gNextFn gSegDepth ensureF
     match exnMode with
     | .none => #[]
     | _ =>
-      #[.localGet threw, .«if» .empty] ++
-      emitRewindPendingThrow spillMemIdx exnMode ++ #[.simple 0x0b]
+      let rethrowIns : Array Instr := match rethrowPendingFn? with
+        | some rf => #[.call rf]
+        | none => emitRewindPendingThrow spillMemIdx exnMode
+      #[.localGet threw, .«if» .empty] ++ rethrowIns ++ #[.simple 0x0b]
 
   let _ := refTables
   let spStoreMa : MemArg := { align := 0, offset := 0, memIdx := some spillMemIdx }
@@ -986,6 +1050,72 @@ def buildDepthIsolateWrapperBody (ft : FuncType) (calleeIdx gDepth : Nat)
   for (rl, _) in retLocs do pushRets := pushRets.push (.localGet rl)
 
   let callCore : Array Instr := pushArgs ++ #[.call calleeIdx] ++ saveRets
+  let bodyIns : Array Instr :=
+    match exnMode with
+    | .none =>
+      #[.globalGet gDepth, .localSet savedDepthLocal,
+        .i32Const 0, .globalSet gDepth] ++ callCore ++
+      #[.localGet savedDepthLocal, .globalSet gDepth] ++ pushRets ++ #[.simple 0x0b]
+    | .legacy _ _ =>
+      #[.globalGet gDepth, .localSet savedDepthLocal,
+        .i32Const 0, .globalSet gDepth,
+        .tryLegacy .empty] ++ callCore ++ #[
+        .simple 0x19,
+          .localGet savedDepthLocal, .globalSet gDepth,
+          .rethrow 0,
+        .simple 0x0b,
+        .localGet savedDepthLocal, .globalSet gDepth
+      ] ++ pushRets ++ #[.simple 0x0b]
+    | .exnref _ =>
+      #[.globalGet gDepth, .localSet savedDepthLocal,
+        .i32Const 0, .globalSet gDepth,
+        .block .empty,
+          .block (.valType .exnref),
+            .tryTable .empty #[.catchAllRef 0]] ++ callCore ++ #[
+            .simple 0x0b,
+            .br 1,
+          .simple 0x0b,
+          .localGet savedDepthLocal, .globalSet gDepth,
+          .simple 0x0a,
+        .simple 0x0b,
+        .localGet savedDepthLocal, .globalSet gDepth
+      ] ++ pushRets ++ #[.simple 0x0b]
+
+  let mut decls : Array LocalDecl := #[{ count := 1, valType := .i32 }]
+  for rt in ft.results do decls := decls.push { count := 1, valType := rt }
+  return { locals := decls, instrs := bodyIns }
+
+/--
+Build a per-signature `gDepth`-isolation helper for `call_indirect (type $tidx) (table $tableIdx)`
+invoked from inside `finalTargetList` when `forceRootTableWrap = true` (`IGNORE_INDIRECT=1` or
+`ELASTIC_STACK_ONLY`).
+Signature: `(ft.params ++ #[idxType]) -> ft.results`, matching the exact operand stack contract of
+`call_indirect tidx tableIdx` (and `return_call_indirect tidx tableIdx`).
+Replaces O(|table|) per-callee `elements` wrappers with O(|signatures|) call-site helpers (~10-50
+even on 172k-function binaries like Lean 4), leaving `m.elements` and all uninstrumented indirect
+calls 100% untouched with zero extra frames and zero `try/catch_all` overhead!
+-/
+def buildDepthIsolateIndirectBody (ft : FuncType) (tidx tableIdx gDepth : Nat)
+    (exnMode : ElasticExnMode) : FuncBody := Id.run do
+  let nParams := ft.params.size
+  let idxParam := nParams
+  let savedDepthLocal := nParams + 1
+  let mut retLocs : Array (Nat × ValType) := #[]
+  let mut nextLoc := nParams + 2
+  for rt in ft.results do
+    retLocs := retLocs.push (nextLoc, rt)
+    nextLoc := nextLoc + 1
+
+  let mut pushArgs : Array Instr := Array.mkEmpty (nParams + 1)
+  for p in [:nParams] do pushArgs := pushArgs.push (.localGet p)
+  pushArgs := pushArgs.push (.localGet idxParam)
+  let mut saveRets : Array Instr := #[]
+  for ri in (List.range retLocs.size).reverse do
+    saveRets := saveRets.push (.localSet retLocs[ri]!.1)
+  let mut pushRets : Array Instr := Array.mkEmpty retLocs.size
+  for (rl, _) in retLocs do pushRets := pushRets.push (.localGet rl)
+
+  let callCore : Array Instr := pushArgs ++ #[.callIndirect tidx tableIdx] ++ saveRets
   let bodyIns : Array Instr :=
     match exnMode with
     | .none =>
