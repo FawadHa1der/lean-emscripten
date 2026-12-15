@@ -195,7 +195,14 @@ def applyElasticStackPass (m : WasmModule) (cfg : ElasticStackConfig := {}) : El
   let tbl64 (i : Nat) : Bool := (tblTypes[i]?.map (·.limits.is64)).getD false
   let tblElem (i : Nat) : ValType := (tblTypes[i]?.map (·.elemType)).getD .funcref
 
-  -- Pre-flatten candidate targets; fail closed if any target fails to flatten or has non-spillable GC ref locals
+  -- Pre-flatten candidate targets; fail closed if any target fails to flatten or has non-spillable GC ref locals.
+  -- Single source of truth for indirect-call handling: when `ELASTIC_STACK_ONLY` is non-empty OR
+  -- `ELASTIC_STACK_IGNORE_INDIRECT=1`, every target in `m.elements` uses `exportWrapOf` (`alwaysRoot = true`)
+  -- and every indirect call in targets is depth-isolated via `depthIsoIndirectOf`, so indirect calls
+  -- can NEVER return `gState == 1`. Passing `forceRootTableWrap` (not `cfg.ignoreIndirect`) to
+  -- `flattenToASStmt` avoids dead `.asyncCall` wrappers and preserves `return_call_indirect` tail calls
+  -- in `ELASTIC_STACK_ONLY` mode even when `IGNORE_INDIRECT=0`!
+  let forceRootTableWrap := !cfg.onlyList.isEmpty || cfg.ignoreIndirect
   let nImp := m.numImportedFuncs
   let mut flattenedMap : Std.HashMap Nat (Array ASStmt × Array (Nat × ValType) × Array ValType × Nat) := {}
   let mut finalTargetList : Array Nat := #[]
@@ -211,7 +218,7 @@ def applyElasticStackPass (m : WasmModule) (cfg : ElasticStackConfig := {}) : El
     let fIdx := nImp + ci
     if !initTargets.contains fIdx then continue
     let some ft := m.getFunctionType? fIdx | continue
-    let some flat := flattenToASStmt m ft m.codes[ci]! globalTypes memIs64 tbl64 tblElem initTargets cfg.ignoreIndirect
+    let some flat := flattenToASStmt m ft m.codes[ci]! globalTypes memIs64 tbl64 tblElem initTargets forceRootTableWrap
       | return {
           wasmModule := m, instrumentedCount := 0, totalFuncs := m.codes.size,
           targetSet := initTargets, spillMemIdx := 0, validated := false,
@@ -280,7 +287,6 @@ def applyElasticStackPass (m : WasmModule) (cfg : ElasticStackConfig := {}) : El
   --    - When `forceRootTableWrap = false` (full indirect SCC mode), `call_indirect` inside targets
   --      is a spillable target call, so matching non-target `canReenter` entries in `m.elements`/
   --      `ref.func` use `depthIsoWrapOf`.
-  let forceRootTableWrap := !cfg.onlyList.isEmpty || cfg.ignoreIndirect
   let canReenter := computeCanReenterTarget m finalTargetSet
 
   let mut depthIsoSet : Std.HashSet Nat := {}

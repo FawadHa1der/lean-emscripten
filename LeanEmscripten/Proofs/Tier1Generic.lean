@@ -146,26 +146,260 @@ theorem patchMimallocAllocOverride_fails_closed_without_anchor (rawTxt : String)
   unfold patchMimallocAllocOverride
   simp [hNoMarker, hNoAnchor]
 
-/-- **Theorem T1-11 (Positional & Ignored `wasm-ld` Flag Partition Soundness)**:
-GNU `ld` archive-grouping flags (`--start-group`, `--end-group`, `-(`, `-)`) are always ignored,
-positional archive-scoping flags (`--whole-archive`, `--no-whole-archive`) are always preserved
-inline in input order, and the two sets are strictly disjoint for EVERY string flag. -/
+/-- **Theorem T1-11 (3-Way `wasm-ld` Flag Partition Soundness)**:
+GNU archive-grouping flags (`--start-group`, `--end-group`, `-(`, `-)`), positional scoping flags
+(`--whole-archive`, `--no-whole-archive`, `--start-lib`, `--end-lib`, ...), and 2-argument value
+flags (`-u`, `--undefined`, `--export`, `-z`, `-mllvm`, ...) are pairwise strictly disjoint for
+EVERY string `flag`. -/
 theorem wasmLdFlagClassifiers_sound (flag : String) :
     Driver.isIgnoredWasmLdFlag "--start-group" = true ∧
     Driver.isIgnoredWasmLdFlag "--end-group" = true ∧
     Driver.isPositionalWasmLdFlag "--whole-archive" = true ∧
     Driver.isPositionalWasmLdFlag "--no-whole-archive" = true ∧
-    !(Driver.isIgnoredWasmLdFlag flag && Driver.isPositionalWasmLdFlag flag) = true := by
-  refine ⟨rfl, rfl, rfl, rfl, ?_⟩
-  unfold Driver.isIgnoredWasmLdFlag Driver.isPositionalWasmLdFlag
-  by_cases h1 : flag = "--start-group"
-  · subst h1; rfl
-  · by_cases h2 : flag = "--end-group"
-    · subst h2; rfl
-    · by_cases h3 : flag = "-("
-      · subst h3; rfl
-      · by_cases h4 : flag = "-)"
-        · subst h4; rfl
-        · simp [h1, h2, h3, h4]
+    Driver.isPositionalWasmLdFlag "--start-lib" = true ∧
+    Driver.isPositionalWasmLdFlag "--end-lib" = true ∧
+    Driver.isWasmLdValueFlag "-u" = true ∧
+    Driver.isWasmLdValueFlag "--export" = true ∧
+    !(Driver.isIgnoredWasmLdFlag flag && Driver.isPositionalWasmLdFlag flag) = true ∧
+    !(Driver.isIgnoredWasmLdFlag flag && Driver.isWasmLdValueFlag flag) = true ∧
+    !(Driver.isPositionalWasmLdFlag flag && Driver.isWasmLdValueFlag flag) = true := by
+  refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, ?_, ?_, ?_⟩
+  · unfold Driver.isIgnoredWasmLdFlag Driver.isPositionalWasmLdFlag
+    by_cases h1 : flag = "--start-group"
+    · subst h1; rfl
+    · by_cases h2 : flag = "--end-group"
+      · subst h2; rfl
+      · by_cases h3 : flag = "-("
+        · subst h3; rfl
+        · by_cases h4 : flag = "-)"
+          · subst h4; rfl
+          · simp [h1, h2, h3, h4]
+  · unfold Driver.isIgnoredWasmLdFlag Driver.isWasmLdValueFlag
+    by_cases h1 : flag = "--start-group"
+    · subst h1; rfl
+    · by_cases h2 : flag = "--end-group"
+      · subst h2; rfl
+      · by_cases h3 : flag = "-("
+        · subst h3; rfl
+        · by_cases h4 : flag = "-)"
+          · subst h4; rfl
+          · simp [h1, h2, h3, h4]
+  · unfold Driver.isPositionalWasmLdFlag Driver.isWasmLdValueFlag
+    by_cases h1 : flag = "--whole-archive"; · subst h1; rfl
+    by_cases h2 : flag = "--no-whole-archive"; · subst h2; rfl
+    by_cases h3 : flag = "--start-lib"; · subst h3; rfl
+    by_cases h4 : flag = "--end-lib"; · subst h4; rfl
+    by_cases h5 : flag = "-Bstatic"; · subst h5; rfl
+    by_cases h6 : flag = "--Bstatic"; · subst h6; rfl
+    by_cases h7 : flag = "-Bdynamic"; · subst h7; rfl
+    by_cases h8 : flag = "--Bdynamic"; · subst h8; rfl
+    by_cases h9 : flag = "-dn"; · subst h9; rfl
+    by_cases h10 : flag = "--dn"; · subst h10; rfl
+    by_cases h11 : flag = "-dy"; · subst h11; rfl
+    by_cases h12 : flag = "--dy"; · subst h12; rfl
+    by_cases h13 : flag = "-call_shared"; · subst h13; rfl
+    by_cases h14 : flag = "--call_shared"; · subst h14; rfl
+    by_cases h15 : flag = "-non_shared"; · subst h15; rfl
+    by_cases h16 : flag = "--non_shared"; · subst h16; rfl
+    by_cases h17 : flag = "-static"; · subst h17; rfl
+    by_cases h18 : flag = "--static"; · subst h18; rfl
+    simp [h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17, h18]
+
+/-- **Theorem T1-12 (Direct Production `routeWasmLdTokens` Universal Whole-Archive Scoping & 2-Arg Pairing)**:
+Proves directly over `Driver.routeWasmLdTokens` for **arbitrary** search directory `dir`, archive
+path `arch` (non-empty, not starting with `"-"`), non-ignored user library `lib`, and symbol `sym`
+that:
+1. Comma-separated / `-Xlinker` `--whole-archive, arch, --no-whole-archive` preserves exact
+   positional scoping in `linkerInputs` with `hasRealInput = true`;
+2. `-L, dir, --whole-archive, -l, lib, --no-whole-archive` preserves exact positional scoping in
+   `linkerInputs` with `hasRealInput = true`;
+3. Interleaved 2-argument value flags (`-u, sym`, `-mllvm, -wasm-enable-sjlj`, `--export, sym`)
+   stay paired in `extraLinkerFlags` without leaking into `linkerInputs` or setting `hasRealInput`;
+4. Flag-only invocations (`--whole-archive`, `--start-group, -L, dir, --end-group`) leave
+   `hasRealInput = false`. -/
+theorem routeWasmLdTokens_wholeArchive_and_valueFlag_sound
+    (dir arch lib sym : String)
+    (hDir : dir.isEmpty = false)
+    (hArchNe : arch.isEmpty = false)
+    (hArchNotFlag : arch.startsWith "-" = false)
+    (hLibNe : lib.isEmpty = false)
+    (hLibNotEmbind : lib ≠ "embind")
+    (hLibNotJs : lib.endsWith ".js" = false)
+    (hLibNotSys : Driver.ignoredSysLibs.contains lib = false)
+    (hSymNe : sym.isEmpty = false) :
+    (let r := Driver.routeWasmLdTokens {} #["--whole-archive", arch, "--no-whole-archive"]
+     r.linkerInputs = #["--whole-archive", arch, "--no-whole-archive"] ∧
+     r.extraLinkerFlags = #[] ∧ r.hasRealInput = true) ∧
+    (let r := Driver.routeWasmLdTokens {} #["-L", dir, "--whole-archive", "-l", lib, "--no-whole-archive"]
+     r.linkerInputs = #["-L" ++ dir, "--whole-archive", "-l" ++ lib, "--no-whole-archive"] ∧
+     r.extraLinkerFlags = #[] ∧ r.hasRealInput = true) ∧
+    (let r := Driver.routeWasmLdTokens {} #["--whole-archive", "-u", sym, arch, "--no-whole-archive"]
+     r.linkerInputs = #["--whole-archive", arch, "--no-whole-archive"] ∧
+     r.extraLinkerFlags = #["-u", sym] ∧ r.hasRealInput = true) ∧
+    (let r := Driver.routeWasmLdTokens {} #["-u", sym, "-mllvm", "-wasm-enable-sjlj", "--export", sym]
+     r.linkerInputs = #[] ∧
+     r.extraLinkerFlags = #["-u", sym, "-mllvm", "-wasm-enable-sjlj", "--export", sym] ∧
+     r.hasRealInput = false) ∧
+    (Driver.routeWasmLdTokens {} #["--whole-archive"]).hasRealInput = false ∧
+    (Driver.routeWasmLdTokens {} #["--start-group", "-L", dir, "--end-group"]).hasRealInput = false := by
+  have hArchNoDash : ∀ p : String, p.startsWith "-" = true → arch ≠ p := by
+    intro p hp heq; subst heq; simp [hp] at hArchNotFlag
+  have hArchNoPrefix : ∀ p : String, p.startsWith "-" = true → arch.startsWith p = false := by
+    intro p hp
+    rw [String.startsWith_string_eq_false_iff]
+    intro hpa
+    have hpp := String.startsWith_string_iff.mp hp
+    have hda := List.IsPrefix.trans hpp hpa
+    have := String.startsWith_string_iff.mpr hda
+    simp [this] at hArchNotFlag
+  have hArchNotIgn : Driver.isIgnoredWasmLdFlag arch = false := by
+    unfold Driver.isIgnoredWasmLdFlag
+    simp [hArchNoDash "--start-group" (by simp), hArchNoDash "--end-group" (by simp),
+          hArchNoDash "-(" (by simp), hArchNoDash "-)" (by simp)]
+  have hArchNotPos : Driver.isPositionalWasmLdFlag arch = false := by
+    unfold Driver.isPositionalWasmLdFlag
+    simp [hArchNoDash "--whole-archive" (by simp), hArchNoDash "--no-whole-archive" (by simp),
+          hArchNoDash "--start-lib" (by simp), hArchNoDash "--end-lib" (by simp),
+          hArchNoDash "-Bstatic" (by simp), hArchNoDash "--Bstatic" (by simp),
+          hArchNoDash "-Bdynamic" (by simp), hArchNoDash "--Bdynamic" (by simp),
+          hArchNoDash "-dn" (by simp), hArchNoDash "--dn" (by simp),
+          hArchNoDash "-dy" (by simp), hArchNoDash "--dy" (by simp),
+          hArchNoDash "-call_shared" (by simp), hArchNoDash "--call_shared" (by simp),
+          hArchNoDash "-non_shared" (by simp), hArchNoDash "--non_shared" (by simp),
+          hArchNoDash "-static" (by simp), hArchNoDash "--static" (by simp)]
+  have hArchNotVal : Driver.isWasmLdValueFlag arch = false := by
+    unfold Driver.isWasmLdValueFlag
+    simp [hArchNoDash "-u" (by simp), hArchNoDash "--undefined" (by simp),
+          hArchNoDash "-e" (by simp), hArchNoDash "--entry" (by simp),
+          hArchNoDash "-o" (by simp), hArchNoDash "--output" (by simp),
+          hArchNoDash "-z" (by simp), hArchNoDash "-y" (by simp),
+          hArchNoDash "--trace-symbol" (by simp), hArchNoDash "-m" (by simp),
+          hArchNoDash "-mllvm" (by simp), hArchNoDash "--mllvm" (by simp),
+          hArchNoDash "-Map" (by simp), hArchNoDash "--Map" (by simp),
+          hArchNoDash "-h" (by simp), hArchNoDash "--soname" (by simp),
+          hArchNoDash "-R" (by simp), hArchNoDash "-rpath" (by simp),
+          hArchNoDash "--rpath" (by simp), hArchNoDash "-O" (by simp),
+          hArchNoDash "--export" (by simp), hArchNoDash "--export-if-defined" (by simp),
+          hArchNoDash "--allow-undefined-file" (by simp), hArchNoDash "--keep-section" (by simp),
+          hArchNoDash "--wrap" (by simp), hArchNoDash "--why-extract" (by simp),
+          hArchNoDash "--error-limit" (by simp), hArchNoDash "--initial-heap" (by simp),
+          hArchNoDash "--initial-memory" (by simp), hArchNoDash "--max-memory" (by simp),
+          hArchNoDash "--global-base" (by simp), hArchNoDash "--table-base" (by simp),
+          hArchNoDash "--page-size" (by simp), hArchNoDash "--features" (by simp),
+          hArchNoDash "--extra-features" (by simp), hArchNoDash "--lto-partitions" (by simp),
+          hArchNoDash "--thinlto-cache-dir" (by simp), hArchNoDash "--thinlto-cache-policy" (by simp),
+          hArchNoDash "--thinlto-jobs" (by simp), hArchNoDash "--threads" (by simp),
+          hArchNoDash "--unresolved-symbols" (by simp), hArchNoDash "--reproduce" (by simp),
+          hArchNoDash "--rsp-quoting" (by simp)]
+  have hStepArch : ∀ st : Driver.WasmLdRouteState, st.pending = .none →
+      Driver.routeWasmLdToken st arch =
+      { st with linkerInputs := st.linkerInputs.push arch, hasRealInput := true } := by
+    intro st hp
+    unfold Driver.routeWasmLdToken
+    simp only [hArchNe, Bool.false_eq_true, ↓reduceIte, hp,
+               hArchNotIgn, hArchNotPos, hArchNotVal, hArchNotFlag,
+               hArchNoDash "-L" (by simp), hArchNoDash "--library-path" (by simp),
+               hArchNoPrefix "-L" (by simp), hArchNoPrefix "--library-path=" (by simp),
+               hArchNoDash "-l" (by simp), hArchNoDash "--library" (by simp),
+               hArchNoPrefix "-l" (by simp), hArchNoPrefix "--library=" (by simp),
+               beq_iff_eq, Bool.or_eq_true, or_self]
+  have hStepLib : ∀ st : Driver.WasmLdRouteState, st.pending = .libName →
+      Driver.routeWasmLdToken st lib =
+      { st with linkerInputs := st.linkerInputs.push ("-l" ++ lib), hasRealInput := true, pending := .none } := by
+    intro st hp
+    unfold Driver.routeWasmLdToken Driver.routeLibName
+    simp only [hLibNe, Bool.false_eq_true, ↓reduceIte, hp,
+               beq_iff_eq, hLibNotEmbind, hLibNotJs, hLibNotSys]
+  have hStepDir : ∀ st : Driver.WasmLdRouteState, st.pending = .libDir →
+      Driver.routeWasmLdToken st dir =
+      { st with linkerInputs := st.linkerInputs.push ("-L" ++ dir), pending := .none } := by
+    intro st hp
+    unfold Driver.routeWasmLdToken
+    simp only [hDir, Bool.false_eq_true, ↓reduceIte, hp]
+  have hStepSym : ∀ st : Driver.WasmLdRouteState, st.pending = .extraVal →
+      Driver.routeWasmLdToken st sym =
+      { st with extraLinkerFlags := st.extraLinkerFlags.push sym, pending := .none } := by
+    intro st hp
+    unfold Driver.routeWasmLdToken
+    simp only [hSymNe, Bool.false_eq_true, ↓reduceIte, hp]
+  have hStepWA : ∀ st : Driver.WasmLdRouteState, st.pending = .none →
+      Driver.routeWasmLdToken st "--whole-archive" =
+      { st with linkerInputs := st.linkerInputs.push "--whole-archive" } := by
+    intro st hp; unfold Driver.routeWasmLdToken
+    simp [hp, Driver.isIgnoredWasmLdFlag, Driver.isPositionalWasmLdFlag]
+  have hStepNoWA : ∀ st : Driver.WasmLdRouteState, st.pending = .none →
+      Driver.routeWasmLdToken st "--no-whole-archive" =
+      { st with linkerInputs := st.linkerInputs.push "--no-whole-archive" } := by
+    intro st hp; unfold Driver.routeWasmLdToken
+    simp [hp, Driver.isIgnoredWasmLdFlag, Driver.isPositionalWasmLdFlag]
+  have hStepDashL : ∀ st : Driver.WasmLdRouteState, st.pending = .none →
+      Driver.routeWasmLdToken st "-L" = { st with pending := .libDir } := by
+    intro st hp; unfold Driver.routeWasmLdToken
+    simp [hp, Driver.isIgnoredWasmLdFlag, Driver.isPositionalWasmLdFlag]
+  have hStepDashl : ∀ st : Driver.WasmLdRouteState, st.pending = .none →
+      Driver.routeWasmLdToken st "-l" = { st with pending := .libName } := by
+    intro st hp; unfold Driver.routeWasmLdToken
+    simp [hp, Driver.isIgnoredWasmLdFlag, Driver.isPositionalWasmLdFlag]
+  have hStepU : ∀ st : Driver.WasmLdRouteState, st.pending = .none →
+      Driver.routeWasmLdToken st "-u" =
+      { st with extraLinkerFlags := st.extraLinkerFlags.push "-u", pending := .extraVal } := by
+    intro st hp; unfold Driver.routeWasmLdToken
+    simp [hp, Driver.isIgnoredWasmLdFlag, Driver.isPositionalWasmLdFlag, Driver.isWasmLdValueFlag]
+  have hStepMllvm : ∀ st : Driver.WasmLdRouteState, st.pending = .none →
+      Driver.routeWasmLdToken st "-mllvm" =
+      { st with extraLinkerFlags := st.extraLinkerFlags.push "-mllvm", pending := .extraVal } := by
+    intro st hp; unfold Driver.routeWasmLdToken
+    simp [hp, Driver.isIgnoredWasmLdFlag, Driver.isPositionalWasmLdFlag, Driver.isWasmLdValueFlag]
+  have hStepExport : ∀ st : Driver.WasmLdRouteState, st.pending = .none →
+      Driver.routeWasmLdToken st "--export" =
+      { st with extraLinkerFlags := st.extraLinkerFlags.push "--export", pending := .extraVal } := by
+    intro st hp; unfold Driver.routeWasmLdToken
+    simp [hp, Driver.isIgnoredWasmLdFlag, Driver.isPositionalWasmLdFlag, Driver.isWasmLdValueFlag]
+  have hStepStartG : ∀ st : Driver.WasmLdRouteState, st.pending = .none →
+      Driver.routeWasmLdToken st "--start-group" = st := by
+    intro st hp; unfold Driver.routeWasmLdToken
+    simp [hp, Driver.isIgnoredWasmLdFlag]
+  have hStepEndG : ∀ st : Driver.WasmLdRouteState, st.pending = .none →
+      Driver.routeWasmLdToken st "--end-group" = st := by
+    intro st hp; unfold Driver.routeWasmLdToken
+    simp [hp, Driver.isIgnoredWasmLdFlag]
+  have hStepSjlj : ∀ st : Driver.WasmLdRouteState, st.pending = .extraVal →
+      Driver.routeWasmLdToken st "-wasm-enable-sjlj" =
+      { st with extraLinkerFlags := st.extraLinkerFlags.push "-wasm-enable-sjlj", pending := .none } := by
+    intro st hp; unfold Driver.routeWasmLdToken; simp [hp]
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  · simp [Driver.routeWasmLdTokens, hStepWA, hStepArch, hStepNoWA]
+  · simp [Driver.routeWasmLdTokens, hStepDashL, hStepDir, hStepWA, hStepDashl, hStepLib, hStepNoWA]
+  · simp [Driver.routeWasmLdTokens, hStepWA, hStepU, hStepSym, hStepArch, hStepNoWA]
+  · simp [Driver.routeWasmLdTokens, hStepU, hStepSym, hStepMllvm, hStepSjlj, hStepExport]
+  · simp [Driver.routeWasmLdTokens, hStepWA]
+  · simp [Driver.routeWasmLdTokens, hStepStartG, hStepDashL, hStepDir, hStepEndG]
+
+/-- **Theorem T1-13 (Flags Never Fabricate `hasRealInput`)**:
+For EVERY state `st` with `st.pending = .none` and EVERY token `tok : String` classified as an
+ignored, positional, or 2-argument value flag, `Driver.routeWasmLdToken st tok` preserves
+`st.hasRealInput` identically — guaranteeing flag-only invocations can never bypass `no input files`. -/
+theorem routeWasmLdToken_flags_preserve_hasRealInput (st : Driver.WasmLdRouteState) (tok : String)
+    (hp : st.pending = .none)
+    (hflag : Driver.isIgnoredWasmLdFlag tok = true ∨
+             Driver.isPositionalWasmLdFlag tok = true ∨
+             Driver.isWasmLdValueFlag tok = true) :
+    (Driver.routeWasmLdToken st tok).hasRealInput = st.hasRealInput := by
+  unfold Driver.routeWasmLdToken
+  by_cases hemp : tok.isEmpty = true
+  · simp [hemp]
+  · simp only [hemp, Bool.false_eq_true, ↓reduceIte, hp]
+    rcases hflag with hIgn | hPos | hVal
+    · simp [hIgn]
+    · have hNotIgn : Driver.isIgnoredWasmLdFlag tok = false := by
+        have hdisj := (wasmLdFlagClassifiers_sound tok).2.2.2.2.2.2.2.2.1
+        cases hi : Driver.isIgnoredWasmLdFlag tok <;> simp_all
+      simp [hNotIgn, hPos]
+    · unfold Driver.isWasmLdValueFlag at hVal
+      simp only [Bool.or_eq_true, beq_iff_eq] at hVal
+      repeat rcases hVal with hVal | rfl
+      all_goals
+        try subst hVal
+        simp [Driver.isIgnoredWasmLdFlag, Driver.isPositionalWasmLdFlag, Driver.isWasmLdValueFlag]
 
 end LeanEmscripten.Proofs

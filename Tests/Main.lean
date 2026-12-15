@@ -2630,6 +2630,81 @@ def testElasticScalingAndParityFixes (r : TestRunner) : IO Unit := do
   finally
     removeRecursive tmpTc
 
+  -- 9. PR #22 Review Bug 1 & Bug 2 regressions: stateful `-Wl,` / `-Xlinker` token routing & `hasRealInput`
+  let rCommaArch := Driver.routeWasmLdTokens {} #["--whole-archive", "libctor.a", "--no-whole-archive"]
+  r.checkEq "PR22-Bug1: -Wl,--whole-archive,libctor.a,--no-whole-archive keeps libctor.a scoped"
+    rCommaArch.linkerInputs #["--whole-archive", "libctor.a", "--no-whole-archive"]
+  r.check "PR22-Bug1: comma-separated archive sets hasRealInput=true" rCommaArch.hasRealInput
+  let rCommaLib := Driver.routeWasmLdTokens {} #["-L", "dir", "--whole-archive", "-lctor", "--no-whole-archive"]
+  r.checkEq "PR22-Bug1: -Wl,-L,dir,--whole-archive,-lctor,--no-whole-archive preserves exact order"
+    rCommaLib.linkerInputs #["-Ldir", "--whole-archive", "-lctor", "--no-whole-archive"]
+  r.check "PR22-Bug1: -Wl,-lctor sets hasRealInput=true" rCommaLib.hasRealInput
+  let rValFlag := Driver.routeWasmLdTokens {} #["--whole-archive", "-u", "keep_sym", "-z", "stack-size=4096", "-mllvm", "-wasm-enable-sjlj", "libctor.a", "--no-whole-archive"]
+  r.checkEq "PR22-Bug1: 2-arg flags (-u, -z, -mllvm) stay paired in extraLinkerFlags without stealing archive"
+    rValFlag.extraLinkerFlags #["-u", "keep_sym", "-z", "stack-size=4096", "-mllvm", "-wasm-enable-sjlj"]
+  r.checkEq "PR22-Bug1: archive remains scoped in linkerInputs across interleaved 2-arg flags"
+    rValFlag.linkerInputs #["--whole-archive", "libctor.a", "--no-whole-archive"]
+  let rFlagsOnly := Driver.routeWasmLdTokens {} #["--start-group", "--whole-archive", "-L", "/tmp", "-u", "foo", "--no-whole-archive", "--end-group"]
+  r.check "PR22-Bug2: flags-only tokens leave hasRealInput=false" (!rFlagsOnly.hasRealInput)
+  let rEmptyLib := Driver.routeWasmLdTokens {} #["--library=", "-l", ""]
+  r.check "PR22-Bug2: empty --library= / -l leaves hasRealInput=false and empty linkerInputs"
+    (!rEmptyLib.hasRealInput && rEmptyLib.linkerInputs.isEmpty)
+  let rOptVal := Driver.routeWasmLdTokens {} #["--export-memory", "libctor.a"]
+  r.checkEq "PR22-Bug1: optional-value 0-arg flag --export-memory does not swallow following archive"
+    rOptVal.linkerInputs #["libctor.a"]
+  let normXlinker := normalizeArgs #["-Xlinker", "-l", "-Xlinker", "ctor", "-Xlinker", "-u", "-Xlinker", "main", "-Xlinker", "-L", "-Xlinker", "/tmp"]
+  r.checkEq "PR22-Bug1: normalizeArgs preserves opaque -Xlinker argument pairs without mangling -l/-u/-L"
+    normXlinker #["-Xlinker", "-l", "-Xlinker", "ctor", "-Xlinker", "-u", "-Xlinker", "main", "-Xlinker", "-L", "-Xlinker", "/tmp"]
+
+  -- 10. PR #22 Review Bug 3 regression: ELASTIC_STACK_ONLY (default ignoreIndirect=false) MUST match
+  -- ignoreIndirect=true (zero dead asyncCall wrapper on call_indirect & preserves return_call_indirect tail call!)
+  let onlyIndMod : Wasm.WasmModule := {
+    types := #[{ params := #[.i32], results := #[.i32] }]
+    funcTypes := #[0, 0]
+    tables := #[{ elemType := .funcref, limits := { flags := 0, initial := 1 } }]
+    memories := #[{ flags := 0, initial := 1 }]
+    elements := #[.activeFuncs #[.i32Const 0, .simple 0x0b] #[1]]
+    exports := #[{ name := "rec", kind := .func, index := 0 }]
+    codes := #[
+      -- func 0 (rec): if n <= 0 return 0; if n == 50 return_call_indirect(n - 1, idx=0); return rec(n - 1) + 1
+      { locals := #[], instrs := #[
+          .localGet 0, .i32Const 0, .simple 0x4c, .«if» .empty,
+            .i32Const 0, .simple 0x0f,
+          .simple 0x0b,
+          .localGet 0, .i32Const 50, .simple 0x46, .«if» .empty,
+            .localGet 0, .i32Const 1, .simple 0x6b, .i32Const 0, .returnCallIndirect 0 0,
+          .simple 0x0b,
+          .localGet 0, .i32Const 1, .simple 0x6b, .call 0, .i32Const 1, .simple 0x6a, .simple 0x0b
+        ] },
+      -- func 1 (cb): rec(n) + 10
+      { locals := #[], instrs := #[.localGet 0, .call 0, .i32Const 10, .simple 0x6a, .simple 0x0b] }
+    ]
+  }
+  let resOnlyDef := Wasm.applyElasticStackPass onlyIndMod { segmentDepth := 4, onlyList := #["rec"], ignoreIndirect := false }
+  let resOnlyIgn := Wasm.applyElasticStackPass onlyIndMod { segmentDepth := 4, onlyList := #["rec"], ignoreIndirect := true }
+  r.check "PR22-Bug3: ELASTIC_STACK_ONLY (default ignoreIndirect=false) validated cleanly" (resOnlyDef.validated && resOnlyDef.error?.isNone)
+  r.checkEq "PR22-Bug3: ELASTIC_STACK_ONLY (ignoreIndirect=false) produces exact same instruction count as ignoreIndirect=true (zero dead asyncCall bloat)"
+    resOnlyDef.wasmModule.codes[0]!.instrs.size resOnlyIgn.wasmModule.codes[0]!.instrs.size
+  let onlyPreservesTail := resOnlyDef.wasmModule.codes[0]!.instrs.any fun i =>
+    match i with | .returnCallIndirect _ _ => true | _ => false
+  r.check "PR22-Bug3: ELASTIC_STACK_ONLY (ignoreIndirect=false) preserves return_call_indirect tail call" onlyPreservesTail
+  r.check "PR22-Bug3: ELASTIC_STACK_ONLY (ignoreIndirect=false) passes wasm-validate --enable-tail-call --enable-multi-memory"
+    (← validateWasmBytesWith (Wasm.encodeModule resOnlyDef.wasmModule) #["--enable-tail-call", "--enable-multi-memory"])
+  let tmpOnly ← IO.FS.createTempDir
+  try
+    let pOnly := tmpOnly / "only_ind.wasm"
+    IO.FS.writeBinFile pOnly (Wasm.encodeModule resOnlyDef.wasmModule)
+    let out ← IO.Process.output {
+      cmd := "node"
+      args := #["--stack-size=384", "-e", s!"const fs=require('fs');const m=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync('{pOnly}')));console.log(m.exports.rec(50)+','+m.exports.rec(150));"]
+    }
+    -- rec(50): entryDepth=0 -> return_call_indirect cb(49) -> 49 + 10 = 59
+    -- rec(150): 100 direct frames -> rec(50) (entryDepth>0) -> return_call depthIsoIndirect(cb)(49) -> 59 + 100 = 159
+    r.checkEq "PR22-Bug3: ELASTIC_STACK_ONLY return_call_indirect works for entryDepth==0 & entryDepth>0 under 384 KiB"
+      (strTrim out.stdout) "59,159"
+  finally
+    removeRecursive tmpOnly
+
 def main : IO UInt32 := do
   let r : TestRunner := { passed := ← IO.mkRef 0, failed := ← IO.mkRef 0 }
   testEncodings r
