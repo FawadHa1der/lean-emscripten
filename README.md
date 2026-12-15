@@ -8,7 +8,8 @@ A complete, production drop-in **Pure Lean 4** replacement for the [Emscripten](
 - **Zero external Lean dependencies** (pure Lean 4 `v4.36.0` + `Std`)
 - **Zero `emsdk` runtime requirement** when bundled with `scripts/bundle-dist.sh` (`<prefix>/share/emscripten` auto-discovery + 23 POSIX and 23 Windows `.cmd` wrappers)
 - **Smaller than Binaryen `wasm-opt -O3` on Lean 4 itself**: builds the full `FawadHa1der/lean4@qed64-wasm64` wasm64 runtime to **`109.38 MB`** (`109,380,797` B) vs upstream Emscripten 7.0.3 + Binaryen `wasm-opt -O3` at `109.39 MB` (`109,391,274` B), passing **97 / 97 `GATE PASSED`** (including QED64's resident FileWorker probe)
-- **105 machine-checked formal proofs** across 6 proof modules ([`docs/FORMAL_VERIFICATION.md`](docs/FORMAL_VERIFICATION.md), [`docs/UPSTREAM_FINDINGS.md`](docs/UPSTREAM_FINDINGS.md) — zero `sorry`, zero warnings, standard kernel axioms only)
+- **Opt-in browser stack-safety & Tier-1 optimizations**: Local coloring (`-sWASM_LOCAL_COLORING=1`), tail-call promotion & SP hoisting (`-sWASM_TAIL_CALL=1 -sWASM_TAIL_CALL_HOIST_SP=1`), surgical & whole-module Pure-Wasm Pthread-Safe Elastic Linear Stack (`-sELASTIC_STACK=1`, `-sELASTIC_STACK_ONLY=...`), `-sERROR_ON_SIGNATURE_MISMATCH=1`, `-sWASM_NO_INLINE_FUNCS=...`, and `-sMIMALLOC_NEW_THROWS=1` ([`docs/STACK_OPTIMIZATION.md`](docs/STACK_OPTIMIZATION.md))
+- **186 machine-checked formal proofs** across 11 proof modules ([`docs/FORMAL_VERIFICATION.md`](docs/FORMAL_VERIFICATION.md), [`docs/UPSTREAM_FINDINGS.md`](docs/UPSTREAM_FINDINGS.md) — zero `sorry`, zero warnings, standard kernel axioms only)
 - **246 / 246 official upstream Emscripten 7.0.3 `test/core/` parity** (201 official `.out` golden matches + 45 live byte-for-byte differential checks against upstream Emscripten 7.0.3)
 
 ---
@@ -204,45 +205,46 @@ emcc --show-ports
 | **Pure Lean JS Compiler & Optimizer** | `Js/{Ast,Lexer,Parser,Printer,Manipulation,Eval,Preprocessor,ParseTools,Modules,Jsifier,Optimizer}`, `Html` | ES6+ JS lexer/parser/AST/evaluator executing 40/40 upstream `src/lib/*.js` libraries, `#if`/`#include`/`{{{ ... }}}` macro engine, full `parseTools` + wasm64 `SIZE_TYPE`/`LONG_TYPE`/`POINTER_TYPE`, `makeDynCall`, formal-param-preserving `__proxy`, Pure Lean JS AST optimizer & `--closure 1/2` with externs (~79.7% JS shrinkage), `MODULARIZE=1`/`instance`, HTML & `MINIMAL_RUNTIME=1` emitter |
 | **Compiler, Linker & Sysroot** | `Cache`, `SystemLibs`, `Ports`, `Compile`, `Building`, `Emscript`, `Link`, `Driver/Emcc` | All 39 system libraries (`WASMFS`, `WASM_WORKERS`, `libc-mt`, `mimalloc`, `libfetch`, `libGL`, ASan/UBSan, `libembind`), all **29 official + contrib Emscripten 7.0.3 port recipes**, 1,700+ `native_sigs.py` signatures parsed natively, `EMSCRIPTEN_KEEPALIVE` promotion, 10-phase link pipeline, self-contained CMake platform module, `EMPROFILE=1/2` |
 | **23 Companion CLI Tools** | `Tools/{Binutils,BuildWrappers,Embuilder,FilePackager,WasmSourceMap,EmSymbolizer,WebIdlBinder,Emrun,Profiler}`, `Main` | All 23 Emscripten CLI tools including `Std.Http.Server`-based `emrun` and real LLVM-probe `gen_struct_info` |
-| **Formal Proofs** | `Proofs`, `Proofs/{Encodings,WasmBinary,WasmPasses,ConfigAndPorts,JsAndCompiler,IssueFixes}` | **129 kernel-checked theorems** (zero `sorry`, zero warnings, standard axioms only — see [`docs/FORMAL_VERIFICATION.md`](docs/FORMAL_VERIFICATION.md) & [`docs/UPSTREAM_FINDINGS.md`](docs/UPSTREAM_FINDINGS.md)): 36 foundational codec/pass proofs + **93 direct-over-production theorems** covering `ByteArray` LEB128/VLQ/Base64, 44-opcode Wasm binary parser↔encoder round-trips & UTF-8 string framing, `packLocalDecls`/`remapInstrTypes`/`dedupTypes`/`stripOptSections`/`legalizeFuncType`/`rewriteImportModules`/`instrStackArity`/`trimZeroDataSegments`, `FeatureMatrix` 4-platform monotonicity, all 29 `Ports.allOfficialPorts` HTTPS/SHA-512/DAG-acyclicity, `SystemLibs` ABI mutual exclusion & 39-library manifest/`libc`–`libsockets` disjointness, global injectivity of `Js.shortIdent` & `Wasm.shortIdent`, 40-keyword `Js.jsReservedNames` completeness, `ResponseFile.escapeResponseChars` round-trip, and full regression-prevention specs for Issues #1–#7 (`defaultJsLibraryNames`/`calculateLibraries`, HTML shell fail-closed substitution, radix parsing & `umask` preservation, fail-closed JS AST passes, `wasm-ld` undef/demangle flags, `getCflags` `-disable-lsr`/`-fignore-exceptions`/non-PIC visibility, 3-tier locality bijection, structured-CFG inliner safety, asset version checks, and `Wasm2Js` `local.tee` non-aliasing) |
+| **Formal Proofs** | `Proofs`, `Proofs/{Encodings,WasmBinary,WasmPasses,LocalColoring,TailCallOpt,ElasticStack,Tier1Generic,ConfigAndPorts,JsAndCompiler,IssueFixes}` | **186 kernel-checked public theorems** across 11 modules (zero `sorry`, zero warnings, standard axioms only — see [`docs/FORMAL_VERIFICATION.md`](docs/FORMAL_VERIFICATION.md), [`docs/STACK_OPTIMIZATION.md`](docs/STACK_OPTIMIZATION.md), & [`docs/UPSTREAM_FINDINGS.md`](docs/UPSTREAM_FINDINGS.md)): binary codecs & 44-opcode Wasm parser↔encoder round-trips, Wasm optimization & finalization passes, word-level `LocalColoring` soundness, `TailCallOpt` shadow-SP verification, `ElasticStack` structural/`mem0`-isolation/grow-plan/fail-closed `maxTargets` & glob-drift guards, `Tier1Generic` flags & stateful `-Wl,`/`-Xlinker` routing, `FeatureMatrix`/29-port DAG acyclicity, collision-free `shortIdent`/POSIX response escaping, and regression specs for Issues #1–#7 |
 
 ---
 
-## Lean 4 (`FawadHa1der/lean4@qed64-wasm64`) & `QED64` Equivalence
+## Real-World Workload Parity (`lean4` wasm64 & `QED64`)
 
-`lean-emscripten` builds the complete `FawadHa1der/lean4@qed64-wasm64` (Lean v4.36.0) wasm64 runtime directly from source (`MEMORY64=1`, `-pthread`, `-sPTHREAD_POOL_SIZE=24`, `-sPROXY_TO_PTHREAD=1`, `-sALLOW_MEMORY_GROWTH=1`, `-fwasm-exceptions -sWASM_LEGACY_EXCEPTIONS=1`, `--emit-symbol-map`, mimalloc, NODEFS) and passes the entire `lean4` + `QED64` release gate:
+As an end-to-end stress benchmark, `lean-emscripten` builds a 104+ MiB multi-threaded C++20/Wasm64 runtime (`FawadHa1der/lean4@qed64-wasm64`, Lean v4.36.0 — `MEMORY64=1`, `-pthread`, `-sPTHREAD_POOL_SIZE=24`, `-sPROXY_TO_PTHREAD=1`, `-sALLOW_MEMORY_GROWTH=1`, `-fwasm-exceptions -sWASM_LEGACY_EXCEPTIONS=1`, `--emit-symbol-map`, mimalloc, NODEFS) and passes the full release gate:
 
-| Check / Metric | `lean-emscripten` v1.0.0 (Pure Lean 4 + LLVM) | Upstream Emscripten 7.0.3 + Binaryen `wasm-opt -O3` | Delta |
+| Check / Metric | `lean-emscripten` (Pure Lean 4 + LLVM) | Upstream Emscripten 7.0.3 + Binaryen `wasm-opt -O3` | Delta |
 |---|---|---|---|
-| **`lean.wasm` total size** | **`109,380,797` B (109.38 MB)** | `109,391,274` B (109.39 MB) | **-10,477 B (smaller!)** |
-| **`lean.wasm` `code` section** | **`95,967,080` B** | `96,121,519` B | **-154,439 B (smaller!)** |
+| **`lean.wasm` total size** | **`109,380,797` B (109.38 MB)** (`109.21 MB` with Tier-1 flags) | `109,391,274` B (109.39 MB) | **-10,477 B (smaller!)** |
+| **`lean.wasm` `code` section** | **`95,967,080` B** (`95.83 MB` with Tier-1 flags) | `96,121,519` B | **-154,439 B (smaller!)** |
 | **`lean.wasm` `element` section** | **`486,760` B** | `486,406` B | +354 B |
-| **`lean.js` glue** | `154,566` B | `121,072` B | +33.5 KB (unminified glue) |
+| **`lean.js` glue** | `155,909` B | `121,072` B | Unminified glue |
 | **`lean.js.symbols`** | `20,144,283` B | `18,661,359` B | Full symbol map |
-| **Full link wall-clock time** | **4m 05s** (single-threaded Pure Lean) | ~10m+ (Binaryen `-O3` + system libs) | — |
-| **Node 24 V8 `WebAssembly.validate`** | **`true` (431 ms)** | `true` | Exact parity |
+| **Node 24 V8 `WebAssembly.validate`** | **`true` (~489 ms)** | `true` | Exact parity |
 | **`check-link.py` + `runtime-contract.mjs`** | **PASS** (0 undefined, 0 stubs, all 18 `lean_apply_*` distinct) | PASS | Exact parity |
-| **Full `gate.mjs` + `QED64` `resident-probe.mjs`** | **97 / 97 `ok`, 0 `FAIL`, `GATE PASSED`** (block 7: 69 s, `init.snap` load 375 ms, resident 7,161 ms) | PASS | Exact parity |
+| **Full release gate + resident FileWorker** | **`GATE PASSED`** (`init.snap` bit-exact across baseline, Tier-1, & Elastic Stack) | PASS | Exact parity |
+
+For browser stack-budget and surgical Elastic Linear Stack benchmarks on this workload, see [`docs/STACK_OPTIMIZATION.md`](docs/STACK_OPTIMIZATION.md).
 
 ---
 
 ## Verification
 
-### 1. Formal Proofs (105 / 105 theorems, zero `sorry`, zero warnings, standard axioms only)
+### 1. Formal Proofs (186 / 186 theorems, zero `sorry`, zero warnings, standard axioms only)
 
 ```bash
 lake build
 ```
 
-All 6 proof modules are imported directly by [`LeanEmscripten.lean`](LeanEmscripten.lean), so every `lake build` kernel-checks all 105 theorems automatically. See [`docs/FORMAL_VERIFICATION.md`](docs/FORMAL_VERIFICATION.md) for the complete theorem catalog, `#print axioms` audit command, and architectural pushback on proofs vs tests, and [`docs/UPSTREAM_FINDINGS.md`](docs/UPSTREAM_FINDINGS.md) for the 7 upstream Emscripten 7.0.3 bugs uncovered during formalization.
+All 11 proof modules are imported directly by [`LeanEmscripten.lean`](LeanEmscripten.lean), so every `lake build` kernel-checks all 186 public theorems automatically. See [`docs/FORMAL_VERIFICATION.md`](docs/FORMAL_VERIFICATION.md) for the complete theorem catalog, `#print axioms` audit command, and architectural pushback on proofs vs tests, and [`docs/UPSTREAM_FINDINGS.md`](docs/UPSTREAM_FINDINGS.md) for the 7 upstream Emscripten 7.0.3 bugs uncovered during formalization.
 
-### 2. Unit Test Suite (409 / 409 passed, 0 failed)
+### 2. Unit Test Suite (588 / 588 passed, 0 failed)
 
 ```bash
 lake build lean-emscripten-test && lake exe lean-emscripten-test
 ```
 
-### 3. Exhaustive E2E & Strict LLVM-Only Isolation Suite (211 / 211 passed, 0 failed)
+### 3. Exhaustive E2E & Strict LLVM-Only Isolation Suite (235 / 235 passed, 0 failed)
 
 ```bash
 bash scripts/verify_e2e.sh
@@ -250,7 +252,14 @@ bash scripts/verify_e2e.sh
 
 Verifies all 11 areas end-to-end: differential C/C++ stdout parity across `-O0..-Oz`, static archives, C++ exceptions & `setjmp`/`longjmp`, JS interop, output formats (`.mjs`, `MODULARIZE`, `.html`, `MINIMAL_RUNTIME`, `STANDALONE_WASM`, `SINGLE_FILE`), memory/ABI modes (`MEMORY64=1/2`, `WASM_BIGINT=0`, `EVAL_CTORS`, `SAFE_HEAP`), `file_packager` (`--lz4`), dynamic linking (`MAIN_MODULE`+`SIDE_MODULE`), `ASYNCIFY`/`JSPI`, `Wasm2Js` (with SIMD128/EH/memory64), live `pthreads` & `WASM_WORKERS`, Embind + `--emit-tsd`, SIMD, ASan/UBSan, all 23 companion CLI tools, **32 / 32 strict `env -i` LLVM-only isolation checks**, all 29 port recipes, `--closure 1/2`, and standalone zero-`emsdk` distribution bundling.
 
-### 4. Official Upstream Emscripten 7.0.3 `test/core/` Parity Suite (246 / 246 passed, 0 failed)
+### 4. Elastic Linear Stack, Local Coloring, Tail-Call & Generic Tier-1 E2E Suites (46 / 46 passed)
+
+```bash
+bash scripts/verify_elastic_stack.sh   # 32 / 32 (Wasm32/64, pthreads, Legacy & Exnref EH, surgical ELASTIC_STACK_ONLY + glob-drift guard)
+bash scripts/verify_tier1_generic.sh   # 14 / 14 (ERROR_ON_SIGNATURE_MISMATCH, WASM_NO_INLINE_FUNCS, Elastic intrinsics, MIMALLOC_NEW_THROWS)
+```
+
+### 5. Official Upstream Emscripten 7.0.3 `test/core/` Parity Suite (246 / 246 passed, 0 failed)
 
 ```bash
 bash scripts/verify_upstream_core.sh
