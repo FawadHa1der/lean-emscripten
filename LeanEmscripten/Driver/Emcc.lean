@@ -19,6 +19,16 @@ import LeanEmscripten.Tools.Profiler
 
 namespace LeanEmscripten.Driver
 
+/-- GNU `ld` archive-grouping flags unsupported by LLVM `wasm-ld` (which searches archives iteratively by default). -/
+def isIgnoredWasmLdFlag (flag : String) : Bool :=
+  flag == "--start-group" || flag == "--end-group" || flag == "-(" || flag == "-)"
+
+/-- Positional `wasm-ld` flags whose position relative to input objects/archives is semantically significant. -/
+def isPositionalWasmLdFlag (flag : String) : Bool :=
+  flag == "--whole-archive" || flag == "--no-whole-archive" ||
+  flag == "-Bstatic" || flag == "-Bdynamic" ||
+  flag == "-dn" || flag == "-dy" || flag == "-call_shared" || flag == "-non_shared"
+
 /-- Print `--version` output matching Emscripten 7.0.3 format. -/
 private def printVersion (toolName : String) : IO Unit := do
   IO.println s!"{toolName} (Lean 4 Emscripten toolchain) {emscriptenVersion} (lean-emscripten)"
@@ -164,10 +174,19 @@ def runEmcc (cfg0 : Config) (rawArgs : Array String) (isCxx : Bool := false) : I
     else if a.startsWith "-Wl," then
       let parts := (strDrop a 4).splitOn ","
       for p in parts do
-        if !p.isEmpty then extraLinkerFlags := extraLinkerFlags.push p
+        if !p.isEmpty && !isIgnoredWasmLdFlag p then
+          if isPositionalWasmLdFlag p then
+            linkerInputs := linkerInputs.push p
+          else
+            extraLinkerFlags := extraLinkerFlags.push p
       i := i + 1
     else if a == "-Xlinker" && i + 1 < remainingArgs.size then
-      extraLinkerFlags := extraLinkerFlags.push remainingArgs[i + 1]!
+      let p := remainingArgs[i + 1]!
+      if !p.isEmpty && !isIgnoredWasmLdFlag p then
+        if isPositionalWasmLdFlag p then
+          linkerInputs := linkerInputs.push p
+        else
+          extraLinkerFlags := extraLinkerFlags.push p
       i := i + 2
     else if a == "-L" && i + 1 < remainingArgs.size then
       linkerInputs := linkerInputs.push ("-L" ++ remainingArgs[i + 1]!)

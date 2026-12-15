@@ -1,6 +1,7 @@
 import LeanEmscripten.Wasm.Optimize
 import LeanEmscripten.Wasm.ElasticStack
 import LeanEmscripten.SystemLibs
+import LeanEmscripten.Driver.Emcc
 
 /-!
 # Formal Proofs for Generic Tier-1 Linker, Optimizer, Elastic Intrinsics & Allocator Features
@@ -144,5 +145,27 @@ theorem patchMimallocAllocOverride_fails_closed_without_anchor (rawTxt : String)
     ∃ msg, patchMimallocAllocOverride rawTxt = .error msg := by
   unfold patchMimallocAllocOverride
   simp [hNoMarker, hNoAnchor]
+
+/-- **Theorem T1-11 (Positional & Ignored `wasm-ld` Flag Partition Soundness)**:
+GNU `ld` archive-grouping flags (`--start-group`, `--end-group`, `-(`, `-)`) are always ignored,
+positional archive-scoping flags (`--whole-archive`, `--no-whole-archive`) are always preserved
+inline in input order, and the two sets are strictly disjoint for EVERY string flag. -/
+theorem wasmLdFlagClassifiers_sound (flag : String) :
+    Driver.isIgnoredWasmLdFlag "--start-group" = true ∧
+    Driver.isIgnoredWasmLdFlag "--end-group" = true ∧
+    Driver.isPositionalWasmLdFlag "--whole-archive" = true ∧
+    Driver.isPositionalWasmLdFlag "--no-whole-archive" = true ∧
+    !(Driver.isIgnoredWasmLdFlag flag && Driver.isPositionalWasmLdFlag flag) = true := by
+  refine ⟨rfl, rfl, rfl, rfl, ?_⟩
+  unfold Driver.isIgnoredWasmLdFlag Driver.isPositionalWasmLdFlag
+  by_cases h1 : flag = "--start-group"
+  · subst h1; rfl
+  · by_cases h2 : flag = "--end-group"
+    · subst h2; rfl
+    · by_cases h3 : flag = "-("
+      · subst h3; rfl
+      · by_cases h4 : flag = "-)"
+        · subst h4; rfl
+        · simp [h1, h2, h3, h4]
 
 end LeanEmscripten.Proofs

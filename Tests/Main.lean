@@ -2317,6 +2317,319 @@ def testTier1GenericFeatures (r : TestRunner) : IO Unit := do
   r.check "Settings: -sMIMALLOC_NEW_THROWS=1" (parsed.settings.getBool "MIMALLOC_NEW_THROWS")
   r.check "Settings: -sELASTIC_STACK_INTRINSICS=1" (parsed.settings.getBool "ELASTIC_STACK_INTRINSICS")
 
+def testElasticScalingAndParityFixes (r : TestRunner) : IO Unit := do
+  -- 1. Fix 1a: Per-signature call_indirect depth isolation + zero elements table bloat + re-entrancy pruning + Node spill/EH
+  -- Func 0: rec(n):
+  --   if n == 0 return 0
+  --   if n == -1 throw 0
+  --   if n == 5000: return pure_leaf(rec(n - 1) + call_indirect(3000, idx=0))  -- mid-spill re-entry into rec(3000) via uninstrumented cb!
+  --   if n == -2:   return call_indirect(-1, idx=0)                             -- throws through depthIsoIndirect!
+  --   return pure_leaf(rec(n - 1))
+  -- Func 1: cb(n): return rec(n)   (table slot 0; uninstrumented, re-enters rec!)
+  -- Func 2: leaf_tbl1(x): x + 1    (table slot 1; non-reentrant, must NOT be wrapped!)
+  -- Func 3: leaf_tbl2(x): x + 2    (table slot 2; non-reentrant, must NOT be wrapped!)
+  -- Func 4: pure_leaf(x): x + 1    (direct pure callee of rec; must NOT be wrapped!)
+  -- Func 5: catch_test(n): try { rec(n) } catch 0 { 777 } end
+  let isoMod : Wasm.WasmModule := {
+    types := #[
+      { params := #[.i32], results := #[.i32] }, -- type 0: (i32) -> (i32)
+      { params := #[], results := #[] }         -- type 1: () -> () (tag)
+    ]
+    funcTypes := #[0, 0, 0, 0, 0, 0]
+    tables := #[{ elemType := .funcref, limits := { flags := 0, initial := 3 } }]
+    memories := #[{ flags := 0, initial := 1 }]
+    tags := #[{ attr := 0, typeIdx := 1 }]
+    elements := #[.activeFuncs #[.i32Const 0, .simple 0x0b] #[1, 2, 3]]
+    exports := #[
+      { name := "rec", kind := .func, index := 0 },
+      { name := "catch_test", kind := .func, index := 5 }
+    ]
+    codes := #[
+      -- func 0: rec(n)
+      { locals := #[], instrs := #[
+          .localGet 0, .i32Const 0, .simple 0x46, .«if» .empty,
+            .i32Const 0, .simple 0x0f,
+          .simple 0x0b,
+          .localGet 0, .i32Const (-1), .simple 0x46, .«if» .empty,
+            .throw 0,
+          .simple 0x0b,
+          .localGet 0, .i32Const (-2), .simple 0x46, .«if» .empty,
+            .i32Const (-1), .i32Const 0, .callIndirect 0 0, .simple 0x0f,
+          .simple 0x0b,
+          .localGet 0, .i32Const 5000, .simple 0x46, .«if» .empty,
+            .localGet 0, .i32Const 1, .simple 0x6b, .call 0,
+            .i32Const 3000, .i32Const 0, .callIndirect 0 0,
+            .simple 0x6a, .call 4, .simple 0x0f,
+          .simple 0x0b,
+          .localGet 0, .i32Const 1, .simple 0x6b,
+          .call 0,
+          .call 4,
+          .simple 0x0b
+        ] },
+      -- func 1: cb(n) -> rec(n)
+      { locals := #[], instrs := #[.localGet 0, .call 0, .simple 0x0b] },
+      -- func 2: leaf_tbl1(x) -> x + 1
+      { locals := #[], instrs := #[.localGet 0, .i32Const 1, .simple 0x6a, .simple 0x0b] },
+      -- func 3: leaf_tbl2(x) -> x + 2
+      { locals := #[], instrs := #[.localGet 0, .i32Const 2, .simple 0x6a, .simple 0x0b] },
+      -- func 4: pure_leaf(x) -> x + 1
+      { locals := #[], instrs := #[.localGet 0, .i32Const 1, .simple 0x6a, .simple 0x0b] },
+      -- func 5: catch_test(n) -> try { rec(n) } catch 0 { 777 } end
+      { locals := #[], instrs := #[
+          .tryLegacy (.valType .i32),
+            .localGet 0, .call 0,
+          .catchLegacy 0,
+            .i32Const 777,
+          .simple 0x0b, .simple 0x0b
+        ] }
+    ]
+  }
+  -- With `onlyList := #["rec"]` (forces root-table-wrap / per-signature call_indirect isolation without touching elements!)
+  let isoRes := Wasm.applyElasticStackPass isoMod {
+    segmentDepth := 4, slabBytes := 65536, maxBytes := 8388608,
+    onlyList := #["rec"], ignoreIndirect := true, useLegacyExceptions := some true
+  }
+  r.check "Fix1 (PerSigIndirect): validated cleanly" (isoRes.validated && isoRes.error?.isNone)
+  let elemsUnchanged := match isoRes.wasmModule.elements.toList with
+    | [.activeFuncs _ fids] => fids == #[1, 2, 3]
+    | _ => false
+  r.check "Fix1 (PerSigIndirect): elements table is 100% untouched (zero per-callee table bloat)" elemsUnchanged
+  r.checkEq "Fix1 (PerSigIndirect): emits exactly 1 per-signature indirect wrapper" isoRes.depthIsoIndirectCount 1
+  r.checkEq "Fix1 (PerSigIndirect): pure_leaf pruned (0 direct depth-iso wrappers)" isoRes.depthIsoDirectCount 0
+  r.check "Fix1 (PerSigIndirect): passes wasm-validate --enable-multi-memory --enable-exceptions"
+    (← validateWasmBytesWith (Wasm.encodeModule isoRes.wasmModule) #["--enable-multi-memory", "--enable-exceptions"])
+  let tmpIso ← IO.FS.createTempDir
+  try
+    let pIso := tmpIso / "iso.wasm"
+    IO.FS.writeBinFile pIso (Wasm.encodeModule isoRes.wasmModule)
+    let out ← IO.Process.output {
+      cmd := "node"
+      args := #["--stack-size=384", "-e", s!"const fs=require('fs');const m=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync('{pIso}')));const a=m.exports.rec(10000);const b=m.exports.catch_test(-2);const c=m.exports.rec(100);console.log(a+','+b+','+c);"]
+    }
+    r.checkEq "Fix1 (PerSigIndirect): survives mid-spill re-entrant call_indirect(3000) + Legacy EH throw under 384 KiB"
+      (strTrim out.stdout) "13000,777,100"
+  finally
+    removeRecursive tmpIso
+
+  -- 2. Fix 1b: Multi-value `(i32, i32)` per-signature `call_indirect` depth isolation
+  let mvMod : Wasm.WasmModule := {
+    types := #[
+      { params := #[.i32], results := #[.i32, .i32] },
+      { params := #[], results := #[.i32, .i32] }
+    ]
+    funcTypes := #[0, 0]
+    tables := #[{ elemType := .funcref, limits := { flags := 0, initial := 1 } }]
+    memories := #[{ flags := 0, initial := 1 }]
+    elements := #[.activeFuncs #[.i32Const 0, .simple 0x0b] #[1]]
+    exports := #[{ name := "mv_rec", kind := .func, index := 0 }]
+    codes := #[
+      -- func 0: mv_rec(n): if n <= 0 return (0, 0) else call_indirect(n - 1, idx=0)
+      { locals := #[], instrs := #[
+          .localGet 0, .i32Const 0, .simple 0x4c, .«if» (.typeIdx 1),
+            .i32Const 0, .i32Const 0,
+          .simple 0x05,
+            .localGet 0, .i32Const 1, .simple 0x6b, .i32Const 0, .callIndirect 0 0,
+          .simple 0x0b, .simple 0x0b
+        ] },
+      -- func 1: mv_cb(n): let (a, b) = mv_rec(n); return (a + 1, b + 2)
+      { locals := #[{ count := 2, valType := .i32 }], instrs := #[
+          .localGet 0, .call 0, .localSet 2, .localSet 1,
+          .localGet 1, .i32Const 1, .simple 0x6a,
+          .localGet 2, .i32Const 2, .simple 0x6a, .simple 0x0b
+        ] }
+    ]
+  }
+  let mvRes := Wasm.applyElasticStackPass mvMod {
+    segmentDepth := 4, slabBytes := 65536, maxBytes := 8388608,
+    onlyList := #["mv_rec"], ignoreIndirect := true
+  }
+  r.check "Fix1 (MultiValueIndirect): validated cleanly" (mvRes.validated && mvRes.error?.isNone)
+  r.check "Fix1 (MultiValueIndirect): passes wasm-validate --enable-multi-memory"
+    (← validateWasmBytesWith (Wasm.encodeModule mvRes.wasmModule) #["--enable-multi-memory"])
+  let tmpMv ← IO.FS.createTempDir
+  try
+    let pMv := tmpMv / "mv.wasm"
+    IO.FS.writeBinFile pMv (Wasm.encodeModule mvRes.wasmModule)
+    let out ← IO.Process.output {
+      cmd := "node"
+      args := #["-e", s!"const fs=require('fs');const m=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync('{pMv}')));console.log(m.exports.mv_rec(25).join(','));"]
+    }
+    r.checkEq "Fix1 (MultiValueIndirect): multi-value return matches (25, 50)" (strTrim out.stdout) "25,50"
+  finally
+    removeRecursive tmpMv
+
+  -- 3. Fix 1c: Sound re-entrancy pruning (`computeCanReenterTarget`)
+  -- func 0 = import; func 1 = target; func 2 = pure leaf; func 3 = calls import 0;
+  -- func 4 = calls indirect; func 5 = calls func 3 (transitively reaches import!)
+  let pruneMod : Wasm.WasmModule := {
+    types := #[{ params := #[.i32], results := #[.i32] }]
+    imports := #[{ module := "env", field := "imp", desc := .func 0 }]
+    funcTypes := #[0, 0, 0, 0, 0]
+    tables := #[{ elemType := .funcref, limits := { flags := 0, initial := 1 } }]
+    codes := #[
+      { locals := #[], instrs := #[.localGet 0, .call 1, .simple 0x0b] }, -- fid 1 (target)
+      { locals := #[], instrs := #[.localGet 0, .i32Const 1, .simple 0x6a, .simple 0x0b] }, -- fid 2 (pure leaf)
+      { locals := #[], instrs := #[.localGet 0, .call 0, .simple 0x0b] }, -- fid 3 (calls import)
+      { locals := #[], instrs := #[.localGet 0, .i32Const 0, .callIndirect 0 0, .simple 0x0b] }, -- fid 4 (call_indirect)
+      { locals := #[], instrs := #[.localGet 0, .call 3, .simple 0x0b] }  -- fid 5 (transitive -> import)
+    ]
+  }
+  let reenter := Wasm.computeCanReenterTarget pruneMod (Std.HashSet.emptyWithCapacity.insert 1)
+  r.check "Fix1 (ReentrancyPrune): pure leaf (fid 2) is NOT marked re-entrant" (!reenter[2]!)
+  r.check "Fix1 (ReentrancyPrune): import-calling helper (fid 3) IS marked re-entrant" reenter[3]!
+  r.check "Fix1 (ReentrancyPrune): indirect-calling helper (fid 4) IS marked re-entrant" reenter[4]!
+  r.check "Fix1 (ReentrancyPrune): transitive helper (fid 5 -> 3 -> import) IS marked re-entrant" reenter[5]!
+
+  -- 4. Fix 2: Virtual signature hubs detect indirect mutual recursion & ELASTIC_STACK_MAX_TARGETS fails closed
+  let hubMod : Wasm.WasmModule := {
+    types := #[{ params := #[.i32], results := #[.i32] }]
+    funcTypes := #[0, 0]
+    tables := #[{ elemType := .funcref, limits := { flags := 0, initial := 1 } }]
+    memories := #[{ flags := 0, initial := 1 }]
+    elements := #[.activeFuncs #[.i32Const 0, .simple 0x0b] #[1]]
+    exports := #[{ name := "a", kind := .func, index := 0 }]
+    codes := #[
+      -- func 0: calls table[0] (= func 1) indirectly
+      { locals := #[], instrs := #[.localGet 0, .i32Const 0, .callIndirect 0 0, .simple 0x0b] },
+      -- func 1: calls func 0 directly
+      { locals := #[], instrs := #[.localGet 0, .call 0, .simple 0x0b] }
+    ]
+  }
+  let hubTargets := Wasm.computeElasticTargetSet hubMod {}
+  r.check "Fix2 (VirtualHubs): detects indirect mutual cycle {0, 1}" (hubTargets.contains 0 && hubTargets.contains 1)
+  let capRes := Wasm.applyElasticStackPass hubMod { maxTargets := 1 }
+  r.check "Fix2 (MaxTargets): fails closed when target count exceeds maxTargets"
+    (!capRes.validated && capRes.error?.isSome)
+  r.check "Fix2 (MaxTargets): error message mentions ELASTIC_STACK_MAX_TARGETS"
+    (match capRes.error? with | some msg => strContainsSubstr msg "ELASTIC_STACK_MAX_TARGETS" | none => false)
+
+  -- 5. Fix 3: 64-bit word-level LocalColoring verifier across multiple UInt64 words (>64 locals)
+  -- Create a function with 130 i32 non-param locals: locals 0..129 used sequentially
+  -- All 130 locals have disjoint live ranges -> should collapse to <= 4 slots AND pass verifyLocalColoring!
+  let mut bigInstrs : Array Wasm.Instr := #[]
+  for i in [:130] do
+    bigInstrs := bigInstrs.push (.i32Const (Int.ofNat i))
+    bigInstrs := bigInstrs.push (.localSet i)
+    bigInstrs := bigInstrs.push (.localGet i)
+    bigInstrs := bigInstrs.push (.simple 0x1a) -- drop
+  bigInstrs := bigInstrs.push (.i32Const 0)
+  bigInstrs := bigInstrs.push (.simple 0x0b)
+  let bigBody : Wasm.FuncBody := { locals := #[{ count := 130, valType := .i32 }], instrs := bigInstrs }
+  let coloredBig := Wasm.colorFunctionLocals { params := #[], results := #[.i32] } bigBody
+  let coloredCount := coloredBig.locals.foldl (fun acc d => acc + d.count) 0
+  r.check "Fix3 (WordLevelColoring): 130 sequential locals across 3 UInt64 words shrink to <= 4 slots"
+    (coloredCount <= 4)
+  -- Now test that verifyLocalColoring rejects a cross-word interference bug (local 5 live across local 70 write)
+  let conflictInstrs : Array Wasm.Instr := #[
+    .i32Const 1, .localSet 5,
+    .i32Const 2, .localSet 70,
+    .localGet 5, .localGet 70, .simple 0x6a, .simple 0x0b
+  ]
+  let nL := 72
+  let badOk := match Wasm.buildWasmCfg conflictInstrs with
+    | some succs =>
+      match Wasm.computeBackwardLiveness conflictInstrs succs nL with
+      | some (lIn, lOut) =>
+        let badMap := (Array.ofFn (n := nL) fun i => i.val).set! 70 5 -- ILLEGAL: aliases local 70 (word 1) with live local 5 (word 0)!
+        Wasm.verifyLocalColoring 0 (Array.replicate nL .i32) (Array.replicate nL .i32)
+          conflictInstrs succs lIn lOut badMap
+      | none => true
+    | none => true
+  r.check "Fix3 (WordLevelColoring): rejects cross-word aliasing conflict (local 5 vs local 70)" (!badOk)
+
+  -- 6. Fix 4: Positional & ignored wasm-ld flag classifiers
+  r.check "Fix4 (WasmLdFlags): ignores --start-group/--end-group/-(/-)"
+    (Driver.isIgnoredWasmLdFlag "--start-group" && Driver.isIgnoredWasmLdFlag "--end-group" &&
+     Driver.isIgnoredWasmLdFlag "-(" && Driver.isIgnoredWasmLdFlag "-)")
+  r.check "Fix4 (WasmLdFlags): preserves --whole-archive/--no-whole-archive positionally"
+    (Driver.isPositionalWasmLdFlag "--whole-archive" && Driver.isPositionalWasmLdFlag "--no-whole-archive")
+  r.check "Fix4 (WasmLdFlags): ordinary flags are neither ignored nor positional"
+    (!Driver.isIgnoredWasmLdFlag "--allow-undefined" && !Driver.isPositionalWasmLdFlag "--allow-undefined")
+
+  -- 7. CLI flag parsing for ELASTIC_STACK_MAX_TARGETS
+  let cfg ← Config.load
+  let diag ← DiagnosticsState.init "emcc"
+  let sm ← SettingsManager.load cfg.emscriptenRoot
+  r.checkEq "Settings: ELASTIC_STACK_MAX_TARGETS defaults to 0" (sm.getNat "ELASTIC_STACK_MAX_TARGETS") 0
+  let parsedMax ← parseArguments cfg diag {} sm #["-sELASTIC_STACK_MAX_TARGETS=50000", "test.c"]
+  r.checkEq "Settings: -sELASTIC_STACK_MAX_TARGETS=50000 parsed"
+    (parsedMax.settings.getNat "ELASTIC_STACK_MAX_TARGETS") 50000
+
+  -- 8. Shared $__elastic_rethrow_pending helper + true tail-call preservation (`return_call` to non-target)
+  -- func 0: rec(n): if n == 0 return_call leaf_id(0); if n == -1 throw 0;
+  --                 if n == 5000 return_call cb(3000) (tail call to re-entrant non-target!);
+  --                 return rec(n - 1) + 1
+  -- func 1: leaf_id(x): x (pruned pure leaf)
+  -- func 2: cb(n): rec(n) + 10 (re-entrant non-target helper!)
+  -- func 3: catch_wrap(n): try { rec(n) } catch 0 { 999 } end
+  let tcMod : Wasm.WasmModule := {
+    types := #[
+      { params := #[.i32], results := #[.i32] },
+      { params := #[], results := #[] }
+    ]
+    funcTypes := #[0, 0, 0, 0]
+    memories := #[{ flags := 0, initial := 1 }]
+    tags := #[{ attr := 0, typeIdx := 1 }]
+    exports := #[
+      { name := "rec", kind := .func, index := 0 },
+      { name := "catch_wrap", kind := .func, index := 3 }
+    ]
+    codes := #[
+      { locals := #[], instrs := #[
+          .localGet 0, .i32Const 0, .simple 0x46, .«if» .empty,
+            .i32Const 0, .returnCall 1,
+          .simple 0x0b,
+          .localGet 0, .i32Const (-1), .simple 0x46, .«if» .empty,
+            .throw 0,
+          .simple 0x0b,
+          .localGet 0, .i32Const (-2), .simple 0x46, .«if» .empty,
+            .i32Const (-1), .returnCall 2,
+          .simple 0x0b,
+          .localGet 0, .i32Const 5000, .simple 0x46, .«if» .empty,
+            .i32Const 3000, .returnCall 2,
+          .simple 0x0b,
+          .localGet 0, .i32Const 1, .simple 0x6b, .call 0, .i32Const 1, .simple 0x6a, .simple 0x0b
+        ] },
+      { locals := #[], instrs := #[.localGet 0, .simple 0x0b] },
+      { locals := #[], instrs := #[.localGet 0, .call 0, .i32Const 10, .simple 0x6a, .simple 0x0b] },
+      { locals := #[], instrs := #[
+          .tryLegacy (.valType .i32), .localGet 0, .call 0,
+          .catchLegacy 0, .i32Const 999,
+          .simple 0x0b, .simple 0x0b
+        ] }
+    ]
+  }
+  let tcRes := Wasm.applyElasticStackPass tcMod {
+    segmentDepth := 4, slabBytes := 65536, maxBytes := 8388608,
+    onlyList := #["rec"], ignoreIndirect := true, useLegacyExceptions := some true
+  }
+  r.check "Fix1 (TailCall+RethrowHelper): validated cleanly" (tcRes.validated && tcRes.error?.isNone)
+  let recHasReturnCall := tcRes.wasmModule.codes[0]!.instrs.any fun i =>
+    match i with | .returnCall _ => true | _ => false
+  r.check "Fix1 (TailCall+RethrowHelper): instrumented rec preserves true return_call to non-targets" recHasReturnCall
+  let recThrowCount := tcRes.wasmModule.codes[0]!.instrs.foldl (init := 0) fun acc i =>
+    match i with | .throw _ => acc + 1 | _ => acc
+  r.checkEq "Fix1 (TailCall+RethrowHelper): zero duplicated throw ops in instrumented rec (uses shared rethrowPendingFn)"
+    recThrowCount 1
+  r.check "Fix1 (TailCall+RethrowHelper): passes wasm-validate --enable-tail-call --enable-multi-memory --enable-exceptions"
+    (← validateWasmBytesWith (Wasm.encodeModule tcRes.wasmModule) #["--enable-tail-call", "--enable-multi-memory", "--enable-exceptions"])
+  let tmpTc ← IO.FS.createTempDir
+  try
+    let pTc := tmpTc / "tc.wasm"
+    IO.FS.writeBinFile pTc (Wasm.encodeModule tcRes.wasmModule)
+    let out ← IO.Process.output {
+      cmd := "node"
+      args := #["--stack-size=384", "-e", s!"const fs=require('fs');const m=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync('{pTc}')));const a=m.exports.rec(5000);const b=m.exports.rec(6000);const c=m.exports.catch_wrap(-2);const d=m.exports.rec(100);console.log(a+','+b+','+c+','+d);"]
+    }
+    -- rec(5000): entryDepth=0 -> tail-calls cb(3000) -> 3000+10 = 3010
+    -- rec(6000): 1000 frames down to rec(5000) (entryDepth>0) -> tail-calls depthIsoWrap(cb)(3000) -> 3010 + 1000 = 4010
+    -- catch_wrap(-2): throws across tail-called cb -> 999
+    -- rec(100): 100
+    r.checkEq "Fix1 (TailCall+RethrowHelper): entryDepth==0 & entryDepth>0 non-target return_call + EH throw work under 384 KiB"
+      (strTrim out.stdout) "3010,4010,999,100"
+  finally
+    removeRecursive tmpTc
+
 def main : IO UInt32 := do
   let r : TestRunner := { passed := ← IO.mkRef 0, failed := ← IO.mkRef 0 }
   testEncodings r
@@ -2331,6 +2644,7 @@ def main : IO UInt32 := do
   testIssues1To7Regression r
   testLocalColoringTailCallAndElasticStack r
   testTier1GenericFeatures r
+  testElasticScalingAndParityFixes r
   let p ← r.passed.get
   let f ← r.failed.get
   IO.println s!"LeanEmscripten tests: {p} passed, {f} failed"
