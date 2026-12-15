@@ -217,7 +217,9 @@ def buildWasmLdFlags (cfg : Config) (cache : Cache) (s : SettingsManager) (opts 
         let (fl', ex') := addExport ptSym false flags exported
         flags := fl'; exported := ex'
     if s.getBool "WASM_EXCEPTIONS" then
-      for ehSym in #["__cpp_exception", "__c_longjmp"] do
+      if !s.getBool "STANDALONE_WASM" then
+        flags := flags.push "-u__trap"
+      for ehSym in #["__cpp_exception", "__c_longjmp", "__trap"] do
         let (fl', ex') := addExport ehSym false flags exported
         flags := fl'; exported := ex'
     else if s.getInt "DISABLE_EXCEPTION_CATCHING" != 1 then

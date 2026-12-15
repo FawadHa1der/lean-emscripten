@@ -794,12 +794,14 @@ Inspect a linked `WasmModule` (`name` custom section, exports, and imports) for 
 def findSignatureMismatchStubs (m : WasmModule) : Array String := Id.run do
   let ns := parseNameSection m
   let sortedFuncs := ns.funcNames.toList.toArray.qsort (fun a b => a.1 < b.1)
-  let mut candidates : List String := sortedFuncs.toList.map (·.2)
+  let mut candidates : Array String := Array.mkEmpty (sortedFuncs.size + m.exports.size + m.imports.size)
+  for (_, nm) in sortedFuncs do
+    candidates := candidates.push nm
   for ex in m.exports do
-    candidates := candidates ++ [ex.name]
+    candidates := candidates.push ex.name
   for imp in m.imports do
-    candidates := candidates ++ [imp.field]
-  let matched := filterSignatureMismatchNames candidates
+    candidates := candidates.push imp.field
+  let matched := filterSignatureMismatchNames candidates.toList
   let mut seen : Std.HashSet String := {}
   let mut out : Array String := #[]
   for s in matched do
@@ -2015,7 +2017,7 @@ private def optimizeWasmModuleAux (m : WasmModule) (opts : WasmOptOptions)
         elasticErr? := some "ELASTIC_STACK=1 translation validation failed"
       else
         mod := esRes.wasmModule
-        elasticStats? := some s!"elastic-stack: instrumented {esRes.instrumentedCount}/{esRes.totalFuncs} functions (spillMemIdx={esRes.spillMemIdx}, validated={esRes.validated})"
+        elasticStats? := some s!"elastic-stack: instrumented {esRes.instrumentedCount}/{esRes.totalFuncs} functions (spillMemIdx={esRes.spillMemIdx}, depthIsoDirect={esRes.depthIsoDirectCount}, depthIsoIndirect={esRes.depthIsoIndirectCount}, validated={esRes.validated})"
 
   if opts.zeroFilledMemory then
     mod := trimZeroDataSegments mod
