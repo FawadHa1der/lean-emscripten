@@ -127,6 +127,14 @@ unsupported legacy EH tags) or translation-validation failure.
 -/
 def applyElasticStackPass (m : WasmModule) (cfg : ElasticStackConfig := {}) : ElasticStackResult := Id.run do
   let segDepth := max 1 cfg.segmentDepth
+  let unmatchedOnly := findUnmatchedElasticOnlyPatterns m cfg
+  if !unmatchedOnly.isEmpty then
+    let patList := ", ".intercalate unmatchedOnly.toList
+    return {
+      wasmModule := m, instrumentedCount := 0, totalFuncs := m.codes.size,
+      targetSet := {}, spillMemIdx := 0, validated := false,
+      error? := some s!"ELASTIC_STACK=1: ELASTIC_STACK_ONLY pattern(s) matched 0 eligible functions: {patList} (check symbol/glob names; wasm-ld emits demangled C++ names unless --no-demangle is passed)"
+    }
   let initTargets := computeElasticTargetSet m cfg
   let cfgEffectiveMaxBytes := effectiveElasticMaxBytes cfg
   if initTargets.isEmpty then

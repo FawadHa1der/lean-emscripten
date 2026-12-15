@@ -49,16 +49,18 @@ theorem allStorableTypes_append (a b : Array ValType) :
   simp
 
 /-- **Theorem ES-2 (Production `Wasm.applyElasticStackPass` Exact Identity When Target Set Is Empty)**:
-Whenever `computeElasticTargetSet m cfg` is empty and `m` has no `__lean_emscripten_elastic_stack_limit`
-intrinsic to rewrite, `applyElasticStackPass` leaves the entire `WasmModule` untouched. -/
+In auto-SCC mode (`cfg.onlyList.isEmpty = true`), whenever `computeElasticTargetSet m cfg` is empty
+and `m` has no `__lean_emscripten_elastic_stack_limit` intrinsic to rewrite, `applyElasticStackPass`
+leaves the entire `WasmModule` untouched. -/
 theorem applyElasticStackPass_noop_of_empty_targets (m : WasmModule) (cfg : ElasticStackConfig)
+    (hNoOnly : cfg.onlyList.isEmpty = true)
     (hEmpty : (computeElasticTargetSet m cfg).isEmpty = true)
     (hNoIntr : hasElasticLimitIntrinsic m = false) :
     (applyElasticStackPass m cfg).wasmModule = m ∧
     (applyElasticStackPass m cfg).instrumentedCount = 0 ∧
     (applyElasticStackPass m cfg).validated = true := by
   unfold applyElasticStackPass
-  simp [hEmpty, rewriteAcyclicElasticLimitIntrinsics, hNoIntr]
+  simp [findUnmatchedElasticOnlyPatterns, hNoOnly, hEmpty, rewriteAcyclicElasticLimitIntrinsics, hNoIntr]
 
 -- ============================================================================
 -- Section 2: Arbitrary K-Segment Unwind/Rewind LIFO Bijection
@@ -808,7 +810,7 @@ theorem applyElasticStackPass_maxTargets_failClosed (m : WasmModule) (cfg : Elas
     let res := applyElasticStackPass m cfg
     res.wasmModule = m ∧ res.instrumentedCount = 0 ∧ res.validated = false ∧ res.error?.isSome = true := by
   unfold applyElasticStackPass
-  simp [hNonEmpty, hPos, hExceed]
+  cases hU : (findUnmatchedElasticOnlyPatterns m cfg).isEmpty <;> simp [hU, hNonEmpty, hPos, hExceed]
 
 /-- Abstract directed path relation (`u →* v`) over an arbitrary binary edge predicate `E`. -/
 inductive DirPath {α : Type} (E : α → α → Prop) : α → α → Prop where
@@ -930,5 +932,26 @@ theorem emitElasticTailCall_restores_depth (ctx : ElasticEmitCtx)
   | _ =>
     simp only [Array.append_assoc]
     exact ⟨_, rfl⟩
+
+/-- **Theorem ES-11 (Direct Production `findUnmatchedElasticOnlyPatterns` Zero False Positives in Auto-SCC Mode)**:
+Whenever `cfg.onlyList.isEmpty = true`, `findUnmatchedElasticOnlyPatterns m cfg` is unconditionally
+empty (`#[]`), so auto-SCC mode never triggers an unmatched-pattern error. -/
+theorem findUnmatchedElasticOnlyPatterns_empty_of_onlyList_empty (m : WasmModule) (cfg : ElasticStackConfig)
+    (hEmpty : cfg.onlyList.isEmpty = true) :
+    findUnmatchedElasticOnlyPatterns m cfg = #[] := by
+  unfold findUnmatchedElasticOnlyPatterns
+  simp [hEmpty]
+
+/-- **Theorem ES-12 (Direct Production `-sELASTIC_STACK_ONLY` Glob-Drift Fail-Closed Guarantee)**:
+Whenever any explicit pattern in `cfg.onlyList` matches 0 eligible functions in `m`
+(`(findUnmatchedElasticOnlyPatterns m cfg).isEmpty = false`), `applyElasticStackPass m cfg`
+ALWAYS fails closed immediately with `wasmModule = m`, `instrumentedCount = 0`, `validated = false`,
+and an explicit diagnostic (`error?.isSome = true`) — preventing silent symbol/namespace drift. -/
+theorem applyElasticStackPass_onlyList_unmatched_failClosed (m : WasmModule) (cfg : ElasticStackConfig)
+    (hUnmatched : (findUnmatchedElasticOnlyPatterns m cfg).isEmpty = false) :
+    let res := applyElasticStackPass m cfg
+    res.wasmModule = m ∧ res.instrumentedCount = 0 ∧ res.validated = false ∧ res.error?.isSome = true := by
+  unfold applyElasticStackPass
+  simp [hUnmatched]
 
 end LeanEmscripten.Proofs

@@ -2705,6 +2705,22 @@ def testElasticScalingAndParityFixes (r : TestRunner) : IO Unit := do
   finally
     removeRecursive tmpOnly
 
+  -- 11. Fail-closed glob-drift guardrails for `-sELASTIC_STACK_ONLY=...`
+  let resOnlyUnmatched := Wasm.applyElasticStackPass onlyIndMod { segmentDepth := 4, onlyList := #["missing_fn_*"] }
+  r.check "ELASTIC_STACK_ONLY: completely unmatched pattern fails closed with error naming pattern"
+    (!resOnlyUnmatched.validated && resOnlyUnmatched.instrumentedCount == 0 &&
+     (resOnlyUnmatched.error?.map (fun e => strContainsSubstr e "missing_fn_*")).getD false)
+  let resOnlyPartial := Wasm.applyElasticStackPass onlyIndMod { segmentDepth := 4, onlyList := #["rec", "renamed_ns::*"] }
+  r.check "ELASTIC_STACK_ONLY: partial glob drift (1 matched + 1 unmatched) fails closed naming only unmatched pattern"
+    (!resOnlyPartial.validated && resOnlyPartial.instrumentedCount == 0 &&
+     (resOnlyPartial.error?.map (fun e => strContainsSubstr e "renamed_ns::*" && !strContainsSubstr e "rec (")).getD false)
+  let resOnlyExcluded := Wasm.applyElasticStackPass onlyIndMod { segmentDepth := 4, onlyList := #["rec"], excludeList := #["rec"] }
+  r.check "ELASTIC_STACK_ONLY: pattern matching only excluded function fails closed"
+    (!resOnlyExcluded.validated && resOnlyExcluded.error?.isSome)
+  let resOnlyMultiOk := Wasm.applyElasticStackPass onlyIndMod { segmentDepth := 4, onlyList := #["rec", "r*"] }
+  r.check "ELASTIC_STACK_ONLY: multiple patterns all matching eligible functions succeed and validate"
+    (resOnlyMultiOk.validated && resOnlyMultiOk.error?.isNone && resOnlyMultiOk.instrumentedCount == 1)
+
 def main : IO UInt32 := do
   let r : TestRunner := { passed := ← IO.mkRef 0, failed := ← IO.mkRef 0 }
   testEncodings r

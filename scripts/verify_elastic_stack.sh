@@ -504,6 +504,16 @@ else
   fail "T8: surgical targeting compile" "$(tail -n 8 "$TMP_DIR/t8_only.log")"
 fi
 
+if "$BIN/emcc" -O2 -sELASTIC_STACK=1 -sELASTIC_STACK_SEGMENT_DEPTH=48 \
+    -sELASTIC_STACK_ONLY=target_deep,nonexistent_glob_symbol -sSTACK_SIZE=4MB \
+    "$TMP_DIR/t8_only.c" -o "$TMP_DIR/t8_unmatched.js" >"$TMP_DIR/t8_unmatched.log" 2>&1; then
+  fail "T8b: unmatched ELASTIC_STACK_ONLY glob should fail closed" "unexpectedly succeeded"
+elif grep -q "nonexistent_glob_symbol" "$TMP_DIR/t8_unmatched.log"; then
+  pass "T8b: partial unmatched -sELASTIC_STACK_ONLY fails closed naming nonexistent_glob_symbol"
+else
+  fail "T8b: unmatched ELASTIC_STACK_ONLY diagnostic" "$(tail -n 5 "$TMP_DIR/t8_unmatched.log")"
+fi
+
 # ==============================================================================
 # TEST 9: Pillar 2 Tail-Call Promotion (`-mtail-call -sWASM_TAIL_CALL=1 -sWASM_TAIL_CALL_HOIST_SP=1`)
 # ==============================================================================

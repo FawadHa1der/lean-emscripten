@@ -216,6 +216,47 @@ def isElasticIntrinsicName (nm : String) : Bool :=
   nm == "__lean_emscripten_elastic_stack_depth"
 
 /--
+Return every glob pattern in `cfg.onlyList` that matches 0 eligible defined functions in `m`
+(where eligibility requires a name in the `name` section or exports, not excluded by
+`cfg.excludeList`/Elastic intrinsics, and storable parameter/result types).
+Returns `#[]` immediately whenever `cfg.onlyList.isEmpty`.
+Used by `applyElasticStackPass` to fail closed on symbol/namespace drift in `-sELASTIC_STACK_ONLY`.
+-/
+def findUnmatchedElasticOnlyPatterns (m : WasmModule) (cfg : ElasticStackConfig) : Array String :=
+  if cfg.onlyList.isEmpty then #[]
+  else Id.run do
+    let nImp := m.numImportedFuncs
+    let nDef := m.codes.size
+    let ns := parseNameSection m
+    let mut exportNameByFunc : Std.HashMap Nat String := {}
+    for ex in m.exports do
+      if ex.kind == .func then exportNameByFunc := exportNameByFunc.insert ex.index ex.name
+    let mut matched : Array Bool := Array.replicate cfg.onlyList.size false
+    let mut remaining : Nat := cfg.onlyList.size
+    for ci in [:nDef] do
+      if remaining == 0 then break
+      let fIdx := nImp + ci
+      let fnNm? := match ns.funcNames.get? fIdx with
+        | some nm => some nm
+        | none => exportNameByFunc.get? fIdx
+      if let some nm := fnNm? then
+        let excluded := isElasticIntrinsicName nm || cfg.excludeList.any (fun pat => globMatch pat nm)
+        if !excluded then
+          let storable := match m.getFunctionType? fIdx with
+            | some ft => allStorableTypes ft.params && allStorableTypes ft.results
+            | none => false
+          if storable then
+            for pi in [:cfg.onlyList.size] do
+              if !matched[pi]! && globMatch cfg.onlyList[pi]! nm then
+                matched := matched.set! pi true
+                remaining := remaining - 1
+    let mut unmatched : Array String := #[]
+    for pi in [:cfg.onlyList.size] do
+      if !matched[pi]! then
+        unmatched := unmatched.push cfg.onlyList[pi]!
+    return unmatched
+
+/--
 Compute the exact set of defined function indices (`nImp + ci`) to instrument with
 Elastic Linear Stack:
 - When `cfg.onlyList` is non-empty: short-circuits immediately in O(N) before graph construction,
