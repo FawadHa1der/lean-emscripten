@@ -384,40 +384,171 @@ private theorem nat_all_true {n : Nat} {f : (i : Nat) → i < n → Bool}
       subst heq
       exact h.2
 
+private theorem nat_div64_lt {k n : Nat} (hk : k < n) : k >>> 6 < (n + 63) >>> 6 := by
+  simp only [Nat.shiftRight_eq_div_pow]
+  omega
+
+private theorem nat_and63_lt (k : Nat) : k &&& 63 < 64 := by
+  have h : k &&& 63 = k % 64 := by
+    simpa using Nat.and_two_pow_sub_one_eq_mod k 6
+  omega
+
+private theorem nat_recompose64 (k : Nat) : ((k >>> 6) <<< 6) + (k &&& 63) = k := by
+  have h1 : k &&& 63 = k % 64 := by
+    simpa using Nat.and_two_pow_sub_one_eq_mod k 6
+  simp only [Nat.shiftRight_eq_div_pow, Nat.shiftLeft_eq, h1]
+  omega
+
+private theorem uint64_subset_mask (aw bw mask : UInt64)
+    (hSub : (aw &&& ~~~bw) = 0) (hA : (aw &&& mask) ≠ 0) : (bw &&& mask) ≠ 0 := by
+  intro hB
+  apply hA
+  apply UInt64.eq_of_toBitVec_eq
+  ext i hi
+  have hs := congrArg (fun x : UInt64 => x.toBitVec[i]) hSub
+  have hb := congrArg (fun x : UInt64 => x.toBitVec[i]) hB
+  simp only [UInt64.toBitVec_and, UInt64.toBitVec_not, UInt64.toBitVec_ofNat,
+    BitVec.getElem_and, BitVec.getElem_not, BitVec.getElem_zero] at hs hb ⊢
+  cases ha' : aw.toBitVec[i] <;> cases hb' : bw.toBitVec[i] <;> cases hm' : mask.toBitVec[i] <;>
+    simp_all
+
+private theorem uint64_disjoint_shift_masks (b1 b2 : Nat) (h1 : b1 < 64) (h2 : b2 < 64) (hne : b1 ≠ b2) :
+    let m1 : UInt64 := (1 : UInt64) <<< UInt64.ofNat b1
+    let m2 : UInt64 := (1 : UInt64) <<< UInt64.ofNat b2
+    ∀ aw : UInt64, ((aw &&& ~~~m2) &&& m1) = (aw &&& m1) := by
+  intro m1 m2 aw
+  apply UInt64.eq_of_toBitVec_eq
+  ext i hi
+  have h64 : (BitVec.toNat (64 : BitVec 64)) = 64 := rfl
+  have hm1 : b1 % 2 ^ 64 % 64 = b1 := by omega
+  have hm2 : b2 % 2 ^ 64 % 64 = b2 := by omega
+  simp only [m1, m2, UInt64.toBitVec_and, UInt64.toBitVec_not, UInt64.toBitVec_shiftLeft,
+    UInt64.toBitVec_ofNat, BitVec.shiftLeft_eq', BitVec.toNat_umod,
+    UInt64.toNat_toBitVec, UInt64.toNat_ofNat', h64, hm1, hm2,
+    BitVec.getElem_and, BitVec.getElem_not, BitVec.getElem_shiftLeft]
+  by_cases hi1 : i = b1
+  · subst hi1
+    simp only [Nat.lt_irrefl, decide_false, Bool.not_false, Nat.sub_self, Bool.true_and]
+    by_cases hlt : i < b2
+    · simp [hlt]
+    · have hne0 : i - b2 ≠ 0 := by omega
+      simp [hlt, hne0]
+  · by_cases hlt : i < b1
+    · simp [hlt]
+    · have hne0 : i - b1 ≠ 0 := by omega
+      simp [hlt, hne0]
+
 private theorem bitsetSubsetUpto_spec (a b : LocalBitSet) (nLocals : Nat)
     (h : bitsetSubsetUpto a b nLocals = true) :
     ∀ k, k < nLocals → a.test k = true → b.test k = true := by
   intro k hk ha
-  unfold bitsetSubsetUpto at h
-  have hk' := nat_all_true h k hk
-  simp only [Bool.or_eq_true, Bool.not_eq_true', ha] at hk'
-  rcases hk' with hfalse | hb
-  · exact absurd hfalse (by decide)
-  · exact hb
+  unfold LocalBitSet.test at ha ⊢
+  dsimp only at ha ⊢
+  split at ha
+  · rename_i hwa
+    have hwLt : k >>> 6 < (nLocals + 63) >>> 6 := nat_div64_lt hk
+    unfold bitsetSubsetUpto at h
+    have hwEq := nat_all_true h (k >>> 6) hwLt
+    simp only [beq_iff_eq, hwa, ↓reduceDIte] at hwEq
+    simp only [bne_iff_ne] at ha
+    by_cases hwb : k >>> 6 < b.words.size
+    · simp only [hwb, ↓reduceDIte, bne_iff_ne] at hwEq ⊢
+      exact uint64_subset_mask a.words[k >>> 6] b.words[k >>> 6]
+        ((1 : UInt64) <<< UInt64.ofNat (k &&& 63)) hwEq ha
+    · simp only [hwb, ↓reduceDIte] at hwEq
+      have hzero : a.words[k >>> 6] = 0 := by
+        apply UInt64.eq_of_toBitVec_eq
+        ext i hi
+        have hs := congrArg (fun x : UInt64 => x.toBitVec[i]) hwEq
+        simp only [UInt64.toBitVec_and, UInt64.toBitVec_not, UInt64.toBitVec_ofNat,
+          BitVec.getElem_and, BitVec.getElem_not, BitVec.getElem_zero,
+          Bool.not_false, Bool.and_true] at hs ⊢
+        exact hs
+      rw [hzero] at ha
+      have h0m : ((0 : UInt64) &&& ((1 : UInt64) <<< UInt64.ofNat (k &&& 63))) = 0 := by
+        apply UInt64.eq_of_toBitVec_eq; ext i hi; simp
+      exact absurd h0m ha
+  · exact absurd ha (by decide)
 
 private theorem bitsetSubsetExceptUpto_spec (a b : LocalBitSet) (skip nLocals : Nat)
     (h : bitsetSubsetExceptUpto a b skip nLocals = true) :
     ∀ k, k < nLocals → k ≠ skip → a.test k = true → b.test k = true := by
   intro k hk hne ha
-  unfold bitsetSubsetExceptUpto at h
-  have hk' := nat_all_true h k hk
-  simp only [Bool.or_eq_true, beq_iff_eq, Bool.not_eq_true', ha] at hk'
-  rcases hk' with (heq | hfalse) | hb
-  · exact absurd heq hne
-  · exact absurd hfalse (by decide)
-  · exact hb
+  unfold LocalBitSet.test at ha ⊢
+  dsimp only at ha ⊢
+  split at ha
+  · rename_i hwa
+    have hwLt : k >>> 6 < (nLocals + 63) >>> 6 := nat_div64_lt hk
+    unfold bitsetSubsetExceptUpto at h
+    have hwEq := nat_all_true h (k >>> 6) hwLt
+    simp only [beq_iff_eq, hwa, ↓reduceDIte] at hwEq
+    simp only [bne_iff_ne] at ha
+    let mask : UInt64 := (1 : UInt64) <<< UInt64.ofNat (k &&& 63)
+    let skipMask : UInt64 := ~~~((1 : UInt64) <<< UInt64.ofNat (skip &&& 63))
+    let aw : UInt64 := if k >>> 6 = skip >>> 6 then a.words[k >>> 6] &&& skipMask else a.words[k >>> 6]
+    have hawMask : (aw &&& mask) ≠ 0 := by
+      dsimp only [aw, mask, skipMask]
+      by_cases hwSame : k >>> 6 = skip >>> 6
+      · have hbne : (k &&& 63) ≠ (skip &&& 63) := by
+          intro hbeq
+          apply hne
+          have rk := nat_recompose64 k
+          have rs := nat_recompose64 skip
+          rw [hwSame, hbeq] at rk
+          omega
+        rw [ite_eq_left hwSame]
+        rw [uint64_disjoint_shift_masks (k &&& 63) (skip &&& 63) (nat_and63_lt k) (nat_and63_lt skip) hbne]
+        exact ha
+      · rw [ite_eq_right hwSame]
+        exact ha
+    change (aw &&& ~~~(if h : k >>> 6 < b.words.size then b.words[k >>> 6] else 0)) = 0 at hwEq
+    by_cases hwb : k >>> 6 < b.words.size
+    · simp only [hwb, ↓reduceDIte, bne_iff_ne] at hwEq ⊢
+      exact uint64_subset_mask aw b.words[k >>> 6] mask hwEq hawMask
+    · simp only [hwb, ↓reduceDIte] at hwEq
+      have hzero : aw = 0 := by
+        apply UInt64.eq_of_toBitVec_eq
+        ext i hi
+        have hs := congrArg (fun x : UInt64 => x.toBitVec[i]) hwEq
+        simp only [UInt64.toBitVec_and, UInt64.toBitVec_not, UInt64.toBitVec_ofNat,
+          BitVec.getElem_and, BitVec.getElem_not, BitVec.getElem_zero,
+          Bool.not_false, Bool.and_true] at hs ⊢
+        exact hs
+      rw [hzero] at hawMask
+      have h0m : ((0 : UInt64) &&& mask) = 0 := by
+        apply UInt64.eq_of_toBitVec_eq; ext i hi; simp
+      exact absurd h0m hawMask
+  · exact absurd ha (by decide)
 
 private theorem noWriteInterference_spec (outBs : LocalBitSet) (x nLocals : Nat) (cmap : Array Nat)
     (h : noWriteInterference outBs x nLocals cmap = true) :
     ∀ y, y < nLocals → y ≠ x → outBs.test y = true → cmap[y]! ≠ cmap[x]! := by
   intro y hy hne hout
-  unfold noWriteInterference at h
-  have hy' := nat_all_true h y hy
-  simp only [Bool.or_eq_true, beq_iff_eq, Bool.not_eq_true', bne_iff_ne, hout] at hy'
-  rcases hy' with (heq | hfalse) | hneq
-  · exact absurd heq hne
-  · exact absurd hfalse (by decide)
-  · exact hneq
+  unfold LocalBitSet.test at hout
+  dsimp only at hout
+  split at hout
+  · rename_i hwy
+    simp only [bne_iff_ne] at hout
+    have hwLt : y >>> 6 < (nLocals + 63) >>> 6 := nat_div64_lt hy
+    unfold noWriteInterference at h
+    have hwOk := nat_all_true h (y >>> 6) hwLt
+    simp only [hwy, ↓reduceDIte] at hwOk
+    unfold noWriteInterferenceWord at hwOk
+    simp only [Bool.or_eq_true, beq_iff_eq] at hwOk
+    rcases hwOk with hwZero | hwAll
+    · rw [hwZero] at hout
+      have h0m : ((0 : UInt64) &&& ((1 : UInt64) <<< UInt64.ofNat (y &&& 63))) = 0 := by
+        apply UInt64.eq_of_toBitVec_eq; ext i hi; simp
+      exact absurd h0m hout
+    · have hbOk := nat_all_true hwAll (y &&& 63) (nat_and63_lt y)
+      rw [nat_recompose64 y] at hbOk
+      simp only [Bool.or_eq_true, Bool.not_eq_true', decide_eq_false_iff_not, beq_iff_eq, bne_iff_ne] at hbOk
+      rcases hbOk with ((hnotlt | heq) | hbit0) | hneq
+      · exact absurd hy hnotlt
+      · exact absurd heq hne
+      · exact absurd hbit0 hout
+      · exact hneq
+  · exact absurd hout (by decide)
 
 /-- **Theorem LC-8 (Direct Production `Wasm.verifyLocalColoring` Soundness Bridge)**:
 Whenever the EXACT production verifier `Wasm.verifyLocalColoring` returns `true`:

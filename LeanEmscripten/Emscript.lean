@@ -14,6 +14,7 @@ import LeanEmscripten.Wasm.Encoder
 import LeanEmscripten.Wasm.Metadata
 import LeanEmscripten.Wasm.Finalize
 import LeanEmscripten.Wasm.CtorEval
+import LeanEmscripten.Wasm.Optimize
 import LeanEmscripten.Js.Manipulation
 import LeanEmscripten.Js.Jsifier
 
@@ -179,6 +180,15 @@ def maybeDisableFilesystem (s : SettingsManager) (imports : Array String) : Sett
     return s.setRaw "SYSCALLS_REQUIRE_FILESYSTEM" (.int 0)
   return s
 
+/-- Shared link-time check for `-sERROR_ON_SIGNATURE_MISMATCH=1` on an already-parsed `WasmModule`. -/
+def checkSignatureMismatchStubs (s : SettingsManager) (m : Wasm.WasmModule) : IO Unit := do
+  if s.getBool "ERROR_ON_SIGNATURE_MISMATCH" then
+    let stubs := Wasm.findSignatureMismatchStubs m
+    if !stubs.isEmpty then
+      let preview := String.intercalate ", " (stubs.extract 0 (min stubs.size 10)).toList
+      let more := if stubs.size > 10 then s!" (+{stubs.size - 10} more)" else ""
+      throw (IO.userError s!"wasm-ld generated {stubs.size} signature_mismatch stub(s) (calls to these trap with `unreachable` at runtime): {preview}{more}")
+
 /--
 Finalize Wasm binary using 100% Pure Lean `Wasm.Parser` + `Wasm.Finalize` + `Wasm.Metadata` + `Wasm.Encoder`
 (replaces `wasm-emscripten-finalize` + `tools/extract_metadata.py`!).
@@ -189,6 +199,7 @@ def finalizeWasmPure (s : SettingsManager) (inWasm outWasm : System.FilePath)
   match Wasm.parseModule raw with
   | .error e => throw (IO.userError s!"failed to parse linked Wasm '{inWasm}': {e}")
   | .ok m =>
+    checkSignatureMismatchStubs s m
     let finOpts : Wasm.FinalizeOptions := {
       bigint := s.getBool "WASM_BIGINT"
       dyncallsAll := s.getBool "DYNCALLS"
@@ -226,7 +237,7 @@ private def runtimeInternalExports : Array String := #[
   "_emscripten_thread_init", "_emscripten_thread_exit", "_emscripten_thread_crashed",
   "_emscripten_tls_init", "pthread_self", "__pthread_tsd_run_dtors",
   "_emscripten_check_mailbox", "_emscripten_proxy_main", "emscripten_main_runtime_thread_id",
-  "__cpp_exception", "__c_longjmp", "__cxa_can_catch", "__cxa_increment_exception_refcount",
+  "__cpp_exception", "__c_longjmp", "__trap", "__cxa_can_catch", "__cxa_increment_exception_refcount",
   "__cxa_decrement_exception_refcount", "__cxa_is_pointer_type", "__cxa_free_exception", "__get_exception_message",
   "sbrk", "emscripten_get_sbrk_ptr", "__set_stack_limits", "__funcs_on_exit",
   "__stack_pointer", "__heap_base", "__data_end", "__global_base", "__memory_base", "__table_base",
@@ -648,7 +659,9 @@ def runEmscript (cfg : Config) (cache : Cache) (s : SettingsManager)
       if inWasm != outWasm then copyFile inWasm outWasm
       let raw ← IO.FS.readBinFile outWasm
       match Wasm.parseModule raw with
-      | .ok m => pure (Wasm.extractMetadata m (cur.getBool "STANDALONE_WASM"))
+      | .ok m =>
+        checkSignatureMismatchStubs cur m
+        pure (Wasm.extractMetadata m (cur.getBool "STANDALONE_WASM"))
       | .error e => throw (IO.userError s!"failed to parse Wasm '{outWasm}': {e}")
 
   if finalize then
