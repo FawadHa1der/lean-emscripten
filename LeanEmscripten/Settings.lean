@@ -141,8 +141,10 @@ def internalExcludedSettings : Std.HashSet String :=
     "SIDE_MODULE_IMPORTS",
     "ELASTIC_STACK", "ELASTIC_STACK_SEGMENT_DEPTH", "ELASTIC_STACK_SLAB_BYTES",
     "ELASTIC_STACK_MAX_BYTES", "ELASTIC_STACK_ONLY", "ELASTIC_STACK_EXCLUDE",
-    "ELASTIC_STACK_IGNORE_INDIRECT", "ELASTIC_STACK_VALIDATE", "ELASTIC_STACK_STATS",
-    "WASM_LOCAL_COLORING", "WASM_TAIL_CALL", "WASM_TAIL_CALL_HOIST_SP"
+    "ELASTIC_STACK_IGNORE_INDIRECT", "ELASTIC_STACK_MAX_TARGETS", "ELASTIC_STACK_VALIDATE",
+    "ELASTIC_STACK_STATS", "ELASTIC_STACK_INTRINSICS",
+    "WASM_LOCAL_COLORING", "WASM_TAIL_CALL", "WASM_TAIL_CALL_HOIST_SP",
+    "ERROR_ON_SIGNATURE_MISMATCH", "WASM_NO_INLINE_FUNCS", "MIMALLOC_NEW_THROWS"
   ]
 
 /-- Variable-type settings exempt from strict single-type checks. -/
@@ -476,11 +478,16 @@ def SettingsManager.load (emscriptenRoot : System.FilePath) : IO SettingsManager
     ("ELASTIC_STACK_ONLY",            .list #[]),
     ("ELASTIC_STACK_EXCLUDE",         .list #[]),
     ("ELASTIC_STACK_IGNORE_INDIRECT", .bool false),
+    ("ELASTIC_STACK_MAX_TARGETS",     .int 0),
     ("ELASTIC_STACK_VALIDATE",        .bool true),
     ("ELASTIC_STACK_STATS",           .bool false),
+    ("ELASTIC_STACK_INTRINSICS",      .bool false),
     ("WASM_LOCAL_COLORING",           .int 0),
     ("WASM_TAIL_CALL",                .bool false),
-    ("WASM_TAIL_CALL_HOIST_SP",       .bool false)
+    ("WASM_TAIL_CALL_HOIST_SP",       .bool false),
+    ("ERROR_ON_SIGNATURE_MISMATCH",   .bool false),
+    ("WASM_NO_INLINE_FUNCS",          .list #[]),
+    ("MIMALLOC_NEW_THROWS",           .bool false)
   ]
   for (k, v) in extDefaults do
     if !attrs.contains k then

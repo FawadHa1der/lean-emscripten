@@ -495,9 +495,11 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
         onlyList := s.getList "ELASTIC_STACK_ONLY"
         excludeList := s.getList "ELASTIC_STACK_EXCLUDE"
         ignoreIndirect := s.getBool "ELASTIC_STACK_IGNORE_INDIRECT"
+        maxTargets := s.getNat "ELASTIC_STACK_MAX_TARGETS"
         validate := s.getBool "ELASTIC_STACK_VALIDATE"
         useLegacyExceptions := some (s.getBool "WASM_LEGACY_EXCEPTIONS")
       }
+      noInlineFuncs := s.getList "WASM_NO_INLINE_FUNCS"
       minifyImports := false
       minifyExports := false
       minifyImportedModules := false
@@ -817,7 +819,8 @@ def runLink (cfg : Config) (cache : Cache) (tf : TempFiles) (s0 : SettingsManage
   if cfg.skipSubprocs then
     return ()
 
-  -- Phase 6: Pure Lean Emscript (finalize Wasm + metadata + Pure Lean JS compiler!)
+  -- Phase 6: Pure Lean Emscript (checks `-sERROR_ON_SIGNATURE_MISMATCH=1` on the parsed module
+  -- without re-reading `tempWasm`, then finalizes Wasm + metadata + Pure Lean JS compiler!)
   let sourceMapUrl : Option String :=
     if s.getBool "GENERATE_SOURCE_MAP" then
       some (opts.sourceMapBase ++ pathBasename wasmTarget.toString ++ ".map")

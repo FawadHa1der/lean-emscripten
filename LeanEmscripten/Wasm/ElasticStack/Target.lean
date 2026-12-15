@@ -31,6 +31,9 @@ structure ElasticStackConfig where
   onlyList            : Array String := #[]
   excludeList         : Array String := #[]
   ignoreIndirect      : Bool := false
+  /-- Optional fail-closed ceiling on instrumented target function count (`0` = unlimited).
+  Prevents accidental giant indirect-SCC blowups on large closure-table binaries. -/
+  maxTargets          : Nat := 0
   validate            : Bool := true
   /-- Explicit EH ABI override from `WASM_LEGACY_EXCEPTIONS`:
   - `some true`  → Legacy Wasm EH (`try`/`catch`/`rethrow`, never emits `exnref`/`try_table`)
@@ -44,10 +47,12 @@ structure ElasticStackResult where
   wasmModule        : WasmModule
   instrumentedCount : Nat := 0
   totalFuncs        : Nat := 0
-  targetSet         : Std.HashSet Nat := {}
-  spillMemIdx       : Nat := 0
-  validated         : Bool := true
-  error?            : Option String := none
+  targetSet             : Std.HashSet Nat := {}
+  spillMemIdx           : Nat := 0
+  depthIsoDirectCount   : Nat := 0
+  depthIsoIndirectCount : Nat := 0
+  validated             : Bool := true
+  error?                : Option String := none
   deriving Inhabited
 
 /-- Check whether every type in `ts` can be serialized into linear memory (`memory[spillMemIdx]`). -/
@@ -204,16 +209,66 @@ def computeTarjanSccs (adj : Array (Array Nat)) : Array (Array Nat) := Id.run do
 
   return sccs
 
+/-- Returns `true` iff `nm` is one of the Elastic Linear Stack introspection intrinsics (`() -> i32`). -/
+def isElasticIntrinsicName (nm : String) : Bool :=
+  nm == "__lean_emscripten_elastic_stack_bytes" ||
+  nm == "__lean_emscripten_elastic_stack_limit" ||
+  nm == "__lean_emscripten_elastic_stack_depth"
+
+/--
+Return every glob pattern in `cfg.onlyList` that matches 0 eligible defined functions in `m`
+(where eligibility requires a name in the `name` section or exports, not excluded by
+`cfg.excludeList`/Elastic intrinsics, and storable parameter/result types).
+Returns `#[]` immediately whenever `cfg.onlyList.isEmpty`.
+Used by `applyElasticStackPass` to fail closed on symbol/namespace drift in `-sELASTIC_STACK_ONLY`.
+-/
+def findUnmatchedElasticOnlyPatterns (m : WasmModule) (cfg : ElasticStackConfig) : Array String :=
+  if cfg.onlyList.isEmpty then #[]
+  else Id.run do
+    let nImp := m.numImportedFuncs
+    let nDef := m.codes.size
+    let ns := parseNameSection m
+    let mut exportNameByFunc : Std.HashMap Nat String := {}
+    for ex in m.exports do
+      if ex.kind == .func then exportNameByFunc := exportNameByFunc.insert ex.index ex.name
+    let mut matched : Array Bool := Array.replicate cfg.onlyList.size false
+    let mut remaining : Nat := cfg.onlyList.size
+    for ci in [:nDef] do
+      if remaining == 0 then break
+      let fIdx := nImp + ci
+      let fnNm? := match ns.funcNames.get? fIdx with
+        | some nm => some nm
+        | none => exportNameByFunc.get? fIdx
+      if let some nm := fnNm? then
+        let excluded := isElasticIntrinsicName nm || cfg.excludeList.any (fun pat => globMatch pat nm)
+        if !excluded then
+          let storable := match m.getFunctionType? fIdx with
+            | some ft => allStorableTypes ft.params && allStorableTypes ft.results
+            | none => false
+          if storable then
+            for pi in [:cfg.onlyList.size] do
+              if !matched[pi]! && globMatch cfg.onlyList[pi]! nm then
+                matched := matched.set! pi true
+                remaining := remaining - 1
+    let mut unmatched : Array String := #[]
+    for pi in [:cfg.onlyList.size] do
+      if !matched[pi]! then
+        unmatched := unmatched.push cfg.onlyList[pi]!
+    return unmatched
+
 /--
 Compute the exact set of defined function indices (`nImp + ci`) to instrument with
 Elastic Linear Stack:
-- Builds the intra-module call graph (direct calls + exact-signature-matched `call_indirect`
-  targets unless `cfg.ignoreIndirect`).
+- When `cfg.onlyList` is non-empty: short-circuits immediately in O(N) before graph construction,
+  surgically instrumenting ONLY functions matching `onlyList`!
+- Otherwise builds the intra-module call graph (direct calls + O(V + E) virtual per-signature
+  hubs for `call_indirect`/`return_call_indirect` unless `cfg.ignoreIndirect`, mathematically
+  equivalent to full bipartite indirect cliques without O(|C|·|T|) edge blowup).
 - Finds all cyclic SCCs (size > 1, or self-loop) via iterative Tarjan's algorithm.
-- When `cfg.onlyList` is empty: adds between-SCC bridges (`reachFromCyc ∩ canReachCyc`)
-  so no uninstrumented function ever sits on a path between two instrumented functions.
-- When `cfg.onlyList` is non-empty: surgically instruments ONLY functions matching `onlyList`!
-- Excludes `cfg.excludeList` and any function with non-storable reference-typed params/results.
+- Adds between-SCC bridges (`reachFwd ∩ reachBwd`) so no uninstrumented function ever sits on
+  a path between two instrumented functions.
+- Excludes `cfg.excludeList`, Elastic Stack intrinsics, and any function with non-storable
+  reference-typed params/results.
 -/
 def computeElasticTargetSet (m : WasmModule) (cfg : ElasticStackConfig) : Std.HashSet Nat := Id.run do
   let nImp := m.numImportedFuncs
@@ -237,35 +292,57 @@ def computeElasticTargetSet (m : WasmModule) (cfg : ElasticStackConfig) : Std.Ha
 
   let matchesExclude (ci : Nat) : Bool :=
     match funcNameOf (nImp + ci) with
-    | some nm => cfg.excludeList.any (fun pat => globMatch pat nm)
+    | some nm => isElasticIntrinsicName nm || cfg.excludeList.any (fun pat => globMatch pat nm)
     | none => false
 
-  let matchesOnly (ci : Nat) : Bool :=
-    if cfg.onlyList.isEmpty then true
-    else
-      match funcNameOf (nImp + ci) with
-      | some nm => cfg.onlyList.any (fun pat => globMatch pat nm)
-      | none => false
+  -- Explicit surgical whitelist mode (`-sELASTIC_STACK_ONLY`): short-circuit BEFORE building
+  -- the call graph so surgical instrumentation on 100k+ function modules runs in O(N)!
+  if !cfg.onlyList.isEmpty then
+    let mut res : Std.HashSet Nat := {}
+    for ci in [:nDef] do
+      let matchesOnly := match funcNameOf (nImp + ci) with
+        | some nm => cfg.onlyList.any (fun pat => globMatch pat nm)
+        | none => false
+      if matchesOnly && !matchesExclude ci && isStorableFunc ci then
+        res := res.insert (nImp + ci)
+    return res
 
-  -- Collect table-referenced defined functions grouped by canonical FuncType
-  let mut tblFuncsByType : Std.HashMap FuncType (Array Nat) := {}
+  -- Collect address-taken defined functions grouped by canonical `FuncType`, and assign each
+  -- populated signature a virtual hub vertex `nDef + hi` so `call_indirect` uses O(V + E) edges
+  -- instead of O(|callSites| * |table|) explicit bipartite cliques!
+  let mut hubOfType : Std.HashMap FuncType Nat := {}
+  let mut hubTargets : Array (Array Nat) := #[]
   if !cfg.ignoreIndirect then
-    let mut addrTaken : Std.HashSet Nat := {}
+    let mut addrTaken : Array Bool := Array.replicate nDef false
     for el in m.elements do
       if let .activeFuncs _ fidxs := el then
         for f in fidxs do
-          if f >= nImp && f - nImp < nDef then addrTaken := addrTaken.insert (f - nImp)
+          if f >= nImp && f - nImp < nDef then addrTaken := addrTaken.set! (f - nImp) true
+    for g in m.globals do
+      for ins in g.init do
+        if let .refFunc f := ins then
+          if f >= nImp && f - nImp < nDef then addrTaken := addrTaken.set! (f - nImp) true
     for body in m.codes do
       for ins in body.instrs do
         if let .refFunc f := ins then
-          if f >= nImp && f - nImp < nDef then addrTaken := addrTaken.insert (f - nImp)
-    for ci in addrTaken.toList do
-      if let some ft := m.getFunctionType? (nImp + ci) then
-        tblFuncsByType := tblFuncsByType.insert ft ((tblFuncsByType.getD ft #[]).push ci)
+          if f >= nImp && f - nImp < nDef then addrTaken := addrTaken.set! (f - nImp) true
+    for ci in [:nDef] do
+      if addrTaken[ci]! then
+        if let some ft := m.getFunctionType? (nImp + ci) then
+          match hubOfType.get? ft with
+          | some hi =>
+            hubTargets := hubTargets.modify hi (·.push ci)
+          | none =>
+            let hi := hubTargets.size
+            hubOfType := hubOfType.insert ft hi
+            hubTargets := hubTargets.push #[ci]
 
-  -- Build directed adjacency lists `adj : Array (Array Nat)` on vertices `0 .. nDef - 1`
-  let mut adj : Array (Array Nat) := Array.mkEmpty nDef
-  let mut revAdj : Array (Array Nat) := Array.replicate nDef #[]
+  -- Build directed adjacency lists on vertices `0 .. nDef + hubTargets.size - 1`:
+  --   real functions: `0 .. nDef - 1`
+  --   virtual signature hubs: `nDef .. nDef + hubTargets.size - 1`
+  let numVerts := nDef + hubTargets.size
+  let mut adj : Array (Array Nat) := Array.mkEmpty numVerts
+  let mut revAdj : Array (Array Nat) := Array.replicate numVerts #[]
   for ci in [:nDef] do
     let mut edges : Array Nat := #[]
     let mut seen : Std.HashSet Nat := {}
@@ -280,59 +357,117 @@ def computeElasticTargetSet (m : WasmModule) (cfg : ElasticStackConfig) : Std.Ha
       | .callIndirect tidx _ | .returnCallIndirect tidx _ =>
         if !cfg.ignoreIndirect then
           if let some ft := m.types[tidx]? then
-            for dj in tblFuncsByType.getD ft #[] do
-              if !seen.contains dj then
-                seen := seen.insert dj
-                edges := edges.push dj
+            if let some hi := hubOfType.get? ft then
+              let hubVert := nDef + hi
+              if !seen.contains hubVert then
+                seen := seen.insert hubVert
+                edges := edges.push hubVert
       | _ => pure ()
     adj := adj.push edges
-    for dj in edges do
-      revAdj := revAdj.set! dj (revAdj[dj]!.push ci)
+    for w in edges do
+      revAdj := revAdj.modify w (·.push ci)
 
-  -- Explicit surgical whitelist mode (`-sELASTIC_STACK_ONLY`)
-  if !cfg.onlyList.isEmpty then
-    let mut res : Std.HashSet Nat := {}
-    for ci in [:nDef] do
-      if matchesOnly ci && !matchesExclude ci && isStorableFunc ci then
-        res := res.insert (nImp + ci)
-    return res
+  for hi in [:hubTargets.size] do
+    let hubVert := nDef + hi
+    let tgts := hubTargets[hi]!
+    adj := adj.push tgts
+    for dj in tgts do
+      revAdj := revAdj.modify dj (·.push hubVert)
 
-  -- Automatic Tarjan SCC mode: select all cyclic SCCs
+  -- Automatic Tarjan SCC mode: select all cyclic SCCs (including 2-node `{f, hub(ft)}` indirect self-loops!)
   let sccs := computeTarjanSccs adj
-  let mut cycVerts : Std.HashSet Nat := {}
+  let mut cycVerts : Array Bool := Array.replicate numVerts false
+  let mut cycSeedList : Array Nat := #[]
   for comp in sccs do
     if comp.size > 1 then
-      for v in comp do cycVerts := cycVerts.insert v
+      for v in comp do
+        if !cycVerts[v]! then
+          cycVerts := cycVerts.set! v true
+          cycSeedList := cycSeedList.push v
     else if comp.size == 1 then
       let v := comp[0]!
-      if adj[v]!.contains v then
-        cycVerts := cycVerts.insert v
+      if v < nDef && adj[v]!.contains v then
+        if !cycVerts[v]! then
+          cycVerts := cycVerts.set! v true
+          cycSeedList := cycSeedList.push v
 
-  if cycVerts.isEmpty then return {}
+  if cycSeedList.isEmpty then return {}
 
-  -- Between-SCC closure: add any vertex `u` that is BOTH reachable from `cycVerts`
-  -- AND can reach `cycVerts` (guarantees no uninstrumented node sits between instrumented nodes!)
-  let bfsReach (graph : Array (Array Nat)) (seeds : Std.HashSet Nat) : Std.HashSet Nat := Id.run do
-    let mut vis := seeds
-    let mut queue : Array Nat := seeds.toList.toArray
+  -- Between-SCC closure using O(V + E) `Array Bool` BFS: add any vertex `u` that is BOTH
+  -- reachable from `cycVerts` AND can reach `cycVerts`.
+  let bfsReach (graph : Array (Array Nat)) : Array Bool := Id.run do
+    let mut vis := cycVerts
+    let mut queue := cycSeedList
     let mut qi : Nat := 0
     while qi < queue.size do
       let u := queue[qi]!
       qi := qi + 1
       for w in graph[u]! do
-        if !vis.contains w then
-          vis := vis.insert w
+        if !vis[w]! then
+          vis := vis.set! w true
           queue := queue.push w
     return vis
 
-  let reachFwd := bfsReach adj cycVerts
-  let reachBwd := bfsReach revAdj cycVerts
+  let reachFwd := bfsReach adj
+  let reachBwd := bfsReach revAdj
 
   let mut targetSet : Std.HashSet Nat := {}
   for ci in [:nDef] do
-    if reachFwd.contains ci && reachBwd.contains ci && !matchesExclude ci && isStorableFunc ci then
+    if reachFwd[ci]! && reachBwd[ci]! && !matchesExclude ci && isStorableFunc ci then
       targetSet := targetSet.insert (nImp + ci)
   return targetSet
+
+/-- Predicate matching indirect call instructions that can reach arbitrary table/ref callees. -/
+def instrIsIndirectCall : Instr → Bool
+  | .callIndirect _ _ | .returnCallIndirect _ _ | .callRef _ | .returnCallRef _ => true
+  | _ => false
+
+/--
+Sound conservative re-entrancy analysis over the module's direct call graph:
+Computes `canReenter : Array Bool` (indexed by Wasm function index `0 .. nImp + nDef - 1`) such that
+`canReenter[f] = true` whenever `f` can transitively reach:
+1. any imported function (`f < nImp`, whose host/JS code could re-enter exports or `wasmTable`),
+2. any function in `finalTargetSet`, or
+3. any indirect call (`call_indirect`, `return_call_indirect`, `call_ref`, `return_call_ref`).
+
+Conversely, any non-target defined function `g` with `canReenter[g] = false` is provably a closed
+pure-Wasm helper tree that can NEVER observe `gDepth` or re-enter `finalTargetSet`, so it does not
+need a `depthIsoWrap` wrapper when called directly from an instrumented target function.
+-/
+def computeCanReenterTarget (m : WasmModule) (finalTargetSet : Std.HashSet Nat) : Array Bool := Id.run do
+  let nImp := m.numImportedFuncs
+  let nDef := m.codes.size
+  let total := nImp + nDef
+  if total == 0 then return #[]
+  let mut canReenter : Array Bool := Array.replicate total false
+  let mut queue : Array Nat := Array.mkEmpty (nImp + finalTargetSet.size)
+  for fIdx in [:nImp] do
+    canReenter := canReenter.set! fIdx true
+    queue := queue.push fIdx
+  let mut directCallers : Array (Array Nat) := Array.replicate total #[]
+  for ci in [:nDef] do
+    let fIdx := nImp + ci
+    let mut isSeed := finalTargetSet.contains fIdx
+    for ins in m.codes[ci]!.instrs do
+      match ins with
+      | .call g | .returnCall g =>
+        if g < total then
+          directCallers := directCallers.modify g (·.push fIdx)
+      | other =>
+        if instrIsIndirectCall other then
+          isSeed := true
+    if isSeed && !canReenter[fIdx]! then
+      canReenter := canReenter.set! fIdx true
+      queue := queue.push fIdx
+  let mut qi : Nat := 0
+  while qi < queue.size do
+    let u := queue[qi]!
+    qi := qi + 1
+    for caller in directCallers[u]! do
+      if !canReenter[caller]! then
+        canReenter := canReenter.set! caller true
+        queue := queue.push caller
+  return canReenter
 
 /--
 Inspect module tags, EH instructions, and explicit `useLegacyOpt` (`WASM_LEGACY_EXCEPTIONS`) to

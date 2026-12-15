@@ -162,7 +162,11 @@ def normalizeArgs (args : Array String) : Array String := Id.run do
   let mut i := 0
   while i < args.size do
     let arg := args[i]!
-    if joinConcat.contains arg && i + 1 < args.size then
+    if (arg == "-Xlinker" || arg == "-Xclang" || arg == "-Xpreprocessor" || arg == "-mllvm") && i + 1 < args.size then
+      out := out.push arg
+      out := out.push args[i + 1]!
+      i := i + 2
+    else if joinConcat.contains arg && i + 1 < args.size then
       out := out.push (arg ++ args[i + 1]!)
       i := i + 2
     else if arg == "--js-library" && i + 1 < args.size then

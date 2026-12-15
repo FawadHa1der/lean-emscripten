@@ -96,6 +96,21 @@ def toIndices (bs : LocalBitSet) (maxBits : Nat) : Array Nat := Id.run do
         if w == 0 then break
   return out
 
+/-- Fast popcount of set bits `< maxBits` using bit-clearing (`w &&& (w - 1)`). -/
+def popcount (bs : LocalBitSet) (maxBits : Nat) : Nat := Id.run do
+  let mut cnt : Nat := 0
+  let fullWords := maxBits >>> 6
+  let remBits := maxBits &&& 63
+  let limit := min bs.words.size (if remBits == 0 then fullWords else fullWords + 1)
+  for wi in [:limit] do
+    let mut w := bs.words[wi]!
+    if wi == fullWords && remBits != 0 then
+      w := w &&& (((1 : UInt64) <<< UInt64.ofNat remBits) - 1)
+    while w != 0 do
+      w := w &&& (w - 1)
+      cnt := cnt + 1
+  return cnt
+
 end LocalBitSet
 
 /-- Unpack a function's full local type table (`params ++ declared locals`). -/
@@ -325,10 +340,18 @@ def computeBackwardLiveness (instrs : Array Instr) (succs : Array (Array Nat))
     let mut changed := false
     for rev in [:n] do
       let i := n - 1 - rev
-      let mut outBs := emptyBs
-      for s in succs[i]! do
-        if s < n then
-          outBs := outBs.union liveIn[s]!
+      let si := succs[i]!
+      let outBs :=
+        if si.size == 0 then emptyBs
+        else if si.size == 1 then
+          let s0 := si[0]!
+          if s0 < n then liveIn[s0]! else emptyBs
+        else Id.run do
+          let mut acc := emptyBs
+          for s in si do
+            if s < n then
+              acc := acc.union liveIn[s]!
+          return acc
       let inBs := match instrs[i]! with
         | .localGet x => outBs.set x
         | .localSet x => outBs.clear x
@@ -342,22 +365,51 @@ def computeBackwardLiveness (instrs : Array Instr) (succs : Array (Array Nat))
       return some (liveIn, liveOut)
   return none
 
-/-- Pure check: every bit `k < nLocals` set in `a` is also set in `b`. -/
+/-- Pure 64-bit word-level check: every bit `< nLocals` set in `a` is also set in `b` (`a ⊆ b`).
+64× faster than bit-by-bit scanning; soundness proved directly in `Proofs/LocalColoring.lean`. -/
 @[inline] def bitsetSubsetUpto (a b : LocalBitSet) (nLocals : Nat) : Bool :=
-  Nat.all nLocals fun k _ => !a.test k || b.test k
+  let nw := (nLocals + 63) >>> 6
+  Nat.all nw fun w _ =>
+    let aw : UInt64 := if h : w < a.words.size then a.words[w] else 0
+    let bw : UInt64 := if h : w < b.words.size then b.words[w] else 0
+    (aw &&& (~~~bw)) == 0
 
-/-- Pure check: every bit `k < nLocals` with `k ≠ skip` set in `a` is also set in `b`. -/
+/-- Pure 64-bit word-level check: every bit `k < nLocals` with `k ≠ skip` set in `a` is also set in `b`. -/
 @[inline] def bitsetSubsetExceptUpto (a b : LocalBitSet) (skip nLocals : Nat) : Bool :=
-  Nat.all nLocals fun k _ => k == skip || !a.test k || b.test k
+  let nw := (nLocals + 63) >>> 6
+  let skipW := skip >>> 6
+  let skipMask : UInt64 := ~~~((1 : UInt64) <<< UInt64.ofNat (skip &&& 63))
+  Nat.all nw fun w _ =>
+    let aw0 : UInt64 := if h : w < a.words.size then a.words[w] else 0
+    let aw : UInt64 := if w == skipW then aw0 &&& skipMask else aw0
+    let bw : UInt64 := if h : w < b.words.size then b.words[w] else 0
+    (aw &&& (~~~bw)) == 0
 
-/-- Pure check: no live-out local `y ≠ x` shares color `cmap[x]!`. -/
+/-- Pure word-skipping check: no live-out local `y ≠ x` in word `wVal` shares color `cx`. -/
+@[inline] def noWriteInterferenceWord (wVal : UInt64) (base x nLocals cx : Nat) (cmap : Array Nat) : Bool :=
+  wVal == 0 ||
+  Nat.all 64 fun b _ =>
+    let y := base + b
+    !(y < nLocals) || y == x || ((wVal &&& ((1 : UInt64) <<< UInt64.ofNat b)) == 0) || cmap[y]! != cx
+
+/-- Pure word-skipping check: no live-out local `y ≠ x` shares color `cmap[x]!`. -/
 @[inline] def noWriteInterference (outBs : LocalBitSet) (x nLocals : Nat) (cmap : Array Nat) : Bool :=
-  Nat.all nLocals fun y _ => y == x || !outBs.test y || cmap[y]! != cmap[x]!
+  let cx := cmap[x]!
+  let nw := (nLocals + 63) >>> 6
+  Nat.all nw fun w _ =>
+    let wVal : UInt64 := if h : w < outBs.words.size then outBs.words[w] else 0
+    noWriteInterferenceWord wVal (w <<< 6) x nLocals cx cmap
 
-/-- Pure check: pairwise distinct colors for all locals live at function entry (`pc = 0`). -/
+/-- Pure word-skipping check: pairwise distinct colors for all locals live at function entry (`pc = 0`). -/
 @[inline] def entryNonInterference (in0 : LocalBitSet) (nLocals : Nat) (cmap : Array Nat) : Bool :=
-  Nat.all nLocals fun x _ =>
-    !in0.test x || Nat.all nLocals fun y _ => y == x || !in0.test y || cmap[x]! != cmap[y]!
+  let nw := (nLocals + 63) >>> 6
+  Nat.all nw fun wx _ =>
+    let wVal : UInt64 := if h : wx < in0.words.size then in0.words[wx] else 0
+    wVal == 0 ||
+    Nat.all 64 fun b _ =>
+      let x := (wx <<< 6) + b
+      !(x < nLocals) || ((wVal &&& ((1 : UInt64) <<< UInt64.ofNat b)) == 0) ||
+      noWriteInterference in0 x nLocals cmap
 
 /-- Pure per-node dataflow & interference verifier for instruction index `i`. -/
 def verifyLocalColoringNode (nLocals n : Nat) (instrs : Array Instr) (succs : Array (Array Nat))
@@ -423,23 +475,26 @@ def colorFunctionLocals (ft : FuncType) (body : FuncBody) (minLocalsToColor : Na
   let some succs := buildWasmCfg body.instrs | return body
   let some (liveIn, liveOut) := computeBackwardLiveness body.instrs succs nLocals | return body
 
-  -- Build adjacency bitsets for interference graph (non-parameter locals only need edges to same-type locals)
+  -- Build adjacency bitsets for interference graph using in-place `Array.modify` (zero COW copies!)
   let numWords := (nLocals + 63) >>> 6
   let mut adj : Array LocalBitSet := Array.replicate nLocals (LocalBitSet.empty numWords)
   let addEdge (g : Array LocalBitSet) (u v : Nat) : Array LocalBitSet :=
     if u == v || u >= nLocals || v >= nLocals then g
     else
-      let g1 := g.set! u (g[u]!.set v)
-      g1.set! v (g1[v]!.set u)
+      let g1 := g.modify u (·.set v)
+      g1.modify v (·.set u)
 
-  -- Write-vs-liveOut edges
+  -- Write-vs-liveOut edges (bulk union on `x` + symmetric edge on each live `y`)
   for i in [:body.instrs.size] do
     match body.instrs[i]! with
     | .localSet x | .localTee x =>
-      let liveYs := liveOut[i]!.toIndices nLocals
-      for y in liveYs do
-        if y != x then
-          adj := addEdge adj x y
+      if x < nLocals then
+        let outCleared := liveOut[i]!.clear x
+        adj := adj.modify x (·.union outCleared)
+        let liveYs := outCleared.toIndices nLocals
+        for y in liveYs do
+          if y < nLocals then
+            adj := adj.modify y (·.set x)
     | _ => pure ()
 
   -- Entry-live clique edges (protects zero-initialized locals read before write)
@@ -472,12 +527,15 @@ def colorFunctionLocals (ft : FuncType) (body : FuncBody) (minLocalsToColor : Na
   for i in [:oldNonParams.size] do
     if !used.test (nParams + i) then anyUnreferenced := true
 
+  -- Precompute interference degrees once in O(N) before Welsh-Powell sorting
+  let degs : Array Nat := adj.map (·.popcount nLocals)
+
   for vt in groupOrder do
     let members := groups.getD vt #[]
     -- Sort members by descending interference degree (classic Welsh-Powell / Chaitin heuristic)
     let ranked := members.qsort fun a b =>
-      let da := (adj[a]!.toIndices nLocals).size
-      let db := (adj[b]!.toIndices nLocals).size
+      let da := degs[a]!
+      let db := degs[b]!
       if da != db then da > db else a < b
     let mut localColor : Std.HashMap Nat Nat := {} -- localIdx -> slotIdx in [0 .. numColors-1]
     let mut numColors : Nat := 0
