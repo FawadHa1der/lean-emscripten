@@ -3183,6 +3183,99 @@ def testTrackBPlusPhase3WasmPasses (r : TestRunner) : IO Unit := do
     | none => false
   r.check "Phase3 LC-8: LocalColoring.buildWasmCfgWithWitness passes certified Spec.verifyWasmCfg" cfgVerified
 
+def testTrackBPlusPhase4JsAndTools (r : TestRunner) : IO Unit := do
+  -- 1. #46: Lexer `/=/` regex vs `/=` div-assign, Parser `export default`, `export { ... }`, tagged template, getters/setters, destructuring
+  let regToks := (Js.lexJs "var r = /=/g;").map (·.kind)
+  r.check "Phase4 #46: lexJs lexes /=/g as TokKind.regex"
+    (regToks.any fun k => k == .regex "=" "g")
+  let divToks := (Js.lexJs "x /= 2;").map (·.kind)
+  r.check "Phase4 #46: lexJs lexes x /= 2 as TokKind.punct \"/=\""
+    (divToks.any fun k => k == .punct "/=")
+  let expDefRes := ((Js.parseJsProgram "export default foo;").map (Js.printProgram · true)).toOption
+  r.checkEq "Phase4 #46: export default round-trips with 'default' preserved"
+    expDefRes (some "export default foo;")
+  let expNamedRes := ((Js.parseJsProgram "export { a, b as c };").map (Js.printProgram · true)).toOption
+  r.checkEq "Phase4 #46: export { ... } round-trips without bogus parens"
+    expNamedRes (some "export { a, b as c };")
+  let tagRes := ((Js.parseJsProgram "tag`hi ${x}`;").map (Js.printProgram · true)).toOption
+  r.checkEq "Phase4 #46: tagged template round-trips as tag`...`"
+    tagRes (some "tag`hi ${x}`;")
+
+  -- 2. #47: Printer token separation (`a + ++b`, `a - --b`) & nested dangling-`else`
+  let plusMinRes := (Js.parseJsProgram "var z = a + ++b;").map (Js.printProgram · true)
+  r.check "Phase4 #47: minified a + ++b never fuses into +++"
+    (match plusMinRes with
+     | .ok out => !strContainsSubstr out "+++" && (Js.parseJsProgram out).isOk
+     | .error _ => false)
+  let minusMinRes := (Js.parseJsProgram "var z = a - --b;").map (Js.printProgram · true)
+  r.check "Phase4 #47: minified a - --b never fuses into ---"
+    (match minusMinRes with
+     | .ok out => !strContainsSubstr out "---" && (Js.parseJsProgram out).isOk
+     | .error _ => false)
+  let dangleOut := Js.printStmt
+    (.«if» (.ident "a")
+      (.«while» (.ident "b") (.«if» (.ident "c") (.exprStmt (.call (.ident "d") #[] false)) none))
+      (some (.exprStmt (.call (.ident "e") #[] false)))) true
+  r.checkEq "Phase4 #47: nested while+if inside if-else wrapped in braces"
+    dangleOut "if(a){while(b)if(c)d();}else e();"
+
+  -- 3. #48: Custom Closure retired fail-closed + AST minifier round-trip
+  let baseS : SettingsManager := default
+  let closDefault := baseS.setRaw "USE_CLOSURE_COMPILER" (.int 1)
+  r.check "Phase4 #48: checkRetiredClosure fails closed by default on USE_CLOSURE_COMPILER=1"
+    (!(checkRetiredClosure closDefault).isOk)
+  let closOptIn := closDefault.setRaw "ALLOW_UNVERIFIED_CLOSURE" (.bool true)
+  r.check "Phase4 #48: checkRetiredClosure allows explicit ALLOW_UNVERIFIED_CLOSURE=1"
+    ((checkRetiredClosure closOptIn).isOk)
+  r.check "Phase4 #48: minifyJsAstChecked produces valid minified JS"
+    (match Js.minifyJsAstChecked "function add(x, y) { return x + ++y; }" with
+     | .ok out => !strContainsSubstr out "+++" && (Js.parseJsProgram out).isOk
+     | .error _ => false)
+
+  -- 4. #49: Js.Eval real getters/setters (`setjmp__deps`), Object.defineProperty, substring vs slice, callback replace, destructuring defaults & rest
+  let sc ← Js.JsScope.mkRoot
+  Js.installStdJsBuiltins sc
+  let gVal ← Js.evalJsProgramStr sc
+    "var _x = 10; var obj = { get val() { return _x * 2; }, set val(v) { _x = v; } }; obj.val = 21; obj.val;"
+  r.check "Phase4 #49: Js.Eval executes object literal getter & setter" (gVal == .num 42.0)
+  let dpVal ← Js.evalJsProgramStr sc
+    "var o2 = {}; Object.defineProperty(o2, 'deps', { get: function() { return ['a', 'b']; } }); o2.deps.join(',');"
+  r.check "Phase4 #49: Js.Eval Object.defineProperty getter works" (dpVal == .str "a,b")
+  let subVal ← Js.evalJsProgramStr sc "'abcdef'.substring(4, 2) + ':' + 'abcdef'.substring(-3, 2);"
+  r.check "Phase4 #49: String.prototype.substring swaps start>end & clamps negatives" (subVal == .str "cd:ab")
+  let cbRep ← Js.evalJsProgramStr sc "'a1b2'.replace(/\\d/g, function(m) { return '[' + m + ']'; });"
+  r.check "Phase4 #49: String.prototype.replace supports callback functions" (cbRep == .str "a[1]b[2]")
+  let destr ← Js.evalJsProgramStr sc "var { a = 7, ...rest } = { b: 2, c: 3 }; a + rest.b + rest.c;"
+  r.check "Phase4 #46/#49: object destructuring default + ...rest" (destr == .num 12.0)
+
+  -- 5. #49: ParseTools i64 shift sync under WASM_BIGINT=0 & EM_JS compact pointer param extraction
+  r.checkEq "Phase4 #49: makeGetValuePure i64 under WASM_BIGINT=0 uses HEAP32 >>2"
+    (Js.makeGetValuePure "ptr" "0" "i64" false 0 false false) "HEAP32[((ptr)>>2)]"
+  r.checkEq "Phase4 #49: makeGetValuePure i64 under WASM_BIGINT=1 uses HEAP64 >>3"
+    (Js.makeGetValuePure "ptr" "0" "i64" false 0 false true) "HEAP64[((ptr)>>3)]"
+  r.checkEq "Phase4 #49: extractEmJsParamName handles int*p" (extractEmJsParamName "int*p") (some "p")
+  r.checkEq "Phase4 #49: extractEmJsParamName handles const char *const s" (extractEmJsParamName "const char *const s") (some "s")
+  r.checkEq "Phase4 #49: extractEmJsParamName handles int buf[16]" (extractEmJsParamName "int buf[16]") (some "buf")
+
+  -- 6. #43, #44, #55: FilePackager trailing slash, WebIdlBinder topo sort + negative defaults + stackSave + wasm64, Profiler XSS escaping
+  r.checkEq "Phase4 #43: FilePackager strips trailing slash on /data/"
+    (Tools.parseSrcDstSpec "assets@/data/") ("assets", "/data")
+  let idlSrc := "interface Child : Parent { void greet(optional long x = -1, DOMString s); }; interface Parent { void Parent(); };"
+  match Tools.parseWebIdl idlSrc with
+  | .error e => r.check s!"Phase4 #44: parseWebIdl failed: {e}" false
+  | .ok decls =>
+    let (_, jsGlue) := Tools.generateWebIdlGlue decls true
+    let parentPos := (jsGlue.splitOn "function Parent()").headD "" |>.length
+    let childPos := (jsGlue.splitOn "function Child()").headD "" |>.length
+    r.check "Phase4 #44: WebIdlBinder emits Parent before Child (topological order)" (parentPos < childPos)
+    r.check "Phase4 #44: WebIdlBinder wraps DOMString call with stackSave/stackRestore"
+      (strContainsSubstr jsGlue "stackSave()" && strContainsSubstr jsGlue "stackRestore(sp)")
+    r.check "Phase4 #44: WebIdlBinder --wasm64 emits wrapPointer(0n)"
+      (strContainsSubstr jsGlue "wrapPointer(0n)")
+  let profHtml := Tools.renderEmProfileHtml 1 1 "[{\"name\":\"</pre><script>alert(1)</script>\"}]"
+  r.check "Phase4 #55: Profiler HTML escapes </pre><script> XSS payload"
+    (!strContainsSubstr profHtml "<script>" && strContainsSubstr profHtml "&lt;/pre&gt;&lt;script&gt;")
+
 def main : IO UInt32 := do
   let r : TestRunner := { passed := ← IO.mkRef 0, failed := ← IO.mkRef 0 }
   testEncodings r
@@ -3202,9 +3295,11 @@ def main : IO UInt32 := do
   testTrackBPlusPhase1WasmSpec r
   testTrackBPlusPhase2DriverAndAbi r
   testTrackBPlusPhase3WasmPasses r
+  testTrackBPlusPhase4JsAndTools r
   let p ← r.passed.get
   let f ← r.failed.get
   IO.println s!"LeanEmscripten tests: {p} passed, {f} failed"
   return if f == 0 then 0 else 1
+
 
 

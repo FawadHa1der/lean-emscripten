@@ -8,18 +8,20 @@ import LeanEmscripten.Ports
 
 namespace LeanEmscripten.Tools
 
-/-- Wildcard matcher (`*`, `?`) for `embuilder` target globs. -/
-private partial def globMatchTarget (pat text : String) : Bool :=
+/-- Wildcard matcher (`*`, `?`) for `embuilder` target globs (total, proved terminating). -/
+private def globMatchTarget (pat text : String) : Bool :=
   let ps := pat.toList.toArray
   let ts := text.toList.toArray
   let rec go (pi ti : Nat) : Bool :=
-    if pi >= ps.size then ti >= ts.size
-    else if ps[pi]! == '*' then
-      if go (pi + 1) ti then true
-      else if ti < ts.size then go pi (ti + 1) else false
-    else if ti < ts.size && (ps[pi]! == '?' || ps[pi]! == ts[ti]!) then
-      go (pi + 1) (ti + 1)
-    else false
+    if hp : pi < ps.size then
+      if ps[pi] == '*' then
+        if go (pi + 1) ti then true
+        else if ht : ti < ts.size then go pi (ti + 1) else false
+      else if ht : ti < ts.size then
+        if ps[pi] == '?' || ps[pi] == ts[ti] then go (pi + 1) (ti + 1) else false
+      else false
+    else ti >= ts.size
+  termination_by (ps.size - pi) + (ts.size - ti)
   go 0 0
 
 /--

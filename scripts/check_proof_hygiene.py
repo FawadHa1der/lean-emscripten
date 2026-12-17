@@ -23,10 +23,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BASE = os.path.join(ROOT, "LeanEmscripten")
 
 # Global ratchets — lowered monotonically at every Track B+ phase!
-MAX_GLOBAL_PARTIALS = 72
-MAX_GLOBAL_BANGS = 962
+MAX_GLOBAL_PARTIALS = 0
+MAX_GLOBAL_BANGS = 723
 
-# Files required to have ZERO `partial def` (strictly enforced).
+# Files required to have ZERO `partial def` (strictly enforced — ALL production modules!).
 ZERO_PARTIAL_FILES = {
     "AbiFingerprint.lean",
     "Building.lean",
@@ -46,10 +46,16 @@ ZERO_PARTIAL_FILES = {
     "FileLock.lean",
     "Html.lean",
     "Js/Ast.lean",
+    "Js/Eval.lean",
+    "Js/Jsifier.lean",
     "Js/Lexer.lean",
     "Js/Manipulation.lean",
     "Js/Modules.lean",
+    "Js/Optimizer.lean",
     "Js/ParseTools.lean",
+    "Js/Parser.lean",
+    "Js/Preprocessor.lean",
+    "Js/Printer.lean",
     "Link.lean",
     "Main.lean",
     "Ports.lean",
@@ -62,9 +68,13 @@ ZERO_PARTIAL_FILES = {
     "Tools/Binutils.lean",
     "Tools/BuildWrappers.lean",
     "Tools/EmSymbolizer.lean",
+    "Tools/Embuilder.lean",
     "Tools/Emrun.lean",
+    "Tools/FilePackager.lean",
+    "Tools/Profiler.lean",
     "Tools/WasmSourceMap.lean",
     "Tools/WebIdlBinder.lean",
+    "Utils.lean",
     "Version.lean",
     "Wasm/Asyncify.lean",
     "Wasm/CtorEval.lean",
@@ -101,8 +111,13 @@ ZERO_PANIC_FILES = {
     "FileLock.lean",
     "Html.lean",
     "Js/Ast.lean",
+    "Js/Eval.lean",
+    "Js/Lexer.lean",
     "Js/Manipulation.lean",
     "Js/Modules.lean",
+    "Js/Parser.lean",
+    "Js/Preprocessor.lean",
+    "Js/Printer.lean",
     "Link.lean",
     "Main.lean",
     "Ports.lean",

@@ -27,13 +27,23 @@ def runEmdwp (cfg : Config) (args : Array String) : IO UInt32 := do
   execProcess cfg (cfg.llvmTool "llvm-dwp") args
 
 /--
-`emstrip` — wraps LLVM `llvm-strip`; transparently maps `.js`/`.mjs`/`.html` targets
-to their companion `.wasm` binary (port of `emstrip.py`).
+`emstrip` — wraps LLVM `llvm-strip`; transparently maps positional `.js`/`.mjs`/`.html` targets
+to their companion `.wasm` binary while preserving flag-value pairs (`-o FILE`, `-N SYM`, `#43`).
 -/
 def runEmstrip (cfg : Config) (args : Array String) : IO UInt32 := do
+  let valueFlags : Array String := #[
+    "-o", "-K", "-N", "-R", "--keep-symbol", "--strip-symbol", "--remove-section", "--keep-section"
+  ]
   let mut mapped : Array String := Array.mkEmpty args.size
+  let mut expectFlagVal := false
   for a in args do
-    if !a.startsWith "-" then
+    if expectFlagVal then
+      mapped := mapped.push a
+      expectFlagVal := false
+    else if a.startsWith "-" then
+      mapped := mapped.push a
+      if valueFlags.contains a then expectFlagVal := true
+    else
       let ext := (getFileSuffix a).toLower
       if ext == ".js" || ext == ".mjs" || ext == ".html" then
         let wasmCand := unsuffixed a ++ ".wasm"
@@ -43,39 +53,38 @@ def runEmstrip (cfg : Config) (args : Array String) : IO UInt32 := do
           mapped := mapped.push a
       else
         mapped := mapped.push a
-    else
-      mapped := mapped.push a
   execProcess cfg (cfg.llvmTool "llvm-strip") mapped
 
 /--
 `emsize` — wraps LLVM `llvm-size` (port of `emsize.py`).
-For `.js`/`.mjs` files accompanied by a `.wasm`, reports the `.wasm` sections via `llvm-size`
-plus the JS file size!
+Preserves flag-value pairs (`--format sysv`, `--radix 16`, `#43`) in exact order while
+mapping positional `.js`/`.mjs` files to their companion `.wasm` binary.
 -/
 def runEmsize (cfg : Config) (args : Array String) : IO UInt32 := do
-  let mut flags : Array String := #[]
-  let mut files : Array String := #[]
-  for a in args do
-    if a.startsWith "-" then flags := flags.push a
-    else files := files.push a
-  if files.isEmpty then
-    return ← execProcess cfg (cfg.llvmTool "llvm-size") args
-
-  let mut llvmArgs : Array String := flags
+  let valueFlags : Array String := #["--format", "--radix", "-f", "--arch"]
+  let mut llvmArgs : Array String := Array.mkEmpty args.size
   let mut jsSizes : Array (String × Nat) := #[]
-  for f in files do
-    let ext := (getFileSuffix f).toLower
-    if ext == ".js" || ext == ".mjs" then
-      if ← isRegularFile f then
-        let md ← (System.FilePath.mk f).metadata
-        jsSizes := jsSizes.push (f, md.byteSize.toNat)
-      let wasmCand := unsuffixed f ++ ".wasm"
-      if ← isRegularFile wasmCand then
-        llvmArgs := llvmArgs.push wasmCand
-      else
-        llvmArgs := llvmArgs.push f
+  let mut expectFlagVal := false
+  for a in args do
+    if expectFlagVal then
+      llvmArgs := llvmArgs.push a
+      expectFlagVal := false
+    else if a.startsWith "-" then
+      llvmArgs := llvmArgs.push a
+      if valueFlags.contains a then expectFlagVal := true
     else
-      llvmArgs := llvmArgs.push f
+      let ext := (getFileSuffix a).toLower
+      if ext == ".js" || ext == ".mjs" then
+        if ← isRegularFile a then
+          let md ← (System.FilePath.mk a).metadata
+          jsSizes := jsSizes.push (a, md.byteSize.toNat)
+        let wasmCand := unsuffixed a ++ ".wasm"
+        if ← isRegularFile wasmCand then
+          llvmArgs := llvmArgs.push wasmCand
+        else
+          llvmArgs := llvmArgs.push a
+      else
+        llvmArgs := llvmArgs.push a
 
   let rc ← execProcess cfg (cfg.llvmTool "llvm-size") llvmArgs
   for (jf, sz) in jsSizes do

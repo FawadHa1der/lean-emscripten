@@ -487,7 +487,9 @@ def SettingsManager.load (emscriptenRoot : System.FilePath) : IO SettingsManager
     ("WASM_TAIL_CALL_HOIST_SP",       .bool false),
     ("ERROR_ON_SIGNATURE_MISMATCH",   .bool false),
     ("WASM_NO_INLINE_FUNCS",          .list #[]),
-    ("MIMALLOC_NEW_THROWS",           .bool false)
+    ("MIMALLOC_NEW_THROWS",           .bool false),
+    ("ALLOW_UNVERIFIED_WASM2JS",      .bool false),
+    ("ALLOW_UNVERIFIED_CLOSURE",      .bool false)
   ]
   for (k, v) in extDefaults do
     if !attrs.contains k then

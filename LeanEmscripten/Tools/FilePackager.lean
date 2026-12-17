@@ -42,18 +42,20 @@ structure FilePackagerOptions where
   fromEmcc          : Bool := false
   deriving Repr, Inhabited
 
-/-- Simple wildcard matcher supporting `*` and `?` for `--exclude`. -/
-private partial def globMatch (pat text : String) : Bool :=
+/-- Simple wildcard matcher supporting `*` and `?` for `--exclude` (total, proved terminating). -/
+private def globMatch (pat text : String) : Bool :=
   let ps := pat.toList.toArray
   let ts := text.toList.toArray
   let rec go (pi ti : Nat) : Bool :=
-    if pi >= ps.size then ti >= ts.size
-    else if ps[pi]! == '*' then
-      if go (pi + 1) ti then true
-      else if ti < ts.size then go pi (ti + 1) else false
-    else if ti < ts.size && (ps[pi]! == '?' || ps[pi]! == ts[ti]!) then
-      go (pi + 1) (ti + 1)
-    else false
+    if hp : pi < ps.size then
+      if ps[pi] == '*' then
+        if go (pi + 1) ti then true
+        else if ht : ti < ts.size then go pi (ti + 1) else false
+      else if ht : ti < ts.size then
+        if ps[pi] == '?' || ps[pi] == ts[ti] then go (pi + 1) (ti + 1) else false
+      else false
+    else ti >= ts.size
+  termination_by (ps.size - pi) + (ts.size - ti)
   go 0 0
 
 private def isExcluded (path : String) (excludes : Array String) : Bool := Id.run do
@@ -67,7 +69,16 @@ private def isExcluded (path : String) (excludes : Array String) : Bool := Id.ru
       if globMatch raw path || globMatch raw base then excluded := true
   return excluded
 
-/-- Parse `src@dst` (handling `@@` literal `@` escaping). -/
+/-- Normalize a virtual destination path (`#43`): strip leading `./`, strip trailing `/`
+    (preserving root `"/"`), collapse duplicate `/`, and ensure a leading `"/"`.
+    Directly proved in `Proofs/JsCoreAndTools.lean`. -/
+def normalizeVirtualDstPath (dStr : String) : String :=
+  let d1 := if dStr.startsWith "./" then strDrop dStr 2 else dStr
+  let segs := (d1.splitOn "/").filter (!·.isEmpty)
+  if segs.isEmpty then "/"
+  else "/" ++ "/".intercalate segs
+
+/-- Parse `src@dst` (handling `@@` literal `@` escaping) with normalized virtual destination (`#43`). -/
 def parseSrcDstSpec (spec : String) : String × String := Id.run do
   let cs := spec.toList.toArray
   let mut src : Array Char := #[]
@@ -75,8 +86,9 @@ def parseSrcDstSpec (spec : String) : String × String := Id.run do
   let mut inDst := false
   let mut i := 0
   while i < cs.size do
-    if cs[i]! == '@' then
-      if i + 1 < cs.size && cs[i + 1]! == '@' then
+    let ch := cs.getD i '\x00'
+    if ch == '@' then
+      if i + 1 < cs.size && cs.getD (i + 1) '\x00' == '@' then
         if inDst then dst := dst.push '@' else src := src.push '@'
         i := i + 2
       else if !inDst then
@@ -86,32 +98,37 @@ def parseSrcDstSpec (spec : String) : String × String := Id.run do
         dst := dst.push '@'
         i := i + 1
     else
-      if inDst then dst := dst.push cs[i]! else src := src.push cs[i]!
+      if inDst then dst := dst.push ch else src := src.push ch
       i := i + 1
   let sStr := String.ofList src.toList
   let dStr := if inDst then String.ofList dst.toList else sStr
-  let normDst :=
-    let d1 := if dStr.startsWith "./" then strDrop dStr 2 else dStr
-    if d1.startsWith "/" then d1 else "/" ++ d1
-  return (sStr, normDst)
+  return (sStr, normalizeVirtualDstPath dStr)
 
-/-- Recursively collect files from a source path (file or directory). -/
-private partial def collectSpecFiles (src : System.FilePath) (dst : String) (mode : String)
+/-- Recursively collect files from a source path (file or directory, total fuel-bounded). -/
+private def collectSpecFilesAux (fuel : Nat) (src : System.FilePath) (dst : String) (mode : String)
     (excludes : Array String) : IO (Array PackagedFile) := do
-  if isExcluded src.toString excludes then return #[]
-  if ← isRegularFile src then
-    let md ← src.metadata
-    return #[{ srcPath := src, dstPath := dst, mode := mode, size := md.byteSize.toNat }]
-  if ← src.pathExists then
-    let entries ← src.readDir
-    let sorted := entries.qsort fun a b => a.fileName < b.fileName
-    let mut out : Array PackagedFile := #[]
-    for e in sorted do
-      let childDst := if dst == "/" then "/" ++ e.fileName else dst ++ "/" ++ e.fileName
-      let sub ← collectSpecFiles e.path childDst mode excludes
-      out := out ++ sub
-    return out
-  throw (IO.userError s!"file_packager: file or directory not found: '{src}'")
+  match fuel with
+  | 0 => throw (IO.userError s!"file_packager: directory nesting limit exceeded at '{src}'")
+  | fuel + 1 =>
+    if isExcluded src.toString excludes then return #[]
+    if ← isRegularFile src then
+      let md ← src.metadata
+      return #[{ srcPath := src, dstPath := normalizeVirtualDstPath dst, mode := mode, size := md.byteSize.toNat }]
+    if ← src.pathExists then
+      let entries ← src.readDir
+      let sorted := entries.qsort fun a b => a.fileName < b.fileName
+      let normParent := normalizeVirtualDstPath dst
+      let mut out : Array PackagedFile := #[]
+      for e in sorted do
+        let childDst := if normParent == "/" then "/" ++ e.fileName else normParent ++ "/" ++ e.fileName
+        let sub ← collectSpecFilesAux fuel e.path childDst mode excludes
+        out := out ++ sub
+      return out
+    throw (IO.userError s!"file_packager: file or directory not found: '{src}'")
+
+private def collectSpecFiles (src : System.FilePath) (dst : String) (mode : String)
+    (excludes : Array String) : IO (Array PackagedFile) :=
+  collectSpecFilesAux 128 src dst mode excludes
 
 /-- Collect unique parent directories for a list of virtual file paths, sorted shallowest first. -/
 private def collectVirtualDirs (files : Array PackagedFile) : Array (String × String) := Id.run do
@@ -232,8 +249,13 @@ def runFilePackager (cfg : Config) (opts : FilePackagerOptions) : IO String := d
           for b in raw.data do byteStrs := byteStrs.push (toString b.toNat)
           cCode := cCode ++ ",".intercalate byteStrs.toList ++ (if raw.isEmpty then "0" else "") ++ "};\n"
         cCode := cCode ++ "EM_JS(void, __em_embed_create_file, (const char* parent, const char* name, const unsigned char* ptr, int len), {\n"
-        cCode := cCode ++ "  FS.createPath('/', UTF8ToString(parent), true, true);\n"
-        cCode := cCode ++ "  FS.createDataFile(UTF8ToString(parent), UTF8ToString(name), HEAPU8.subarray(ptr, ptr + len), true, true, true);\n"
+        if opts.wasm64 then
+          cCode := cCode ++ "  var p = Number(ptr);\n"
+          cCode := cCode ++ "  FS.createPath('/', UTF8ToString(Number(parent)), true, true);\n"
+          cCode := cCode ++ "  FS.createDataFile(UTF8ToString(Number(parent)), UTF8ToString(Number(name)), HEAPU8.subarray(p, p + len), true, true, true);\n"
+        else
+          cCode := cCode ++ "  FS.createPath('/', UTF8ToString(parent), true, true);\n"
+          cCode := cCode ++ "  FS.createDataFile(UTF8ToString(parent), UTF8ToString(name), HEAPU8.subarray(ptr, ptr + len), true, true, true);\n"
         cCode := cCode ++ "});\n"
         cCode := cCode ++ "__attribute__((constructor(49))) static void __em_init_embedded_files(void) {\n"
         for idx in [:embedFiles.size] do
@@ -332,13 +354,23 @@ def runFilePackager (cfg : Config) (opts : FilePackagerOptions) : IO String := d
     sb := sb ++ "    function fetchRemotePackage(packageName, packageSize, callback, errback) {\n"
     if !opts.noNode then
       sb := sb ++ "      if (typeof process == 'object' && typeof process.versions == 'object' && typeof process.versions.node == 'string') {\n"
-      sb := sb ++ "        var fs = require('node:fs');\n"
-      sb := sb ++ "        var path = require('node:path');\n"
-      sb := sb ++ "        var filePath = path.isAbsolute(packageName) ? packageName : path.join(__dirname, packageName);\n"
-      sb := sb ++ "        fs.readFile(filePath, (err, contents) => {\n"
-      sb := sb ++ "          if (err) { errback(err); return; }\n"
-      sb := sb ++ "          callback(contents.buffer.slice(contents.byteOffset, contents.byteOffset + contents.byteLength));\n"
-      sb := sb ++ "        });\n"
+      if opts.exportEs6 then
+        sb := sb ++ "        Promise.all([import('node:fs'), import('node:path'), import('node:url')]).then(([fs, path, url]) => {\n"
+        sb := sb ++ "          var baseDir = path.dirname(url.fileURLToPath(import.meta.url));\n"
+        sb := sb ++ "          var filePath = path.isAbsolute(packageName) ? packageName : path.join(baseDir, packageName);\n"
+        sb := sb ++ "          fs.readFile(filePath, (err, contents) => {\n"
+        sb := sb ++ "            if (err) { errback(err); return; }\n"
+        sb := sb ++ "            callback(contents.buffer.slice(contents.byteOffset, contents.byteOffset + contents.byteLength));\n"
+        sb := sb ++ "          });\n"
+        sb := sb ++ "        }, errback);\n"
+      else
+        sb := sb ++ "        var fs = require('node:fs');\n"
+        sb := sb ++ "        var path = require('node:path');\n"
+        sb := sb ++ "        var filePath = path.isAbsolute(packageName) ? packageName : path.join(__dirname, packageName);\n"
+        sb := sb ++ "        fs.readFile(filePath, (err, contents) => {\n"
+        sb := sb ++ "          if (err) { errback(err); return; }\n"
+        sb := sb ++ "          callback(contents.buffer.slice(contents.byteOffset, contents.byteOffset + contents.byteLength));\n"
+        sb := sb ++ "        });\n"
       sb := sb ++ "        return;\n"
       sb := sb ++ "      }\n"
     sb := sb ++ "      fetch(packageName).then(r => {\n"

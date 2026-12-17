@@ -53,6 +53,21 @@ def checkRetiredWasm2Js (s : SettingsManager) : Except String Unit :=
     .ok ()
 
 /--
+Fail-closed retirement guard for custom pure-Lean `--closure 1/2` (`#48`, Track B+).
+Rejects custom heuristic Closure mangling by default unless `ALLOW_UNVERIFIED_CLOSURE=1`
+is explicitly passed; `-O2`/`-O3` uses verified AST minification (`Js.minifyJsAstChecked`).
+Directly proved in `Proofs/JsCoreAndTools.lean`.
+-/
+def checkRetiredClosure (s : SettingsManager) : Except String Unit :=
+  if s.getInt "USE_CLOSURE_COMPILER" >= 1 && !s.getBool "ALLOW_UNVERIFIED_CLOSURE" then
+    .error (
+      "error: --closure 1/2 custom pure-Lean mangler is retired in Track B+ Verified Core (fail-closed, #48). " ++
+      "Use -O2/-O3 AST minification, an external Closure Compiler via --js-transform, " ++
+      "or pass -sALLOW_UNVERIFIED_CLOSURE=1 to explicitly opt into the legacy unverified Closure pass.")
+  else
+    .ok ()
+
+/--
 Configure and normalize all linker settings based on CLI options, output format,
 target browser/Node versions, and feature flags (port of `tools/link.py:phase_linker_setup`).
 Runs `FeatureMatrix.applyMinBrowserVersions` and `SettingsManager.checkIncompatible` (`#54`).
@@ -584,6 +599,9 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
 
     let closureLevel := s.getInt "USE_CLOSURE_COMPILER"
     if closureLevel >= 1 then
+      match checkRetiredClosure s with
+      | .ok () => pure ()
+      | .error msg => throw (IO.userError msg)
       -- Collect built-in Emscripten externs + user `--closure-args=--externs=<file>` / `--closure-externs <file>`
       let mut externPaths : Array System.FilePath := #[]
       let builtinExterns := cfg.pathFromRoot "src/closure-externs/closure-externs.js"
@@ -612,11 +630,9 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
           throw (IO.userError s!"Closure externs file not found: {ep}")
       let externNames := Js.parseClosureExterns externSources
       jsCode ← unwrapJsPass (Js.runClosureOptimizeChecked jsCode (closureLevel >= 2) externNames)
-      jsCode := Js.minifyJsWhitespace jsCode
     else if (optLevel >= 2 || shrinkLevel >= 1) && debugLevel == 0 && !opts.noMinify then
-      -- Match upstream Emscripten 7.0.x: compress/simplify AST and strip whitespace without mangling local names unless --closure 1
-      jsCode ← unwrapJsPass (Js.simplifyJsAstChecked jsCode false)
-      jsCode := Js.minifyJsWhitespace jsCode
+      -- Track B+ (#47/#48): AST-based simplification + compact AST printer with round-trip verification
+      jsCode ← unwrapJsPass (Js.minifyJsAstChecked jsCode)
     IO.FS.writeFile jsPath jsCode
 
     -- 3c. Run user `--js-transform <cmd>` in place on `jsPath` if requested
@@ -895,7 +911,7 @@ def runLink (cfg : Config) (cache : Cache) (tf : TempFiles) (s0 : SettingsManage
     if s.getBool "GENERATE_SOURCE_MAP" then
       some (opts.sourceMapBase ++ pathBasename wasmTarget.toString ++ ".map")
     else none
-  let (sAfter, md, fwd) ← runEmscript cfg cache s tempWasm wasmTarget jsTarget userRequestedExports true sourceMapUrl symInfo.deps
+  let (sAfter, md, fwd) ← runEmscript cfg cache s tempWasm wasmTarget jsTarget userRequestedExports true sourceMapUrl symInfo.deps opts.jsEvalMode
   s := sAfter
 
   -- Phase 7: Emit TypeScript `.d.ts` if requested (`--emit-tsd` / `--embind-emit-tsd`)

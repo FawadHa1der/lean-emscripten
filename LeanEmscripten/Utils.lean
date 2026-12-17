@@ -358,37 +358,50 @@ def copyFile (src dst : System.FilePath) : IO Unit := do
   let data ← IO.FS.readBinFile src
   IO.FS.writeBinFile dst data
 
+/-- Fuel-bounded recursive directory copy (total, prevents symlink cycles). -/
+def copyDirRecursiveAux (fuel : Nat) (src dst : System.FilePath) : IO Unit := do
+  match fuel with
+  | 0 => throw (IO.userError s!"copyDirRecursive: directory nesting limit exceeded at '{src}'")
+  | fuel + 1 =>
+    safeEnsureDirs dst
+    let entries ← src.readDir
+    for entry in entries do
+      let sp := entry.path
+      let dp := dst / entry.fileName
+      if ← sp.isDir then
+        copyDirRecursiveAux fuel sp dp
+      else
+        copyFile sp dp
+
 /-- Recursively copy directory `src` into `dst`. -/
-partial def copyDirRecursive (src dst : System.FilePath) : IO Unit := do
-  safeEnsureDirs dst
-  let entries ← src.readDir
-  for entry in entries do
-    let sp := entry.path
-    let dp := dst / entry.fileName
-    if ← sp.isDir then
-      copyDirRecursive sp dp
-    else
-      copyFile sp dp
+def copyDirRecursive (src dst : System.FilePath) : IO Unit :=
+  copyDirRecursiveAux 128 src dst
 
 /--
-Recursively remove a file, symlink, or real directory if it exists.
+Fuel-bounded recursive removal of a file, symlink, or real directory (`#35`).
 Uses `symlinkMetadata` (`lstat`) so symlinks (including directory symlinks) are unlinked
-directly and NEVER followed outside the target subtree (#35).
+directly and NEVER followed outside the target subtree.
 -/
-partial def removeRecursive (path : System.FilePath) : IO Unit := do
-  let mdOpt ← try some <$> path.symlinkMetadata catch _ => pure none
-  match mdOpt with
-  | none => return
-  | some md =>
-    match md.type with
-    | .dir =>
-      let entries ← try path.readDir catch _ => pure #[]
-      for entry in entries do
-        removeRecursive entry.path
-      try IO.FS.removeDir path catch _ => pure ()
-    | _ =>
-      -- Regular files, symlinks (even symlinks to directories!), FIFOs, etc.: unlink only
-      try IO.FS.removeFile path catch _ => pure ()
+def removeRecursiveAux (fuel : Nat) (path : System.FilePath) : IO Unit := do
+  match fuel with
+  | 0 => return
+  | fuel + 1 =>
+    let mdOpt ← try some <$> path.symlinkMetadata catch _ => pure none
+    match mdOpt with
+    | none => return
+    | some md =>
+      match md.type with
+      | .dir =>
+        let entries ← try path.readDir catch _ => pure #[]
+        for entry in entries do
+          removeRecursiveAux fuel entry.path
+        try IO.FS.removeDir path catch _ => pure ()
+      | _ =>
+        try IO.FS.removeFile path catch _ => pure ()
+
+/-- Recursively remove a file, symlink, or real directory if it exists. -/
+def removeRecursive (path : System.FilePath) : IO Unit :=
+  removeRecursiveAux 128 path
 
 /-- Convert path to absolute path using current working directory if relative. -/
 def abspath (path : System.FilePath) : IO System.FilePath := do

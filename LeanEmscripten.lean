@@ -78,4 +78,5 @@ import LeanEmscripten.Proofs.JsAndCompiler
 import LeanEmscripten.Proofs.Security
 import LeanEmscripten.Proofs.DriverAndAbi
 import LeanEmscripten.Proofs.WasmPassValidators
+import LeanEmscripten.Proofs.JsCoreAndTools
 import LeanEmscripten.Proofs.IssueFixes
