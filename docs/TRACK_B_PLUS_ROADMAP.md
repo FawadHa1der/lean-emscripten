@@ -1,0 +1,107 @@
+# Track B+ Formal Verification Roadmap: Zero-Node Verified Core
+
+**Branch:** `track-b-plus/verified-core`  
+**Baseline Commit:** `main` @ `8574357`  
+**Status:** In Progress (Living Document — updated with empirical evidence at every phase gate)
+
+---
+
+## 1. Mission & Guiding Principles
+
+Build a **Track B+ ("Zero-Node Verified Core")** version of `lean-emscripten` that satisfies three simultaneous engineering goals:
+
+1. **Usable in production** with **zero Node.js / Python / Binaryen runtime dependencies** by default (single native Lean binary + LLVM `clang`/`wasm-ld` + Emscripten runtime assets; optional `--js-eval=node` opt-in escape hatch for exotic user `--js-library` scripts).
+2. **Bug surface close to zero** across all 71 live-verified issues (`#26`–`#55`, plus legacy `#9`, `#10`, `#23`) by eliminating entire bug *classes* through machine-checked proofs, certified validators, translation validation, compile-time typestates, and differential oracles.
+3. **Maintainable long-term:** decoupled heuristics vs. tiny total checkers, fast proof builds (`< 60s` total, `< 8s` per proof module), zero `sorry` / `admit` / `native_decide` / `bv_decide` / custom axioms (`propext`, `Classical.choice`, `Quot.sound` only).
+
+### Honesty & Evidence-Based Adaptation Rule
+
+> Every verification claim in this repository MUST carry an honest tier label:
+> - **Direct Kernel Proof** — proved directly over total production Lean functions (`0 partial`, `0 !`).
+> - **Certified Validator** — executable total validator proved sound against declarative typing/structural spec.
+> - **Translation-Validated (TV)** — fast untrusted heuristic gated by a tiny total checker proved sound against operational semantics.
+> - **Compile-Time Typestate** — ordering/precondition bug made unrepresentable via Lean types.
+> - **Differential Oracle (CI)** — validated against real external ground truth (`/usr/bin/wasm-validate`, Node 24 V8, upstream Emscripten 7.0.3 `test_core`).
+>
+> Whenever real implementation reveals unexpected proof friction, compile-time regressions, or upstream Emscripten edge cases, we record the exact empirical finding in Section 5 (**Evidence & Adaptation Log**) and adjust the plan transparently.
+
+---
+
+## 2. Empirical Baseline Telemetry (`main` @ `8574357`)
+
+| Metric | Baseline (`8574357`) | Track B+ Target |
+|---|---:|---:|
+| Production modules / LOC | 64 files / 32,389 LOC | ~75 files (incl. `Spec/`, `Check/`, `SysIO`) |
+| `partial def` in production | 89 | **0** in verified cores, specs, checkers, codecs, parsers, printers |
+| Panicking ops (`!`, `fromUTF8!`, `panic!`) | 1,004 | **0** in verified cores, specs, checkers, security boundaries |
+| `: IO` functions | 227 | Minimized into thin audited `SysIO` imperative shells |
+| Public kernel theorems | 186 (11 proof modules, 9,344 LOC) | Expanded across all 5 verification layers |
+| `Proofs/ConfigAndPorts.lean` compile time | ~169s *(bottleneck)* | **`< 3s`** |
+| Open audited bugs (`#26`–`#55`) | 71 (47 HIGH, 24 MEDIUM) | **0** (all 71 bug classes eliminated) |
+
+---
+
+## 3. Scope Boundaries (Track B+ vs. Retired Legacy)
+
+- **100% Formally Verified Core:** Wasm 3.0 Spec/Validator/CFG, all Wasm compiler passes (`LocalColoring`, `TailCallOpt`, `ElasticStack`, `Asyncify`, `Optimize`, `SizePasses`, `CtorEval`, `Finalize`, `MetaDce`, `Split`, `Metadata`), Binary Codecs (`Encoding/*`, `Wasm/{Types,Parser,Encoder}`), Driver/CLI/Typestates, Universal `AbiFingerprint` Cache/SysLibs/Ports, Security Boundaries (`SysIO`/`MockFS`, `Utils`, `TempFiles`, `FileLock`, `Cache`, `Html`, `Tools/Emrun`), JS Frontend (`Js/{Ast,Lexer,Parser,Printer}` + AST `printJsMinified` + DCE/import-export/heap passes), `ParseTools`, `Emscript`, and all 9 `Tools/*`.
+- **Zero-Node Pure Total Fail-Closed `Js/Eval.lean`:** Refactored to `StateT JsHeap (Except EvalError)` (`0 IO`, `0 partial`, `0 !`), upgraded with real property descriptors (`get`/`set`), strict fail-closed errors on unsupported JS constructs, kernel-proved totality/descriptor/`ParseTools` invariants, AND an exhaustive **Node 24 differential oracle in CI** across all upstream `src/lib/*.js` files (plus opt-in `--js-eval=node` escape hatch).
+- **Retired Legacy Features (Fail-Closed by Default):**
+  - `-sWASM2JS=1` (`Wasm/Wasm2Js.lean`, `#26`): fails closed with actionable error (optional external `wasm2js` delegation).
+  - `--closure 1/2` custom JS inliner/mangler (`Js/Optimizer.lean`, `#48`): fails closed with actionable error (optional external Closure delegation); default `-O2`/`-O3` uses verified AST-based `printJsMinified` + MetaDCE + safe rename.
+
+---
+
+## 4. Six-Phase Implementation Roadmap
+
+### Phase 0: Living Roadmap, CI/Linter Gates, Build-Time Fix & P0 Security
+- [x] Commit `docs/TRACK_B_PLUS_ROADMAP.md` on `track-b-plus/verified-core`.
+- [ ] Integrate PR #21 `ProofAudit` (`ProofAudit.lean`, `ProofAudit/Core.lean`, `scripts/verify_proof_axioms.sh`) + add `scripts/check_proof_hygiene.py` (`partial`/`!` ratchets + build-time budget).
+- [ ] Fix `LeanEmscripten/Proofs/ConfigAndPorts.lean` compile time (`~169s → < 3s`).
+- [ ] Add `LeanEmscripten/SysIO.lean` (`MockFS` model) & `LeanEmscripten/Js/Spec/Escaping.lean`.
+- [ ] Fix & kernel-prove all P0 security & HTML/emrun issues: `#33` (`emrun` path traversal/symlinks), `#35` (`removeRecursive` symlink traversal), `#37` (`Html.lean` `</script>` XSS + Wasm placeholder corruption), `#41` (`emrun` duplicate `Content-Type` + binary `POST`), `#45` (`MINIMAL_RUNTIME` HTML), `#51` (`TempFiles` `mkdtemp 0700` instead of `/tmp/emscripten_temp`).
+- **Exit Gate:** `lake build` + `ProofAudit` + `check_proof_hygiene.py` + `lean-emscripten-test` green.
+
+### Phase 1: Wasm 3.0 AST Fidelity, Certified Validator & Binary Bijection
+- [ ] Upgrade `Wasm/Types.lean`, `Wasm/Parser.lean`, `Wasm/Encoder.lean`: structured `ElemSegment` (`0..7`, `#29`), `TableDef.initExpr` (`0x40 0x00`, `#36`), `SubTypeDef` (`#31`/`#36`); eliminate `!` in `Parser`/`Encoder`/`Encoding/*`.
+- [ ] Add `Wasm/Spec/{Semantics,Typing,Validate,Cfg}.lean` (`0 partial`, `0 !`).
+- [ ] Prove `validateWasmModule_sound`, `wasm_preservation`, `wasm_progress`, `verifyWasmCfg_sound`, and full `wasm_parse_encode_roundtrip` in `Proofs/WasmSpec.lean` & `Proofs/WasmBinary.lean`.
+- [ ] Wire `validateWasmModule` as mandatory fail-closed postcondition in `Link.lean` (`#9`) + differential check vs `/usr/bin/wasm-validate`.
+
+### Phase 2: Driver Typestates, Universal ABI Injectivity & CLI State Machine
+- [ ] Add unified `LeanEmscripten/AbiFingerprint.lean` powering `Cache`, `SystemLibs`, `Ports` + prove `abiFingerprint_cacheKey_injective` (`#50`, `#51`).
+- [ ] Add pipeline typestates (`RawInvocation → ParsedInvocation → ValidatedInvocation → CacheBoundState → PostOptWasm → SourceMapEmitted`) closing `#39`, `#53`, `#54`.
+- [ ] Consolidate CLI onto atomic `FlagSpec` arity table closing `#10`, `#52`, `#54`; eliminate `partial` in `ResponseFile.lean`, `Ports.lean`, `SystemLibs.lean`.
+- [ ] Fix `SystemLibs.lean` manifests (`#16`, `#50`) + `Ports.lean`/`Cache.lean` atomic publish & `FROZEN_CACHE` (`#51`).
+- [ ] Prove all invariants in `Proofs/DriverAndAbi.lean`.
+
+### Phase 3: Wasm Pass Verification & Translation Validation
+- [ ] Close `LC-8`'s last CFG assumption using `Wasm/Spec/Cfg.lean` (`LocalColoring.lean`).
+- [ ] Instantiate `TailCallOpt` against `Wasm/Spec/Semantics.lean` with `try`/`try_table` guard (`#38`).
+- [ ] Fix all 4 `#38` `flattenToASStmt`/`instrStackSig` bugs + `#42` `gDepth` leak; add `Wasm/ElasticStack/Check.lean` & `Proofs/ElasticStack.lean` proofs (`instrStackSig_sound`, `verifyFlattenToASStmt_sound`, codegen bridge).
+- [ ] Fix `#40` (`Asyncify` multi-value, EH RAII, fail-closed unsupported ops), eliminate `6 partial` & `80 !`, add `Wasm/Asyncify/Check.lean` & `Proofs/Asyncify.lean`.
+- [ ] Unify `CtorEval` onto verified `stepWasm` (`#27`), eliminating `partial` & `!`.
+- [ ] Fix & add TV checkers for `Optimize` (`#9`, `#28`, `#29`, `#30`, `#42`), `SizePasses` (`#31`), `MetaDce` (`#42`), `Finalize` (`#23`, `#29`, `#32`), `Split` (`#34`), `Metadata`.
+- [ ] Retire `Wasm2Js` fail-closed (`#26`).
+
+### Phase 4: Verified JS Core, Pure Total Fail-Closed `Js/Eval`, `Emscript` & All `Tools/*`
+- [ ] Upgrade `Js/Ast.lean` (`JsPropKind`, `JsPattern` defaults/`...rest`, `exportDefault`/`exportNamed`, `taggedTemplate`, `#46`, `#48`).
+- [ ] Eliminate all `partial` & `!` in `Js/{Lexer,Parser,Printer}.lean`; prove `print_token_separation`, `js_parse_print_roundtrip`, `js_parse_printMinified_roundtrip` (`#46`, `#47`).
+- [ ] Retire custom `--closure 1/2` in `Js/Optimizer.lean` (`#48`); keep & verify AST minifier / MetaDCE / rename / heap transforms.
+- [ ] Refactor `Js/Eval.lean` to pure total fail-closed `StateT JsHeap (Except EvalError)` with property descriptors (`#49`) + optional `--js-eval=node` escape hatch + Node 24 exhaustive `src/lib/*.js` differential script (`scripts/verify_js_eval_vs_node.py`).
+- [ ] Fix & prove `Js/ParseTools.lean` (`#49`), `Emscript.lean` (`#49`), and all 9 `Tools/*` (`#43`, `#44`, `#55`).
+
+### Phase 5: End-to-End Composed Pipeline Theorem & Full Release Audit
+- [ ] Add `LeanEmscripten/Proofs/EndToEnd.lean` composing Layers 1–5.
+- [ ] Wire full CI checks into `.github/workflows/ci.yml`.
+- [ ] Run complete E2E (`verify_e2e.sh`, `verify_elastic_stack.sh`, `verify_tier1_generic.sh`, `verify_upstream_core.sh`, `verify_proof_axioms.sh --adversarial`, `verify_js_eval_vs_node.py`).
+- [ ] Final honesty audit in `docs/FORMAL_VERIFICATION.md` and `docs/TRACK_B_PLUS_ROADMAP.md`.
+
+---
+
+## 5. Evidence & Adaptation Log
+
+*Updated honestly after each phase with real measurements and any plan adaptations driven by evidence.*
+
+| Phase | Date | Empirical Finding / Measurement | Plan Adaptation | Commit |
+|---|---|---|---|---|
+| Baseline | 2026-12-17 | `main` @ `8574357`: 64 prod files (32,389 LOC), 89 `partial`, 1,004 `!`, 227 `IO`, 186 public theorems (9,344 LOC), 71 open verified bugs (`#26`–`#55`), `Proofs/ConfigAndPorts.lean` ~169s build. | Adopted Track B+ ("Zero-Node Verified Core") with fail-closed retirement of `Wasm2Js` & custom `--closure`, plus Node 24 CI oracle for pure total `Js/Eval`. | *Initial roadmap commit* |
