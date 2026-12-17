@@ -22,8 +22,10 @@ def isSafeRelSegment (seg : String) : Bool :=
 /--
 Pure, fail-closed relative request path parser for HTTP static serving (`emrun`):
 - Rejects NUL bytes, backslashes, leading double-slashes (`//etc/passwd`, `#33`),
-  query/fragment tricks, and any `..` segment.
+  consecutive slashes (`//`), query/fragment tricks, and any `.` / `..` segment.
 - Maps empty / `"/"` to `["index.html"]`.
+- Strips a single trailing `"/"` on directory URLs (e.g. `"/sub/"` → `["sub"]`) while
+  still rejecting `"/sub//"` and `"//"`.
 - Returns normalized relative segments guaranteed to satisfy `isSafeRelSegment`.
 -/
 def parseSafeHttpRelSegments (rawPath : String) : Except String (List String) :=
@@ -35,15 +37,21 @@ def parseSafeHttpRelSegments (rawPath : String) : Except String (List String) :=
     if noFrag.startsWith "//" then
       .error "double-slash path rejected"
     else
-      let stripped := if noFrag.startsWith "/" then (noFrag.drop 1).toString else noFrag
-      if stripped.isEmpty then
+      let strippedLead := if noFrag.startsWith "/" then (noFrag.drop 1).toString else noFrag
+      if strippedLead.isEmpty then
         .ok ["index.html"]
       else
-        let rawSegs := stripped.splitOn "/"
-        if rawSegs.any (fun s => s.isEmpty || !isSafeRelSegment s) then
-          .error "unsafe path segment rejected"
+        let stripped :=
+          if strippedLead.endsWith "/" then (strippedLead.dropEnd 1).toString
+          else strippedLead
+        if stripped.isEmpty then
+          .error "double-slash path rejected"
         else
-          .ok rawSegs
+          let rawSegs := stripped.splitOn "/"
+          if rawSegs.any (fun s => s.isEmpty || !isSafeRelSegment s) then
+            .error "unsafe path segment rejected"
+          else
+            .ok rawSegs
 
 /--
 Pure safe single filename sanitizer for `emrun` `POST ?file=...` dumps:
@@ -81,46 +89,12 @@ def isCanonicalPathContained (rootReal targetReal : String) : Bool :=
     else pathSegsPrefixOf rSegs tSegs
 
 -- ============================================================================
--- Pure `MockFS` Model for Symlink-Safe `removeRecursive` Verification (#35)
+-- Atomic File Write & Canonical Containment Helpers
 -- ============================================================================
 
-/-- Entry kinds returned by POSIX `lstat` (distinguishing symlinks from real directories). -/
-inductive MockEntry where
-  | file (data : ByteArray)
-  | dir  (children : List String)
-  | symlink (target : String)
-
-/-- Pure finite filesystem state mapping canonical paths (`List String`) to `lstat` entries. -/
-abbrev MockFS := List String → Option MockEntry
-
-/-- Delete a single exact path entry from `MockFS` without following symlinks (`unlink`/`rmdir`). -/
-def mockUnlink (fs : MockFS) (p : List String) : MockFS :=
-  fun q => if q == p then none else fs q
-
 /--
-Fuel-bounded, total, symlink-safe recursive removal over `MockFS` using `lstat` semantics:
-- If `lstat p` is `.file _` or `.symlink _` → calls `mockUnlink` ONLY on `p` (NEVER follows symlink!).
-- If `lstat p` is `.dir children` → recursively removes `p ++ [c]` for each child, then removes `p`.
-- Mirrors exact control flow of `Utils.removeRecursive` (`symlinkMetadata`).
--/
-def removeRecursiveMockList (removeOne : List String → MockFS → MockFS)
-    (parent : List String) : List String → MockFS → MockFS
-  | [], fs => fs
-  | c :: cs, fs => removeRecursiveMockList removeOne parent cs (removeOne (parent ++ [c]) fs)
-
-def removeRecursiveMock : Nat → List String → MockFS → MockFS
-  | 0, _, fs => fs
-  | fuel + 1, p, fs =>
-    match fs p with
-    | none => fs
-    | some (.file _) => mockUnlink fs p
-    | some (.symlink _) => mockUnlink fs p
-    | some (.dir children) =>
-      let fsAfterChildren := removeRecursiveMockList (removeRecursiveMock fuel) p children fs
-      mockUnlink fsAfterChildren p
-
-/--
-Pure `IO` atomic file write helper: writes to a unique sibling temp file and renames
+Pure `IO` atomic file write helper: writes to a unique sibling temp file (`pid` + monotonic
+nanosecond nonce so concurrent intra-process `Task.spawn` workers never collide) and renames
 atomically into place so concurrent readers never observe half-written artifacts.
 -/
 def writeFileAtomic (target : System.FilePath) (data : ByteArray) : IO Unit := do
@@ -128,9 +102,14 @@ def writeFileAtomic (target : System.FilePath) (data : ByteArray) : IO Unit := d
     if !(← parent.pathExists) then
       IO.FS.createDirAll parent
   let pid ← IO.Process.getPID
-  let tmp := System.FilePath.mk s!"{target}.tmp.{pid}"
-  IO.FS.writeBinFile tmp data
-  IO.FS.rename tmp target
+  let nonce ← IO.monoNanosNow
+  let tmp := System.FilePath.mk s!"{target}.tmp.{pid}.{nonce}"
+  try
+    IO.FS.writeBinFile tmp data
+    IO.FS.rename tmp target
+  catch e =>
+    try IO.FS.removeFile tmp catch _ => pure ()
+    throw e
 
 /--
 Check containment of a candidate path under `serveRoot` using POSIX `realpath`:

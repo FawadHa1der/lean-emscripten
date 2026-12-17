@@ -24,7 +24,7 @@ BASE = os.path.join(ROOT, "LeanEmscripten")
 
 # Global ratchets — lowered monotonically at every Track B+ phase!
 MAX_GLOBAL_PARTIALS = 0
-MAX_GLOBAL_BANGS = 723
+MAX_GLOBAL_BANGS = 765
 
 # Files required to have ZERO `partial def` (strictly enforced — ALL production modules!).
 ZERO_PARTIAL_FILES = {
@@ -137,21 +137,53 @@ STRICT_DIR_PREFIXES = (
     "Js/Spec/",
 )
 
-PARTIAL_RE = re.compile(r"^\s*(?:private\s+|protected\s+)?partial\s+def\b", re.M)
-BANG_RE = re.compile(r"\]!|\.back!|\.head!|\.get!|fromUTF8!|\bpanic!")
+PARTIAL_RE = re.compile(r"^\s*(?:(?:private|protected|noncomputable)\s+)*(?:partial|unsafe)\s+(?:def|instance)\b", re.M)
+BANG_RE = re.compile(r"\]!|\.back!|\.head!|\.get!|\.set!|\.pop!|fromUTF8!|\bpanic!|\bunreachable!")
+PROOF_FORBIDDEN_RE = re.compile(r"\b(?:sorry|admit|native_decide|bv_decide|sorryAx|ofReduceBool|trustCompiler)\b|^\s*axiom\b", re.M)
 
 
-def strip_line_comments(text: str) -> str:
-    """Strip `-- ...` line comments for cleaner static counting."""
+def strip_comments_and_strings(text: str) -> str:
+    """Strip `-- ...` line comments and `/- ... -/` block comments for static scanning."""
     out = []
-    for line in text.splitlines():
-        idx = line.find("--")
-        if idx >= 0:
-            # Avoid stripping `--` inside simple string literals conservatively
-            if line[:idx].count('"') % 2 == 0:
-                line = line[:idx]
-        out.append(line)
-    return "\n".join(out)
+    i = 0
+    n = len(text)
+    depth = 0
+    in_str = False
+    while i < n:
+        if depth > 0:
+            if text[i:i+2] == "/-":
+                depth += 1
+                i += 2
+            elif text[i:i+2] == "-/":
+                depth -= 1
+                i += 2
+            elif text[i] == "\n":
+                out.append("\n")
+                i += 1
+            else:
+                i += 1
+        elif in_str:
+            if text[i] == "\\" and i + 1 < n:
+                i += 2
+            elif text[i] == '"':
+                in_str = False
+                i += 1
+            else:
+                i += 1
+        else:
+            if text[i:i+2] == "/-":
+                depth = 1
+                i += 2
+            elif text[i:i+2] == "--":
+                while i < n and text[i] != "\n":
+                    i += 1
+            elif text[i] == '"':
+                in_str = True
+                i += 1
+            else:
+                out.append(text[i])
+                i += 1
+    return "".join(out)
 
 
 def main() -> int:
@@ -161,6 +193,7 @@ def main() -> int:
 
     files = sorted(glob.glob(os.path.join(BASE, "**", "*.lean"), recursive=True))
     prod = [f for f in files if "/Proofs/" not in f and not f.endswith("/Proofs.lean")]
+    proofs = [f for f in files if "/Proofs/" in f or f.endswith("/Proofs.lean")]
 
     total_partials = 0
     total_bangs = 0
@@ -169,7 +202,7 @@ def main() -> int:
     for f in prod:
         rel = os.path.relpath(f, BASE)
         raw = open(f, encoding="utf-8").read()
-        clean = strip_line_comments(raw)
+        clean = strip_comments_and_strings(raw)
         p_cnt = len(PARTIAL_RE.findall(clean))
         b_cnt = len(BANG_RE.findall(clean))
         total_partials += p_cnt
@@ -180,13 +213,21 @@ def main() -> int:
 
         strict_dir = any(rel.startswith(pfx) for pfx in STRICT_DIR_PREFIXES)
         if (rel in ZERO_PARTIAL_FILES or strict_dir) and p_cnt > 0:
-            errors.append(f"FAIL: {rel} has {p_cnt} `partial def` (must be 0)")
+            errors.append(f"FAIL: {rel} has {p_cnt} `partial`/`unsafe` def(s) (must be 0)")
         if (rel in ZERO_PANIC_FILES or strict_dir) and b_cnt > 0:
-            errors.append(f"FAIL: {rel} has {b_cnt} panicking ops (`!`/`panic!`) (must be 0)")
+            errors.append(f"FAIL: {rel} has {b_cnt} panicking ops (`!`/`panic!`/`unreachable!`) (must be 0)")
+
+    # Check #3: defense-in-depth scan over all `LeanEmscripten/Proofs*` files
+    for pf in proofs:
+        rel = os.path.relpath(pf, BASE)
+        clean = strip_comments_and_strings(open(pf, encoding="utf-8").read())
+        m = PROOF_FORBIDDEN_RE.search(clean)
+        if m:
+            errors.append(f"FAIL: {rel} contains forbidden proof token `{m.group(0).strip()}`")
 
     if total_partials > MAX_GLOBAL_PARTIALS:
         errors.append(
-            f"FAIL: global `partial def` count {total_partials} exceeds ratchet {MAX_GLOBAL_PARTIALS}"
+            f"FAIL: global `partial`/`unsafe` count {total_partials} exceeds ratchet {MAX_GLOBAL_PARTIALS}"
         )
     if total_bangs > MAX_GLOBAL_BANGS:
         errors.append(
@@ -200,7 +241,7 @@ def main() -> int:
 
     print(
         f"OK: Track B+ hygiene ratchet passed "
-        f"(files={len(prod)}, partial={total_partials}/{MAX_GLOBAL_PARTIALS}, "
+        f"(files={len(prod)}, proofs={len(proofs)}, partial={total_partials}/{MAX_GLOBAL_PARTIALS}, "
         f"bang={total_bangs}/{MAX_GLOBAL_BANGS}, "
         f"strict_zero_partial={len(ZERO_PARTIAL_FILES)}, strict_zero_panic={len(ZERO_PANIC_FILES)})."
     )

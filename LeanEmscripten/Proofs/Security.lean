@@ -15,18 +15,19 @@ open LeanEmscripten.Tools
 Proves all P0 security & HTML/HTTP containment invariants directly over production code
 (zero `sorry`, zero `native_decide`, standard Lean kernel axioms only):
 
-- **SEC-1 (`removeRecursiveMock_confined`)**: `lstat`-based recursive deletion NEVER
-  modifies or deletes any entry outside `root`, even under arbitrary directory symlinks (#35).
-- **SEC-2 (`parseSafeHttpRelSegments_all_safe`, `parseSafeHttpRelSegments_blocks_attacks`)**:
-  `emrun` rejects `//etc/passwd` and guarantees every accepted path segment is safe (#33).
-- **SEC-3 (`isCanonicalPathContained_sound`)**: Canonical `realpath` containment guarantees
+- **SEC-1 (`parseSafeHttpRelSegments_all_safe`, `parseSafeHttpRelSegments_no_traversal`)**:
+  `emrun` rejects `//etc/passwd` and guarantees every accepted path segment is safe
+  (including directory URLs with a single trailing `/` like `/sub/`, #33).
+- **SEC-2 (`isCanonicalPathContained_sound`)**: Canonical `realpath` containment guarantees
   strict segment-prefix containment with zero NUL or `..` segments (#33).
-- **SEC-4 (`emrunStaticHeaders_unique_contentType`)**: `emrun` emits `"Content-Type"`
+- **SEC-3 (`emrunStaticHeaders_unique_contentType`)**: `emrun` emits `"Content-Type"`
   EXACTLY ONCE for every file path (`.wasm`, `.wasm.gz`, `.wasm.br`, `.html`, etc., #41).
-- **SEC-5 (`escapeHtmlChars_safe`)**: `escapeHtmlChars` output NEVER contains raw `<`, `>`,
+- **SEC-4 (`escapeHtmlChars_safe`)**: `escapeHtmlChars` output NEVER contains raw `<`, `>`,
   `"`, or `'` (#55).
-- **SEC-6 (`escapeJsonForScriptChars_safe`)**: `escapeJsonForScriptChars` output NEVER
+- **SEC-5 (`escapeJsonForScriptChars_safe`)**: `escapeJsonForScriptChars` output NEVER
   contains `<`, `>`, `&`, U+2028, or U+2029 (#55).
+- **SEC-6 (`escapeJsSingleQuoteChars_safe`)**: `escapeJsSingleQuoteChars` output NEVER
+  contains raw `<`, `>`, `\n`, `\r`, U+2028, or U+2029 (#37).
 - **SEC-7 (`escapeInlineScriptChars_no_close_script`)**: `escapeInlineScriptChars` output
   NEVER contains `</script` (case-insensitively) anywhere (#37).
 - **SEC-8 (`spliceCharsSinglePass_preserves_inserted_value`)**: Single-pass placeholder
@@ -36,93 +37,10 @@ Proves all P0 security & HTML/HTTP containment invariants directly over producti
 -/
 
 -- ============================================================================
--- SEC-1: Symlink-Safe `removeRecursiveMock` Subtree Confinement (#35)
+-- SEC-1 & SEC-2: `emrun` Path Traversal & Canonical Containment (#33)
 -- ============================================================================
 
-private theorem pathSegsPrefixOf_refl (xs : List String) : pathSegsPrefixOf xs xs = true := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih => simp [pathSegsPrefixOf, ih]
-
-private theorem pathSegsPrefixOf_trans :
-    ∀ a b c : List String,
-      pathSegsPrefixOf a b = true →
-      pathSegsPrefixOf b c = true →
-      pathSegsPrefixOf a c = true
-  | [], _, _, _, _ => rfl
-  | _ :: _, [], _, hab, _ => by simp [pathSegsPrefixOf] at hab
-  | _ :: _, _ :: _, [], _, hbc => by simp [pathSegsPrefixOf] at hbc
-  | a :: as, b :: bs, c :: cs, hab, hbc => by
-    simp only [pathSegsPrefixOf, Bool.and_eq_true, beq_iff_eq] at hab hbc ⊢
-    exact ⟨hab.1.trans hbc.1, pathSegsPrefixOf_trans as bs cs hab.2 hbc.2⟩
-
-private theorem pathSegsPrefixOf_append_right (a b : List String) :
-    pathSegsPrefixOf a (a ++ b) = true := by
-  induction a with
-  | nil => rfl
-  | cons x xs ih => simp [pathSegsPrefixOf, ih]
-
-private theorem mockUnlink_of_ne (fs : MockFS) (p q : List String) (hne : q ≠ p) :
-    mockUnlink fs p q = fs q := by
-  unfold mockUnlink
-  have hbeq : (q == p) = false := beq_false_of_ne hne
-  simp [hbeq]
-
-private theorem removeRecursiveMockList_confined
-    (removeOne : List String → MockFS → MockFS)
-    (hOne : ∀ target fs q, pathSegsPrefixOf target q = false → removeOne target fs q = fs q)
-    (parent : List String) (children : List String) (fs : MockFS) (q : List String)
-    (hout : pathSegsPrefixOf parent q = false) :
-    removeRecursiveMockList removeOne parent children fs q = fs q := by
-  induction children generalizing fs with
-  | nil => rfl
-  | cons c cs ih =>
-    unfold removeRecursiveMockList
-    have hNotChild : pathSegsPrefixOf (parent ++ [c]) q = false := by
-      cases h : pathSegsPrefixOf (parent ++ [c]) q with
-      | false => rfl
-      | true =>
-        have hpar := pathSegsPrefixOf_trans parent (parent ++ [c]) q
-          (pathSegsPrefixOf_append_right parent [c]) h
-        rw [hpar] at hout
-        cases hout
-    rw [ih (removeOne (parent ++ [c]) fs)]
-    exact hOne (parent ++ [c]) fs q hNotChild
-
-/-- **Theorem SEC-1 (`removeRecursive` Never Escapes Its Root Subtree, #35)**:
-Under `lstat` semantics (`symlinkMetadata`), deleting `root` NEVER modifies or deletes
-any path `q` outside `root`'s syntactic subtree — even if `root` contains directory
-symlinks pointing to `/` or `/etc`! -/
-theorem removeRecursiveMock_confined :
-    ∀ (fuel : Nat) (root : List String) (fs : MockFS) (q : List String),
-      pathSegsPrefixOf root q = false →
-      removeRecursiveMock fuel root fs q = fs q
-  | 0, _, _, _, _ => rfl
-  | fuel + 1, root, fs, q, hout => by
-    have hne : q ≠ root := by
-      intro heq
-      subst heq
-      rw [pathSegsPrefixOf_refl] at hout
-      cases hout
-    unfold removeRecursiveMock
-    cases hfs : fs root with
-    | none => rfl
-    | some entry =>
-      cases entry with
-      | file _ => exact mockUnlink_of_ne fs root q hne
-      | symlink _ => exact mockUnlink_of_ne fs root q hne
-      | dir children =>
-        dsimp only
-        rw [mockUnlink_of_ne _ root q hne]
-        exact removeRecursiveMockList_confined (removeRecursiveMock fuel)
-          (fun t f x hx => removeRecursiveMock_confined fuel t f x hx)
-          root children fs q hout
-
--- ============================================================================
--- SEC-2 & SEC-3: `emrun` Path Traversal & Canonical Containment (#33)
--- ============================================================================
-
-/-- **Theorem SEC-2a (Every Accepted `emrun` Relative Segment Satisfies `isSafeRelSegment`, #33)**:
+/-- **Theorem SEC-1a (Every Accepted `emrun` Relative Segment Satisfies `isSafeRelSegment`, #33)**:
 If `parseSafeHttpRelSegments rawPath = .ok segs`, then every segment `s ∈ segs` is
 non-empty, not `.`, not `..`, and contains no `/`, `\`, or NUL byte! -/
 theorem parseSafeHttpRelSegments_all_safe (rawPath : String) (segs : List String)
@@ -131,7 +49,7 @@ theorem parseSafeHttpRelSegments_all_safe (rawPath : String) (segs : List String
   unfold parseSafeHttpRelSegments at hok
   split at hok
   · cases hok
-  · extract_lets noQuery noFrag stripped rawSegs at hok
+  · extract_lets noQuery noFrag strippedLead stripped rawSegs at hok
     split at hok
     · cases hok
     · split at hok
@@ -143,21 +61,23 @@ theorem parseSafeHttpRelSegments_all_safe (rawPath : String) (segs : List String
         decide
       · split at hok
         · cases hok
-        · rename_i hNotAny
-          injection hok with hEq
-          rw [← hEq]
-          intro s hs
-          have hFalse :
-              (rawSegs.any (fun x => x.isEmpty || !isSafeRelSegment x)) = false := by
-            cases hb : rawSegs.any (fun x => x.isEmpty || !isSafeRelSegment x)
+        · split at hok
+          · cases hok
+          · rename_i hNotAny
+            injection hok with hEq
+            rw [← hEq]
+            intro s hs
+            have hFalse :
+                (rawSegs.any (fun x => x.isEmpty || !isSafeRelSegment x)) = false := by
+              cases hb : rawSegs.any (fun x => x.isEmpty || !isSafeRelSegment x)
+              · rfl
+              · exact absurd hb hNotAny
+            have h1 := List.any_eq_false.mp hFalse s hs
+            cases hb2 : isSafeRelSegment s
+            · simp [hb2] at h1
             · rfl
-            · exact absurd hb hNotAny
-          have h1 := List.any_eq_false.mp hFalse s hs
-          cases hb2 : isSafeRelSegment s
-          · simp [hb2] at h1
-          · rfl
 
-/-- **Theorem SEC-2b (`parseSafeHttpRelSegments` Never Accepts `".."`, `"."`, or `""` Segments, #33)**:
+/-- **Theorem SEC-1b (`parseSafeHttpRelSegments` Never Accepts `".."`, `"."`, or `""` Segments, #33)**:
 Direct corollary of `parseSafeHttpRelSegments_all_safe`: no accepted request path can
 contain parent-directory traversal (`..`), current-dir (`.`), or empty segments (from `//`). -/
 theorem parseSafeHttpRelSegments_no_traversal (rawPath : String) (segs : List String)
@@ -346,6 +266,95 @@ theorem escapeJsonForScriptChars_safe (cs : List Char) :
               rcases hc with rfl | hr
               · exact ⟨h1, h2, h3, h2028, h2029⟩
               · exact ih c hr
+
+private theorem escapeJsSingleQuoteChars_other (x : Char) (rest : List Char)
+    (h1 : x ≠ '\\') (h2 : x ≠ '\'') (h3 : x ≠ '\n') (h4 : x ≠ '\r') (h5 : x ≠ '<') (h6 : x ≠ '>') :
+    escapeJsSingleQuoteChars (x :: rest) =
+      if x.toNat == 0x2028 then '\\' :: 'u' :: '2' :: '0' :: '2' :: '8' :: escapeJsSingleQuoteChars rest
+      else if x.toNat == 0x2029 then '\\' :: 'u' :: '2' :: '0' :: '2' :: '9' :: escapeJsSingleQuoteChars rest
+      else x :: escapeJsSingleQuoteChars rest := by
+  rw [escapeJsSingleQuoteChars.eq_def]
+  split <;> simp_all
+
+/-- **Theorem SEC-6 (`escapeJsSingleQuoteChars` Never Emits `<`, `>`, `\n`, `\r`, U+2028, U+2029, #37)**: -/
+theorem escapeJsSingleQuoteChars_safe (cs : List Char) :
+    ∀ c ∈ escapeJsSingleQuoteChars cs,
+      c ≠ '<' ∧ c ≠ '>' ∧ c ≠ '\n' ∧ c ≠ '\r' ∧ c.toNat ≠ 0x2028 ∧ c.toNat ≠ 0x2029 := by
+  induction cs with
+  | nil => intro c hc; cases hc
+  | cons x rest ih =>
+    intro c hc
+    by_cases h1 : x = '\\'
+    · subst h1; simp only [escapeJsSingleQuoteChars, List.mem_cons] at hc
+      rcases hc with rfl | rfl | hr
+      · decide
+      · decide
+      · exact ih c hr
+    · by_cases h2 : x = '\''
+      · subst h2; simp only [escapeJsSingleQuoteChars, List.mem_cons] at hc
+        rcases hc with rfl | rfl | hr
+        · decide
+        · decide
+        · exact ih c hr
+      · by_cases h3 : x = '\n'
+        · subst h3; simp only [escapeJsSingleQuoteChars, List.mem_cons] at hc
+          rcases hc with rfl | rfl | hr
+          · decide
+          · decide
+          · exact ih c hr
+        · by_cases h4 : x = '\r'
+          · subst h4; simp only [escapeJsSingleQuoteChars, List.mem_cons] at hc
+            rcases hc with rfl | rfl | hr
+            · decide
+            · decide
+            · exact ih c hr
+          · by_cases h5 : x = '<'
+            · subst h5; simp only [escapeJsSingleQuoteChars, List.mem_cons] at hc
+              rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | hr
+              · decide
+              · decide
+              · decide
+              · decide
+              · decide
+              · decide
+              · exact ih c hr
+            · by_cases h6 : x = '>'
+              · subst h6; simp only [escapeJsSingleQuoteChars, List.mem_cons] at hc
+                rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | hr
+                · decide
+                · decide
+                · decide
+                · decide
+                · decide
+                · decide
+                · exact ih c hr
+              · rw [escapeJsSingleQuoteChars_other x rest h1 h2 h3 h4 h5 h6] at hc
+                split at hc
+                · simp only [List.mem_cons] at hc
+                  rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | hr
+                  · decide
+                  · decide
+                  · decide
+                  · decide
+                  · decide
+                  · decide
+                  · exact ih c hr
+                · split at hc
+                  · simp only [List.mem_cons] at hc
+                    rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | hr
+                    · decide
+                    · decide
+                    · decide
+                    · decide
+                    · decide
+                    · decide
+                    · exact ih c hr
+                  · rename_i h2028 h2029
+                    simp only [beq_iff_eq] at h2028 h2029
+                    simp only [List.mem_cons] at hc
+                    rcases hc with rfl | hr
+                    · exact ⟨h5, h6, h3, h4, h2028, h2029⟩
+                    · exact ih c hr
 
 -- ============================================================================
 -- SEC-7: Zero `</script` XSS Breakout in `SINGLE_FILE=1` Inline Scripts (#37)

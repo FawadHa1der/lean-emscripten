@@ -139,6 +139,11 @@ def runMetaDce (m : WasmModule) (graph : Array DceGraphNode) : MetaDceResult := 
     -- Active & passive element segments populate tables that JS or indirect calls may read (#42)
     for f in el.collectFuncIndices do
       (liveFuncs, funcQueue) := enqueueFunc f liveFuncs funcQueue
+  for tiOpt in m.tableInitExprs do
+    if let some expr := tiOpt then
+      let (fs, gs) := collectInstrRefs expr
+      for f in fs do (liveFuncs, funcQueue) := enqueueFunc f liveFuncs funcQueue
+      for g in gs do (liveGlobs, globQueue) := enqueueGlob g liveGlobs globQueue
 
   -- Map export name -> Export
   let mut expMap : Std.HashMap String Export := {}
@@ -273,6 +278,7 @@ def runMetaDce (m : WasmModule) (graph : Array DceGraphNode) : MetaDceResult := 
 
   let newCodes := newCodesRaw.map fun b => { b with instrs := b.instrs.map remapInstr }
   let newGlobals := newGlobalsRaw.map fun g => { g with init := g.init.map remapInstr }
+  let newTableInitExprs := m.tableInitExprs.map fun exprOpt => exprOpt.map (·.map remapInstr)
   let newDatas := m.datas.map fun seg =>
     { seg with offsetExpr := seg.offsetExpr.map (·.map remapInstr) }
   let newElements := m.elements.map fun el =>
@@ -321,6 +327,7 @@ def runMetaDce (m : WasmModule) (graph : Array DceGraphNode) : MetaDceResult := 
       m with
       imports := newImports
       funcTypes := newFuncTypes
+      tableInitExprs := newTableInitExprs
       globals := newGlobals
       exports := newExports
       start := newStart

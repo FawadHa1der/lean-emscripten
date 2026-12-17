@@ -45,12 +45,8 @@ jobs:
         run: |
           python3 scripts/check_proof_hygiene.py
 
-      - name: Run Lean unit test suite
-        run: |
-          .lake/build/bin/lean-emscripten-test
-
   e2e-and-upstream-core:
-    name: E2E & Emscripten 7.0.3 Core Suite
+    name: Unit, E2E & Emscripten 7.0.3 Core Suite
     runs-on: ubuntu-24.04
     needs: build-proofs-and-unit-tests
     env:
@@ -69,7 +65,7 @@ jobs:
         with:
           path: |
             .lake/build
-          key: lake-${{ runner.os }}-${{ hashFiles('lean-toolchain', 'lakefile.toml', 'LeanEmscripten/**/*.lean', 'Tests/**/*.lean') }}
+          key: lake-${{ runner.os }}-${{ hashFiles('lean-toolchain', 'lakefile.toml', 'LeanEmscripten.lean', 'LeanEmscripten/**/*.lean', 'ProofAudit.lean', 'ProofAudit/**/*.lean', 'Tests/**/*.lean') }}
           restore-keys: |
             lake-${{ runner.os }}-${{ hashFiles('lean-toolchain', 'lakefile.toml') }}-
 
@@ -97,10 +93,19 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Build & install lean-emscripten wrappers
+      - name: Build & install lean-emscripten wrappers and test binary
         run: |
-          lake build lean-emscripten
+          lake build lean-emscripten lean-emscripten-test
           bash scripts/install-bins.sh
+
+      - name: Run Lean unit test suite
+        env:
+          EMSDK: /home/runner/emsdk
+          EMSCRIPTEN_ROOT: /home/runner/emsdk/upstream/emscripten
+          EM_LLVM_ROOT: /home/runner/emsdk/upstream/bin
+          EM_CACHE: /home/runner/emsdk/upstream/emscripten/cache
+        run: |
+          .lake/build/bin/lean-emscripten-test
 
       - name: Run E2E verification suite
         env:

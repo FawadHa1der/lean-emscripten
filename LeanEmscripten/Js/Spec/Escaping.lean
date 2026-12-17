@@ -87,9 +87,51 @@ def escapeInlineScriptChars : List Char → List Char
       '<' :: escapeInlineScriptChars ('/' :: c1 :: c2 :: c3 :: c4 :: c5 :: c6 :: rest)
   | c :: rest => c :: escapeInlineScriptChars rest
 
-/-- Sanitize JS code for embedding inside `<script>...</script>` (`SINGLE_FILE=1`, #37). -/
+/-- Fast O(N) UTF-8 byte scan checking whether `</script` (ASCII case-insensitive) occurs in `bs`. -/
+def hasCloseScriptBytes (bs : ByteArray) : Bool := Id.run do
+  let arr := bs.data
+  let n := arr.size
+  if n < 8 then return false
+  let mut i := 0
+  while i + 8 <= n do
+    if arr.getD i 0 == 0x3c && arr.getD (i + 1) 0 == 0x2f then -- "</"
+      let lower (b : UInt8) : UInt8 := if b >= 0x41 && b <= 0x5a then b + 32 else b
+      if lower (arr.getD (i + 2) 0) == 0x73 && -- s
+         lower (arr.getD (i + 3) 0) == 0x63 && -- c
+         lower (arr.getD (i + 4) 0) == 0x72 && -- r
+         lower (arr.getD (i + 5) 0) == 0x69 && -- i
+         lower (arr.getD (i + 6) 0) == 0x70 && -- p
+         lower (arr.getD (i + 7) 0) == 0x74 then -- t
+        return true
+    i := i + 1
+  return false
+
+/-- Sanitize JS code for embedding inside `<script>...</script>` (`SINGLE_FILE=1`, #37).
+    Fast-paths via O(N) UTF-8 byte scan when no `</script` sequence is present (avoids multi-MB `List Char` overhead). -/
 def escapeInlineScript (js : String) : String :=
-  String.ofList (escapeInlineScriptChars js.toList)
+  if !hasCloseScriptBytes js.toUTF8 then js
+  else String.ofList (escapeInlineScriptChars js.toList)
+
+/-- Escape a string for safe inclusion inside a single-quoted JS string literal inside `<script>` (`Html.lean`). -/
+def escapeJsSingleQuoteChars : List Char → List Char
+  | [] => []
+  | '\\' :: rest => '\\' :: '\\' :: escapeJsSingleQuoteChars rest
+  | '\'' :: rest => '\\' :: '\'' :: escapeJsSingleQuoteChars rest
+  | '\n' :: rest => '\\' :: 'n' :: escapeJsSingleQuoteChars rest
+  | '\r' :: rest => '\\' :: 'r' :: escapeJsSingleQuoteChars rest
+  | '<' :: rest => '\\' :: 'u' :: '0' :: '0' :: '3' :: 'c' :: escapeJsSingleQuoteChars rest
+  | '>' :: rest => '\\' :: 'u' :: '0' :: '0' :: '3' :: 'e' :: escapeJsSingleQuoteChars rest
+  | c :: rest =>
+    if c.toNat == 0x2028 then
+      '\\' :: 'u' :: '2' :: '0' :: '2' :: '8' :: escapeJsSingleQuoteChars rest
+    else if c.toNat == 0x2029 then
+      '\\' :: 'u' :: '2' :: '0' :: '2' :: '9' :: escapeJsSingleQuoteChars rest
+    else
+      c :: escapeJsSingleQuoteChars rest
+
+/-- Escape a string for single-quoted JS string literals inside `<script>` (escapes `'`, `\`, `<`, `>`, newlines). -/
+def escapeJsSingleQuote (s : String) : String :=
+  String.ofList (escapeJsSingleQuoteChars s.toList)
 
 -- ============================================================================
 -- Single-Pass Structural Placeholder Splicer (Eliminates Chained-Replace Bugs #37)
@@ -112,7 +154,7 @@ def matchAnyPlaceholder : List (List Char × List Char) → List Char → Option
       | none => matchAnyPlaceholder rest src
 
 /--
-Fuel-bounded single-pass left-to-right placeholder splicer.
+Fuel-bounded single-pass left-to-right placeholder splicer over `List Char` (spec kernel).
 Crucial invariant (#37): replacement values `v` are emitted directly to the output and
 **NEVER rescanned**, so arbitrary JS/Wasm payloads containing `{{{ EXPORT_NAME }}}`,
 `{{{ SHELL_CSS }}}`, or `{{{ SHELL_LOGO }}}` are preserved bit-for-bit verbatim!
@@ -125,10 +167,45 @@ def spliceCharsSinglePass (repls : List (List Char × List Char)) : Nat → List
     | some (val, rem) => val ++ spliceCharsSinglePass repls fuel rem
     | none => c :: spliceCharsSinglePass repls fuel rest
 
-/-- Single-pass placeholder substitution over `String`. -/
-def splicePlaceholdersSinglePass (template : String) (repls : List (String × String)) : String :=
-  let src := template.toList
-  let charRepls := repls.map fun (k, v) => (k.toList, v.toList)
-  String.ofList (spliceCharsSinglePass charRepls (src.length + 1) src)
+/--
+Single-pass placeholder substitution over `String` without converting replacement payloads `v`
+into `List Char` (critical for multi-MB `SINGLE_FILE=1` HTML builds: scans only the small
+HTML template and concatenates untouched `String` chunks in O(|template| + Σ|v|)!).
+-/
+def splicePlaceholdersSinglePass (template : String) (repls : List (String × String)) : String := Id.run do
+  let tplChars := template.toList.toArray
+  let keyPairs : Array (Array Char × String) :=
+    (repls.filter (fun kv => !kv.1.isEmpty)).map (fun (k, v) => (k.toList.toArray, v)) |>.toArray
+  let n := tplChars.size
+  let mut chunks : Array String := #[]
+  let mut litBuf : Array Char := #[]
+  let mut i := 0
+  while i < n do
+    let mut matched : Option (Nat × String) := none
+    for (kArr, vStr) in keyPairs do
+      let kLen := kArr.size
+      if i + kLen <= n then
+        let mut eq := true
+        for j in [:kLen] do
+          if tplChars[i + j]? != kArr[j]? then
+            eq := false
+            break
+        if eq then
+          matched := some (kLen, vStr)
+          break
+    match matched with
+    | some (kLen, vStr) =>
+      if !litBuf.isEmpty then
+        chunks := chunks.push (String.ofList litBuf.toList)
+        litBuf := #[]
+      chunks := chunks.push vStr
+      i := i + kLen
+    | none =>
+      if let some ch := tplChars[i]? then
+        litBuf := litBuf.push ch
+      i := i + 1
+  if !litBuf.isEmpty then
+    chunks := chunks.push (String.ofList litBuf.toList)
+  return String.join chunks.toList
 
 end LeanEmscripten.Js.Spec

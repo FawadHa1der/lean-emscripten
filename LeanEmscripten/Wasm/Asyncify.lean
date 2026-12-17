@@ -402,7 +402,7 @@ def flattenToASStmt (m : WasmModule) (ft : FuncType) (body : FuncBody)
 
   for idx in [:body.instrs.size] do
     let ins := body.instrs[idx]!
-    if frames.isEmpty then return none
+    if frames.isEmpty || frames.size > 4096 then return none
     let top := frames.back!
 
     -- Skip dead polymorphic instructions after unreachable/br/return/br_table/throw/rethrow

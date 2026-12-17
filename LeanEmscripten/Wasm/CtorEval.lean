@@ -1036,7 +1036,11 @@ def evalCtors (m : WasmModule) (ctorNames : Array String) : CtorEvalResult := Id
     initGlobs := initGlobs.push v
     specGlobs := specGlobs.push v.toWasmVal
 
-  let mut curSt : EvalState := { baseMem := baseMem, memPages := memPages, globals := initGlobs, table := tblMap }
+  let mem0Is64 : Bool :=
+    match m.imports.findSome? (fun imp => match imp.desc with | .memory l => some l.is64 | _ => none) with
+    | some b => b
+    | none => (m.memories[0]?.map (·.is64)).getD false
+  let mut curSt : EvalState := { baseMem := baseMem, memPages := memPages, memIs64 := mem0Is64, globals := initGlobs, table := tblMap }
   let mut mod := m
   let mut succeeded : Array String := #[]
   let nImpFuncs := m.numImportedFuncs
@@ -1058,7 +1062,8 @@ def evalCtors (m : WasmModule) (ctorNames : Array String) : CtorEvalResult := Id
         if mod.numImportedMemories > 0 then break
         match mod.memories[0]? with
         | some lim =>
-          if st'.memPages > 65536 then break
+          let maxCap := if lim.is64 then 0x100000000 else 65536
+          if st'.memPages > maxCap then break
           if let some mx := lim.maximum then
             if st'.memPages > mx then break
         | none => break
@@ -1088,7 +1093,7 @@ def evalCtors (m : WasmModule) (ctorNames : Array String) : CtorEvalResult := Id
     if let some lim0 := newMemories[0]? then
       newMemories := newMemories.set! 0 { lim0 with initial := curSt.memPages }
 
-  -- Bake contiguous runs of written memory bytes as active data segments
+  -- Bake contiguous runs of written memory bytes as active data segments (i64.const on Memory64, #27)
   let sortedWrites := curSt.memWrites.toList.toArray.qsort fun a b => a.1 < b.1
   let mut newDatas := mod.datas
   let mut i := 0
@@ -1101,10 +1106,11 @@ def evalCtors (m : WasmModule) (ctorNames : Array String) : CtorEvalResult := Id
       runBytes := runBytes.push sortedWrites[i]!.2
       prevAddr := sortedWrites[i]!.1
       i := i + 1
+    let offConst := match mem0Is64 with | true => Instr.i64Const (startAddr : Int) | false => Instr.i32Const (startAddr : Int)
     newDatas := newDatas.push {
       flags := 0
       memIdx := 0
-      offsetExpr := some #[.i32Const (startAddr : Int), .simple 0x0b]
+      offsetExpr := some #[offConst, .simple 0x0b]
       data := runBytes
     }
 

@@ -1017,6 +1017,10 @@ def gcDeadFunctions (m : WasmModule) : WasmModule := Id.run do
   for g in m.globals do
     for ins in g.init do
       if let .refFunc f := ins then roots := roots.insert f
+  for tiOpt in m.tableInitExprs do
+    if let some expr := tiOpt then
+      for ins in expr do
+        if let .refFunc f := ins then roots := roots.insert f
 
   -- BFS/DFS transitive closure over defined functions
   let mut live : Std.HashSet Nat := roots
@@ -1061,6 +1065,7 @@ def gcDeadFunctions (m : WasmModule) : WasmModule := Id.run do
   let newExports := m.exports.map fun ex => if ex.kind == .func then { ex with index := mapF ex.index } else ex
   let newStart := m.start.map mapF
   let newGlobals := m.globals.map fun g => { g with init := g.init.map mapInstr }
+  let newTableInitExprs := m.tableInitExprs.map fun exprOpt => exprOpt.map (·.map mapInstr)
   let newElems := m.elements.map fun el => el.mapAll mapInstr mapF
   let newCustom := remapNameSection m mapFOpt
 
@@ -1070,6 +1075,7 @@ def gcDeadFunctions (m : WasmModule) : WasmModule := Id.run do
     codes := finalCodes
     exports := newExports
     start := newStart
+    tableInitExprs := newTableInitExprs
     globals := newGlobals
     elements := newElems
     customSections := newCustom
@@ -1176,6 +1182,7 @@ private def mergeDuplicateFunctionsOnce (m : WasmModule) (extraPinned : Std.Hash
   let newExports := m.exports.map fun ex => if ex.kind == .func then { ex with index := mapF ex.index } else ex
   let newStart := m.start.map mapF
   let newGlobals := m.globals.map fun g => { g with init := g.init.map mapInstr }
+  let newTableInitExprs := m.tableInitExprs.map fun exprOpt => exprOpt.map (·.map mapInstr)
   let newElems := m.elements.map fun el => el.mapAll mapInstr mapF
   let newCustom := remapNameSection m mapFOpt
 
@@ -1185,6 +1192,7 @@ private def mergeDuplicateFunctionsOnce (m : WasmModule) (extraPinned : Std.Hash
     codes := finalCodes
     exports := newExports
     start := newStart
+    tableInitExprs := newTableInitExprs
     globals := newGlobals
     elements := newElems
     customSections := newCustom
@@ -1351,10 +1359,11 @@ private def shiftFuncIndices (m : WasmModule) (threshold delta : Nat) : WasmModu
     if ex.kind == .func then { ex with index := shift ex.index } else ex
   let newStart := m.start.map shift
   let newGlobals := m.globals.map fun g => { g with init := g.init.map shiftInstr }
+  let newTableInitExprs := m.tableInitExprs.map fun exprOpt => exprOpt.map (·.map shiftInstr)
   let newElements := m.elements.map fun el => el.mapAll shiftInstr shift
   let newCodes := m.codes.map fun body => { body with instrs := body.instrs.map shiftInstr }
   let newCustom := remapNameSection m (fun idx => some (shift idx))
-  { m with exports := newExports, start := newStart, globals := newGlobals, elements := newElements, codes := newCodes, customSections := newCustom }
+  { m with exports := newExports, start := newStart, tableInitExprs := newTableInitExprs, globals := newGlobals, elements := newElements, codes := newCodes, customSections := newCustom }
 
 /-- Append a function import `(modName, fieldName, ft)` and shift all existing defined function indices by +1. -/
 private def appendFuncImport (m : WasmModule) (modName fieldName : String) (ft : FuncType) : WasmModule × Nat :=
@@ -1709,7 +1718,13 @@ def applyMemory64Lowering (m : WasmModule) : WasmModule := Id.run do
   let newTbls := m.tables.map fun tt => { tt with limits := lowerTable64Limits tt.limits }
 
   let lowerOffsetExpr (expr : Array Instr) : Array Instr :=
-    expr.map fun ins => match ins with | .i64Const v => .i32Const v | other => other
+    expr.map fun ins =>
+      match ins with
+      | .i64Const v => .i32Const v
+      | .simple 0x7c => .simple 0x6a -- i64.add -> i32.add
+      | .simple 0x7d => .simple 0x6b -- i64.sub -> i32.sub
+      | .simple 0x7e => .simple 0x6c -- i64.mul -> i32.mul
+      | other => other
   let newDatas := m.datas.map fun seg =>
     if isMem64 seg.memIdx then { seg with offsetExpr := seg.offsetExpr.map lowerOffsetExpr } else seg
   let newElems := m.elements.map fun el =>

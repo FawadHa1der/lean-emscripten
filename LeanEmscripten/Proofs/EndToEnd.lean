@@ -5,10 +5,13 @@ import LeanEmscripten.Proofs.WasmPassValidators
 import LeanEmscripten.Proofs.JsCoreAndTools
 
 /-!
-# Track B+ Phase 5 — End-to-End Composed Verified Core Theorem
+# Track B+ Phase 5 — Per-Layer Verified Core Contract Summary
 
-Composes all five verified layers of `lean-emscripten` Track B+ ("Zero-Node Verified Core")
-into a single top-level machine-checked contract `leanEmscripten_trackBPlus_verified_core`:
+Aggregates representative universal contracts across all five verified layers of
+`lean-emscripten` Track B+ ("Zero-Node Verified Core") into a single top-level
+module-contract summary `leanEmscripten_trackBPlus_verified_core` (a structured
+conjunction of independently proved production module invariants — NOT a monolithic
+compiler-refinement proof from C AST to Wasm semantics):
 
 1. **Layer 1 — Security & Escaping Boundaries (`Proofs.Security`)**:
    - Traversal-proof `emrun` HTTP path resolution (`parseSafeHttpRelSegments_no_traversal`, `#33`)
@@ -26,16 +29,17 @@ into a single top-level machine-checked contract `leanEmscripten_trackBPlus_veri
 5. **Layer 5 — Verified JS Core, ParseTools, Emscript & Tools (`Proofs.JsCoreAndTools`)**:
    - Lexer `/=/` regex vs `/=` div-assign (`startsRegexLiteral_eq_and_comments`, `#46`)
    - Printer token-fusion protection (`joinBinOp_plus_prevents_fusion`, `#47`)
-   - Fail-closed custom Closure retirement (`checkRetiredClosure_failClosed`, `#48`)
+   - Fail-closed custom `--closure 2` retirement (`checkRetiredClosure_failClosed`, `#48`)
    - `ParseTools` `WASM_BIGINT=0` heap/shift synchronization (`getHeapElemSize_shift_exact`, `#49`)
    - `FilePackager` path canonicalization (`normalizeVirtualDstPath_startsWith_slash`, `#43`)
    - `Profiler` XSS-free HTML report (`renderEmProfileHtml_uses_verified_escapeHtml`, `#55`).
 
-## Honest Trust Boundary (What This Theorem Does NOT Claim)
+## Honest Trust Boundary (What This Contract Summary Does NOT Claim)
 - External LLVM (`clang`, `wasm-ld`, `llvm-ar`), host OS syscalls, V8/Node.js runtime execution,
-  and full ES2022 denotational equivalence of `Js/Eval.lean` over upstream `src/lib/*.js` are
-  outside the Lean kernel TCB and are validated empirically by the E2E, Elastic Stack, Tier-1,
-  Emscripten 7.0.3 upstream core, and Node 24 differential JS-eval suites.
+  full semantic preservation of every Wasm/JS optimization pass, and ES2022 denotational
+  equivalence of `Js/Eval.lean` over upstream `src/lib/*.js` are outside the Lean kernel TCB
+  and are validated empirically by the unit, E2E, Elastic Stack, Tier-1, Emscripten 7.0.3
+  upstream core, and Node differential JS-eval suites.
 
 Strict axiom hygiene: zero `sorry`, zero `admit`, zero `native_decide`, zero `bv_decide`,
 standard Lean kernel axioms (`propext`, `Classical.choice`, `Quot.sound`) only.
@@ -96,28 +100,33 @@ theorem layer5_js_core_and_tools_sound :
       Js.joinBinOp lhsStr "+" ("+" ++ tail) true =
         lhsStr ++ (if Js.needsOpSpaceBefore lhsStr "+" then " " else "") ++ "+ " ++ ("+" ++ tail)) ∧
     (∀ (s : SettingsManager),
-      s.getInt "USE_CLOSURE_COMPILER" ≥ 1 →
+      s.getInt "USE_CLOSURE_COMPILER" ≥ 2 →
       s.getBool "ALLOW_UNVERIFIED_CLOSURE" = false →
       (checkRetiredClosure s).isOk = false) ∧
     (∀ (ty : String) (mem64 wasmBigInt : Bool),
       let sz := Js.getHeapElemSize (Js.getHeapForTypePure ty mem64 wasmBigInt)
       (sz = 1 ∨ sz = 2 ∨ sz = 4 ∨ sz = 8) ∧ (1 <<< Js.getHeapShiftForSize sz = sz)) ∧
     (∀ (d : String), (Tools.normalizeVirtualDstPath d).startsWith "/" = true) ∧
-    (∀ (payload : String),
-      ∀ c ∈ (Js.Spec.escapeHtml payload).toList, c ≠ '<' ∧ c ≠ '>') := by
+    (∀ (n m : Nat) (payload : String),
+      (∀ c ∈ (Js.Spec.escapeHtml payload).toList, c ≠ '<' ∧ c ≠ '>') ∧
+      Tools.renderEmProfileHtml n m payload =
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Emscripten Toolchain Profile</title></head>" ++
+        "<body><h1>Emscripten Toolchain Profile (lean-emscripten)</h1>" ++
+        s!"<p>Collected {n} profile events from {m} trace file(s).</p>" ++
+        s!"<pre id=\"data\">{Js.Spec.escapeHtml payload}</pre></body></html>\n") := by
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
   · exact LeanEmscripten.Proofs.JsCoreAndTools.startsRegexLiteral_eq_and_comments
   · exact LeanEmscripten.Proofs.JsCoreAndTools.joinBinOp_plus_prevents_fusion
   · exact LeanEmscripten.Proofs.JsCoreAndTools.checkRetiredClosure_failClosed
   · exact LeanEmscripten.Proofs.JsCoreAndTools.getHeapElemSize_shift_exact
   · exact LeanEmscripten.Proofs.JsCoreAndTools.normalizeVirtualDstPath_startsWith_slash
-  · intro payload
-    exact (LeanEmscripten.Proofs.JsCoreAndTools.renderEmProfileHtml_uses_verified_escapeHtml 0 0 payload).1
+  · exact LeanEmscripten.Proofs.JsCoreAndTools.renderEmProfileHtml_uses_verified_escapeHtml
 
 /--
-**Top-Level Composed Track B+ Verified Core Theorem (`leanEmscripten_trackBPlus_verified_core`)**:
-Simultaneously establishes Layers 1–5 end-to-end over the production `lean-emscripten`
-compiler pipeline with zero `sorry`, zero `native_decide`, and standard Lean kernel axioms only.
+**Top-Level Track B+ Verified Core Module-Contract Summary (`leanEmscripten_trackBPlus_verified_core`)**:
+Simultaneously summarizes representative universal module contracts across Layers 1–5 of the
+production `lean-emscripten` codebase with zero `sorry`, zero `native_decide`, and standard
+Lean kernel axioms only.
 -/
 theorem leanEmscripten_trackBPlus_verified_core :
     -- Layer 1 & 2: Security boundaries & ABI/CLI soundness
@@ -133,9 +142,9 @@ theorem leanEmscripten_trackBPlus_verified_core :
         (s.getBool "WASM" = false ∨ s.getBool "WASM2JS" = true) →
         s.getBool "ALLOW_UNVERIFIED_WASM2JS" = false →
         ∃ msg, checkRetiredWasm2Js s = .error msg)) ∧
-    -- Layer 5: Verified JS core, fail-closed Closure retirement, ParseTools shift sync, Tools path/XSS
+    -- Layer 5: Verified JS core, fail-closed `--closure 2` retirement, ParseTools shift sync, Tools path/XSS
     ((∀ (s : SettingsManager),
-        s.getInt "USE_CLOSURE_COMPILER" ≥ 1 →
+        s.getInt "USE_CLOSURE_COMPILER" ≥ 2 →
         s.getBool "ALLOW_UNVERIFIED_CLOSURE" = false →
         (checkRetiredClosure s).isOk = false) ∧
      (∀ (ty : String) (mem64 wasmBigInt : Bool),

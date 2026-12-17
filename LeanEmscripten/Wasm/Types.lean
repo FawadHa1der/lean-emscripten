@@ -607,10 +607,25 @@ def flatSubTypes (m : WasmModule) : Array SubType :=
   m.gcTypeGroups.foldl (init := #[]) fun acc grp => acc ++ grp.subtypes
 
 /--
-True iff type index `idx` is a genuine function type (not a WasmGC `struct`/`array`
-placeholder stored in `m.types` when `gcTypeGroups` is non-empty, #36).
+True iff type index `idx` is a genuine function type (including WasmGC subtyped/non-final
+`func` types, but NEVER a WasmGC `struct`/`array` placeholder, #36).
 -/
 def isFuncTypeAt (m : WasmModule) (idx : Nat) : Bool :=
+  if m.gcTypeGroups.isEmpty then
+    idx < m.types.size
+  else
+    match m.flatSubTypes[idx]? with
+    | some st =>
+      match st.comp with
+      | .func _ => true
+      | _ => false
+    | none => false
+
+/--
+True iff type index `idx` is a plain final non-subtyped function type safe for
+deduplication/reuse by `internFuncType` (#36).
+-/
+def isPlainFuncTypeAt (m : WasmModule) (idx : Nat) : Bool :=
   if m.gcTypeGroups.isEmpty then
     idx < m.types.size
   else
@@ -622,13 +637,13 @@ def isFuncTypeAt (m : WasmModule) (idx : Nat) : Bool :=
     | none => false
 
 /--
-Find existing identical function `FuncType` index (NEVER aliasing a WasmGC `struct`/`array`
-type, #36), or append a new one (keeping `gcTypeGroups` synced if present).
+Find existing identical plain final function `FuncType` index (NEVER aliasing a WasmGC
+`struct`/`array` or subtyped GC type, #36), or append a new one (keeping `gcTypeGroups` synced).
 -/
 def internFuncType (m : WasmModule) (ft : FuncType) : WasmModule × Nat :=
   let rec findIdx (i : Nat) : Option Nat :=
     if h : i < m.types.size then
-      if m.types[i] == ft && m.isFuncTypeAt i then some i
+      if m.types[i] == ft && m.isPlainFuncTypeAt i then some i
       else findIdx (i + 1)
     else none
   termination_by m.types.size - i

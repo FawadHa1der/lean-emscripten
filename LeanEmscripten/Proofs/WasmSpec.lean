@@ -60,6 +60,23 @@ theorem elemSegment_mapAll_comp (mi1 mi2 : Instr → Instr) (mf1 mf2 : Nat → N
 -- WS-2: GC-Safe `internFuncType` Never Aliases Non-Func GC Types (#36)
 -- ============================================================================
 
+private theorem isPlainFuncTypeAt_implies_isFuncTypeAt (m : WasmModule) (idx : Nat)
+    (h : m.isPlainFuncTypeAt idx = true) : m.isFuncTypeAt idx = true := by
+  unfold WasmModule.isPlainFuncTypeAt at h
+  unfold WasmModule.isFuncTypeAt
+  split at h
+  · rename_i hEmpty
+    simp [hEmpty, h]
+  · rename_i hNotEmpty
+    cases hf : m.flatSubTypes[idx]? with
+    | none => simp [hf] at h
+    | some st =>
+      rw [hf] at h
+      cases hc : st.comp with
+      | func ft => simp [hNotEmpty, hc]
+      | struct _ => simp [hc] at h
+      | array _ => simp [hc] at h
+
 private theorem internFuncType_findIdx_sound (m : WasmModule) (ft : FuncType) :
     ∀ i idx,
       WasmModule.internFuncType.findIdx m ft i = some idx →
@@ -71,7 +88,8 @@ private theorem internFuncType_findIdx_sound (m : WasmModule) (ft : FuncType) :
     simp only [hlt, ↓reduceDIte, hmatch, ↓reduceIte, Option.some.injEq] at h
     subst h
     simp only [Bool.and_eq_true, beq_iff_eq] at hmatch
-    exact ⟨by simp [Array.getElem?_eq_getElem hlt, hmatch.1], hmatch.2⟩
+    exact ⟨by simp [Array.getElem?_eq_getElem hlt, hmatch.1],
+           isPlainFuncTypeAt_implies_isFuncTypeAt m i hmatch.2⟩
   | case2 i hlt hnomatch ih =>
     unfold WasmModule.internFuncType.findIdx at h
     simp only [hlt, ↓reduceDIte, hnomatch, Bool.false_eq_true, ↓reduceIte] at h
@@ -83,8 +101,8 @@ private theorem internFuncType_findIdx_sound (m : WasmModule) (ft : FuncType) :
 
 /-- **Theorem WS-2 (`WasmModule.internFuncType` Always Returns Exact `ft` & Valid Func Type, #36)**:
 Whenever `m.gcTypeGroups` is empty or length-aligned with `m.types`, `m.internFuncType ft`
-NEVER aliases a GC `struct`/`array` placeholder type (even at index 0!), and always returns
-`(m', idx)` with `m'.types[idx]? = some ft` and `m'.isFuncTypeAt idx = true`. -/
+NEVER aliases a GC `struct`/`array` placeholder type (even at index 0!) or a subtyped GC func,
+and always returns `(m', idx)` with `m'.types[idx]? = some ft` and `m'.isFuncTypeAt idx = true`. -/
 theorem internFuncType_sound (m : WasmModule) (ft : FuncType)
     (hAligned : m.gcTypeGroups.isEmpty = true ∨ m.flatSubTypes.size = m.types.size) :
     let res := m.internFuncType ft

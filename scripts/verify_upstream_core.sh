@@ -292,7 +292,7 @@ GOLDEN|test_zerodiv|test_zerodiv.c|-O1|test_zerodiv
 GOLDEN|test_zero_multiplication|test_zero_multiplication.c|-O1|test_zero_multiplication
 GOLDEN|test_zero_struct_varargs|test_zero_struct_varargs.c|-O1|test_zero_struct_varargs
 GOLDEN|test_hello_world_o3|test_hello_world.c|-O3|test_hello_world
-GOLDEN|test_hello_world_closure|test_hello_world.c|-O3 --closure 1 -sALLOW_UNVERIFIED_CLOSURE=1|test_hello_world
+GOLDEN|test_hello_world_closure|test_hello_world.c|-O3 --closure 1|test_hello_world
 GOLDEN|test_em_js|test_em_js.cpp|-O0|test_em_js
 GOLDEN|test_exceptions_typed_exit|test_exceptions_typed.cpp|-fexceptions -sEXIT_RUNTIME=1|test_exceptions_typed
 DIFF|diff_test_aborting_new|test_aborting_new.cpp|-O1 -fexceptions|

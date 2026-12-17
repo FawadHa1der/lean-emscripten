@@ -8,6 +8,7 @@ import LeanEmscripten.Diagnostics
 import LeanEmscripten.Settings
 import LeanEmscripten.Cmdline
 import LeanEmscripten.Cache
+import LeanEmscripten.TempFiles
 import LeanEmscripten.Wasm.Types
 import LeanEmscripten.Wasm.Parser
 import LeanEmscripten.Wasm.Encoder
@@ -673,15 +674,32 @@ private def runJsifyNode (cfg : Config) (s : SettingsManager) (_srcDir : System.
   let nodeBin := cfg.nodeJs[0]?.getD "node"
   let nodeArgs := cfg.nodeJs.extract 1 cfg.nodeJs.size
   let defInc := dedupPreserveOrder ((s.getList "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE") ++ #["$wasmMemory", "$wasmTable"])
-  let sForNode := s.setRaw "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE" (.list defInc)
-  let settingsFile := System.FilePath.mk (s!"/tmp/lean_emcc_settings_{(← IO.monoNanosNow)}.json")
-  let settingsJson := (sForNode.externalDict).compress
-  IO.FS.writeFile settingsFile settingsJson
-  let res ← IO.Process.output {
-    cmd := nodeBin
-    args := nodeArgs ++ #[compilerMjs.toString, settingsFile.toString]
-  }
-  try IO.FS.removeFile settingsFile catch _ => pure ()
+  let mut sForNode := s.setRaw "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE" (.list defInc)
+  let sysLibDir := cfg.pathFromRoot "src/lib"
+  let mut extraSysLibs : Array String := #[]
+  if sForNode.getBool "PTHREADS" then extraSysLibs := extraSysLibs.push "libpthread.js"
+  else extraSysLibs := extraSysLibs.push "libpthread_stub.js"
+  if sForNode.getBool "WASM_WORKERS" || (sForNode.getBool "SHARED_MEMORY" && !sForNode.getBool "PTHREADS") then
+    extraSysLibs := extraSysLibs.push "libwasm_worker.js"
+  if sForNode.getBool "AUDIO_WORKLET" then extraSysLibs := extraSysLibs.push "libwebaudio.js"
+  if sForNode.getBool "FETCH" then extraSysLibs := extraSysLibs.push "libfetch.js"
+  if sForNode.getBool "EMBIND" then
+    extraSysLibs := extraSysLibs ++ #["libembind_shared.js", "libemval.js", "libembind.js"]
+  let userJsLibs := (sForNode.getList "JS_LIBRARIES").map fun p => (Js.resolveUserJsLibrary sysLibDir p).toString
+  let jsLibs := dedupPreserveOrder ((extraSysLibs.map fun (f : String) => (sysLibDir / f).toString) ++ userJsLibs)
+  sForNode := sForNode.setRaw "JS_LIBRARIES" (.list jsLibs)
+  let tmpMgr ← TempFiles.create
+  let res ←
+    try
+      let settingsFile ← tmpMgr.get ".json" "lean_emcc_settings_"
+      let settingsJson := (sForNode.externalDict).compress
+      IO.FS.writeFile settingsFile settingsJson
+      IO.Process.output {
+        cmd := nodeBin
+        args := nodeArgs ++ #[compilerMjs.toString, settingsFile.toString]
+      }
+    finally
+      tmpMgr.clean
   if res.exitCode != 0 then
     throw (IO.userError s!"--js-eval=node compiler.mjs failed (exit {res.exitCode}):\n{res.stderr}")
   let out := res.stdout

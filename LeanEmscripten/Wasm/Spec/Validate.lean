@@ -68,6 +68,7 @@ structure CtrlFrame where
   resultTypes : Array ValType
   height      : Nat
   unreachable : Bool := false
+  hasCatchAll : Bool := false
   deriving Repr
 
 /-- Label arity expected when branching (`br`/`br_if`/`br_table`) to `frame`. -/
@@ -87,10 +88,26 @@ def vtypeCompat : VType → VType → Bool
   | _, .any => true
   | .known a, .known b => valTypeCompat a b
 
-/-- Mutable-free validator state for a single function body. -/
+def isRefValType : ValType → Bool
+  | .funcref | .externref | .exnref | .ref _ _ => true
+  | _ => false
+
+def isNumericOrVecValType (vt : ValType) : Bool :=
+  !isRefValType vt
+
+def isRefVType : VType → Bool
+  | .any => true
+  | .known vt => isRefValType vt
+
+def isNumericOrVecVType : VType → Bool
+  | .any => true
+  | .known vt => isNumericOrVecValType vt
+
+/-- Mutable-free validator state for a single function body (O(1) `opdCount` tracking). -/
 structure ValState where
-  opds  : List VType
-  ctrls : List CtrlFrame
+  opds     : List VType
+  ctrls    : List CtrlFrame
+  opdCount : Nat := 0
 
 def ValState.isUnreachable (st : ValState) : Bool :=
   match st.ctrls with
@@ -102,9 +119,13 @@ def ValState.ctrlHeight (st : ValState) : Nat :=
   | top :: _ => top.height
   | [] => 0
 
-/-- Pop a single operand expected to match `expected` (respecting stack polymorphism). -/
+/-- Push a single operand in O(1). -/
+@[inline] def pushOpd (st : ValState) (vt : VType) : ValState :=
+  { st with opds := vt :: st.opds, opdCount := st.opdCount + 1 }
+
+/-- Pop a single operand expected to match `expected` (O(1) height check, respecting stack polymorphism). -/
 def popOpd (st : ValState) (expected : VType) : Except String (VType × ValState) :=
-  if st.opds.length == st.ctrlHeight then
+  if st.opdCount == st.ctrlHeight then
     if st.isUnreachable then
       .ok (.any, st)
     else
@@ -114,9 +135,17 @@ def popOpd (st : ValState) (expected : VType) : Except String (VType × ValState
     | [] => .error "operand stack underflow"
     | actual :: rest =>
       if vtypeCompat actual expected then
-        .ok (actual, { st with opds := rest })
+        .ok (actual, { st with opds := rest, opdCount := st.opdCount - 1 })
       else
         .error "operand type mismatch"
+
+/-- Pop `k` operands of arbitrary type (respecting `unreachable` stack polymorphism). -/
+def popAnyOpds (k : Nat) (st : ValState) : Except String ValState :=
+  match k with
+  | 0 => .ok st
+  | k' + 1 => do
+    let (_, st') ← popOpd st .any
+    popAnyOpds k' st'
 
 /-- Pop an array of expected operand types in reverse (top-of-stack = last element). -/
 def popOpds (st : ValState) (tys : Array ValType) : Except String ValState :=
@@ -134,14 +163,14 @@ def popOpds (st : ValState) (tys : Array ValType) : Except String ValState :=
 
 /-- Push an array of `ValType`s onto the operand stack. -/
 def pushOpds (st : ValState) (tys : Array ValType) : ValState :=
-  tys.foldl (init := st) fun acc vt => { acc with opds := .known vt :: acc.opds }
+  tys.foldl (init := st) fun acc vt => pushOpd acc (.known vt)
 
 /-- Mark the current control frame unreachable and reset operand stack to frame height. -/
 def markUnreachable (st : ValState) : ValState :=
   match st.ctrls with
   | top :: rest =>
-    let trimmed := st.opds.drop (st.opds.length - top.height)
-    { opds := trimmed, ctrls := { top with unreachable := true } :: rest }
+    let trimmed := st.opds.drop (st.opdCount - top.height)
+    { opds := trimmed, ctrls := { top with unreachable := true } :: rest, opdCount := top.height }
   | [] => st
 
 /-- Check that `depth` labels exist and retrieve the target `CtrlFrame`. -/
@@ -161,7 +190,7 @@ def validDelegateDepth (st : ValState) (depth : Nat) : Bool :=
     top.kind == .tryLegacy && depth < rest.length
   | [] => false
 
-/-- Collect total imported + defined counts & global types for fast O(1) validation lookups. -/
+/-- Collect total imported + defined counts & pre-indexed lookup tables for fast O(1) validation. -/
 structure ModuleValidationCtx where
   mod          : WasmModule
   numTypes     : Nat
@@ -174,6 +203,8 @@ structure ModuleValidationCtx where
   memIndexTys  : Array ValType
   tblIndexTys  : Array ValType
   tblElemTys   : Array ValType
+  tagTypes     : Array (Option FuncType) := #[]
+  flatSubTypes : Array SubType := #[]
 
 /-- Build `ModuleValidationCtx` purely from `WasmModule` (`0 partial`, `0 !`). -/
 def buildValidationCtx (m : WasmModule) : ModuleValidationCtx :=
@@ -192,6 +223,11 @@ def buildValidationCtx (m : WasmModule) : ModuleValidationCtx :=
     | .table tt => some (limitsIndexValType tt.limits, tt.elemType)
     | _ => none
   let defTbls : Array (ValType × ValType) := m.tables.map fun tt => (limitsIndexValType tt.limits, tt.elemType)
+  let impTagTys : Array (Option FuncType) := m.imports.filterMap fun imp =>
+    match imp.desc with
+    | .tag tt => some (m.types[tt.typeIdx]?)
+    | _ => none
+  let defTagTys : Array (Option FuncType) := m.tags.map fun tt => m.types[tt.typeIdx]?
   {
     mod := m
     numTypes := m.types.size
@@ -199,24 +235,20 @@ def buildValidationCtx (m : WasmModule) : ModuleValidationCtx :=
     numTables := impTbls.size + defTbls.size
     numMems := impMems.size + defMems.size
     numGlobals := impGlobals.size + defGlobals.size
-    numTags := m.numImportedTags + m.tags.size
+    numTags := impTagTys.size + defTagTys.size
     globalTypes := impGlobals ++ defGlobals
     memIndexTys := impMems ++ defMems
     tblIndexTys := (impTbls ++ defTbls).map (·.1)
     tblElemTys := (impTbls ++ defTbls).map (·.2)
+    tagTypes := impTagTys ++ defTagTys
+    flatSubTypes := m.flatSubTypes
   }
 
-/-- Look up the `FuncType` of tag index `tagIdx` (across imported + defined tags). -/
+/-- Look up the `FuncType` of tag index `tagIdx` in O(1) (across imported + defined tags). -/
 def getTagFuncType? (ctx : ModuleValidationCtx) (tagIdx : Nat) : Option FuncType :=
-  let impTags : Array Nat := ctx.mod.imports.filterMap fun imp =>
-    match imp.desc with
-    | .tag tt => some tt.typeIdx
-    | _ => none
-  let tidxOpt : Option Nat :=
-    match impTags[tagIdx]? with
-    | some ti => some ti
-    | none => (ctx.mod.tags[tagIdx - impTags.size]?).map (·.typeIdx)
-  tidxOpt.bind fun ti => ctx.mod.types[ti]?
+  match ctx.tagTypes[tagIdx]? with
+  | some ftOpt => ftOpt
+  | none => none
 
 /-- Validate a single `Wasm.Instr` against `ctx`, `locals`, `fnResults`, and `st`. -/
 def validateInstr (ctx : ModuleValidationCtx) (locals : Array ValType) (fnResults : Array ValType)
@@ -230,9 +262,9 @@ def validateInstr (ctx : ModuleValidationCtx) (locals : Array ValType) (fnResult
       if top.kind != .«if» then .error "else without matching if"
       else do
         let st1 ← popOpds st top.resultTypes
-        if st1.opds.length != top.height then .error "if-then branch stack height mismatch before else"
+        if st1.opdCount != top.height then .error "if-then branch stack height mismatch before else"
         let elseFrame : CtrlFrame := { top with kind := .«else», unreachable := false }
-        let st2 : ValState := { opds := st1.opds, ctrls := elseFrame :: rest }
+        let st2 : ValState := { opds := st1.opds, ctrls := elseFrame :: rest, opdCount := st1.opdCount }
         .ok (pushOpds st2 top.paramTypes)
     | [] => .error "else with empty control stack"
   | .simple 0x0b => -- end
@@ -242,8 +274,8 @@ def validateInstr (ctx : ModuleValidationCtx) (locals : Array ValType) (fnResult
       if top.kind == .«if» && top.paramTypes != top.resultTypes then
         .error "if without else must have identical param and result types"
       let st1 ← popOpds st top.resultTypes
-      if st1.opds.length != top.height then .error "block end stack height mismatch"
-      let st2 : ValState := { opds := st1.opds, ctrls := rest }
+      if st1.opdCount != top.height then .error "block end stack height mismatch"
+      let st2 : ValState := { opds := st1.opds, ctrls := rest, opdCount := st1.opdCount }
       .ok (pushOpds st2 top.resultTypes)
     | [] => .error "extra end instruction"
   | .simple 0x0f => do -- return
@@ -252,36 +284,44 @@ def validateInstr (ctx : ModuleValidationCtx) (locals : Array ValType) (fnResult
   | .simple 0x1a => do -- drop
     let (_, st1) ← popOpd st .any
     .ok st1
-  | .simple 0x1b => do -- select (untyped numeric)
+  | .simple 0x1b => do -- select (untyped numeric/vector ONLY — rejects ref types, FA2!)
     let (_, st1) ← popOpd st (.known .i32)
     let (t2, st2) ← popOpd st1 .any
-    let (t1, st3) ← popOpd st2 t2
-    let resT := match t1, t2 with | .any, t => t | t, _ => t
-    .ok { st3 with opds := resT :: st3.opds }
-  | .simple 0x19 => -- catch_all (Legacy EH)
+    if !isNumericOrVecVType t2 then
+      .error "untyped select does not accept reference types"
+    else do
+      let (t1, st3) ← popOpd st2 t2
+      if !isNumericOrVecVType t1 then
+        .error "untyped select does not accept reference types"
+      else
+        let resT := match t1, t2 with | .any, t => t | t, _ => t
+        .ok (pushOpd st3 resT)
+  | .simple 0x19 => -- catch_all (Legacy EH — rejects duplicate catch_all, FA6!)
     match st.ctrls with
     | top :: rest =>
       if top.kind != .tryLegacy && top.kind != .catchLegacy then
         .error "catch_all outside try block"
+      else if top.hasCatchAll then
+        .error "duplicate catch_all in try block"
       else do
         let st1 ← popOpds st top.resultTypes
-        if st1.opds.length != top.height then .error "try/catch stack height mismatch before catch_all"
-        let cFrame : CtrlFrame := { top with kind := .catchLegacy, unreachable := false }
-        .ok { opds := st1.opds, ctrls := cFrame :: rest }
+        if st1.opdCount != top.height then .error "try/catch stack height mismatch before catch_all"
+        let cFrame : CtrlFrame := { top with kind := .catchLegacy, unreachable := false, hasCatchAll := true }
+        .ok { opds := st1.opds, ctrls := cFrame :: rest, opdCount := st1.opdCount }
     | [] => .error "catch_all with empty control stack"
   | .block bt =>
     match resolveBlockType ctx.mod bt with
     | none => .error "invalid block type"
     | some (ps, rs) => do
       let st1 ← popOpds st ps
-      let frame : CtrlFrame := { kind := .block, paramTypes := ps, resultTypes := rs, height := st1.opds.length }
+      let frame : CtrlFrame := { kind := .block, paramTypes := ps, resultTypes := rs, height := st1.opdCount }
       .ok (pushOpds { st1 with ctrls := frame :: st1.ctrls } ps)
   | .loop bt =>
     match resolveBlockType ctx.mod bt with
     | none => .error "invalid loop type"
     | some (ps, rs) => do
       let st1 ← popOpds st ps
-      let frame : CtrlFrame := { kind := .loop, paramTypes := ps, resultTypes := rs, height := st1.opds.length }
+      let frame : CtrlFrame := { kind := .loop, paramTypes := ps, resultTypes := rs, height := st1.opdCount }
       .ok (pushOpds { st1 with ctrls := frame :: st1.ctrls } ps)
   | .«if» bt =>
     match resolveBlockType ctx.mod bt with
@@ -289,27 +329,29 @@ def validateInstr (ctx : ModuleValidationCtx) (locals : Array ValType) (fnResult
     | some (ps, rs) => do
       let (_, st0) ← popOpd st (.known .i32)
       let st1 ← popOpds st0 ps
-      let frame : CtrlFrame := { kind := .«if», paramTypes := ps, resultTypes := rs, height := st1.opds.length }
+      let frame : CtrlFrame := { kind := .«if», paramTypes := ps, resultTypes := rs, height := st1.opdCount }
       .ok (pushOpds { st1 with ctrls := frame :: st1.ctrls } ps)
   | .tryLegacy bt =>
     match resolveBlockType ctx.mod bt with
     | none => .error "invalid try block type"
     | some (ps, rs) => do
       let st1 ← popOpds st ps
-      let frame : CtrlFrame := { kind := .tryLegacy, paramTypes := ps, resultTypes := rs, height := st1.opds.length }
+      let frame : CtrlFrame := { kind := .tryLegacy, paramTypes := ps, resultTypes := rs, height := st1.opdCount }
       .ok (pushOpds { st1 with ctrls := frame :: st1.ctrls } ps)
   | .catchLegacy tagIdx =>
     match st.ctrls with
     | top :: rest =>
       if top.kind != .tryLegacy && top.kind != .catchLegacy then
         .error "catch outside try block"
+      else if top.hasCatchAll then
+        .error "catch after catch_all is invalid"
       else match getTagFuncType? ctx tagIdx with
       | none => .error s!"out-of-bounds tag index {tagIdx} in catch"
       | some tft => do
         let st1 ← popOpds st top.resultTypes
-        if st1.opds.length != top.height then .error "try/catch stack height mismatch before catch"
+        if st1.opdCount != top.height then .error "try/catch stack height mismatch before catch"
         let cFrame : CtrlFrame := { top with kind := .catchLegacy, unreachable := false }
-        .ok (pushOpds { opds := st1.opds, ctrls := cFrame :: rest } tft.params)
+        .ok (pushOpds { opds := st1.opds, ctrls := cFrame :: rest, opdCount := st1.opdCount } tft.params)
     | [] => .error "catch with empty control stack"
   | .delegate depth =>
     if !validDelegateDepth st depth then
@@ -317,8 +359,8 @@ def validateInstr (ctx : ModuleValidationCtx) (locals : Array ValType) (fnResult
     else match st.ctrls with
     | top :: rest => do
       let st1 ← popOpds st top.resultTypes
-      if st1.opds.length != top.height then .error "delegate stack height mismatch"
-      .ok (pushOpds { opds := st1.opds, ctrls := rest } top.resultTypes)
+      if st1.opdCount != top.height then .error "delegate stack height mismatch"
+      .ok (pushOpds { opds := st1.opds, ctrls := rest, opdCount := st1.opdCount } top.resultTypes)
     | [] => .error "delegate with empty control stack"
   | .rethrow depth =>
     if !validRethrowDepth st depth then
@@ -329,21 +371,34 @@ def validateInstr (ctx : ModuleValidationCtx) (locals : Array ValType) (fnResult
     match resolveBlockType ctx.mod bt with
     | none => .error "invalid try_table block type"
     | some (ps, rs) => do
-      -- Validate every catch clause tag & label depth against enclosing stack BEFORE pushing tryTable
+      -- Validate every catch clause tag, label depth, AND payload-to-label type match (FA8!)
       for cl in catches do
-        let (lblDepth, expectTag) : Nat × Option Nat :=
+        let (lblDepth, payloadTys) : Nat × Array ValType ←
           match cl with
-          | .catch t l => (l, some t)
-          | .catchRef t l => (l, some t)
-          | .catchAll l => (l, none)
-          | .catchAllRef l => (l, none)
-        if st.ctrls[lblDepth]?.isNone then
-          throw s!"try_table catch label depth {lblDepth} out of bounds"
-        if let some ti := expectTag then
-          if ti >= ctx.numTags then
-            throw s!"try_table catch tag index {ti} out of bounds"
+          | .catch t l =>
+            match getTagFuncType? ctx t with
+            | some tft => pure (l, tft.params)
+            | none => throw s!"try_table catch tag index {t} out of bounds"
+          | .catchRef t l =>
+            match getTagFuncType? ctx t with
+            | some tft => pure (l, tft.params.push .exnref)
+            | none => throw s!"try_table catch_ref tag index {t} out of bounds"
+          | .catchAll l => pure (l, #[])
+          | .catchAllRef l => pure (l, #[.exnref])
+        match st.ctrls[lblDepth]? with
+        | none => throw s!"try_table catch label depth {lblDepth} out of bounds"
+        | some target =>
+          let lblTys := target.labelTypes
+          if payloadTys.size != lblTys.size then
+            throw s!"try_table catch payload arity mismatch ({payloadTys.size} vs {lblTys.size})"
+          for k in [:payloadTys.size] do
+            match payloadTys[k]?, lblTys[k]? with
+            | some pt, some lt =>
+              if !valTypeCompat pt lt then
+                throw "try_table catch payload type mismatch with target label"
+            | _, _ => pure ()
       let st1 ← popOpds st ps
-      let frame : CtrlFrame := { kind := .tryTable, paramTypes := ps, resultTypes := rs, height := st1.opds.length }
+      let frame : CtrlFrame := { kind := .tryTable, paramTypes := ps, resultTypes := rs, height := st1.opdCount }
       .ok (pushOpds { st1 with ctrls := frame :: st1.ctrls } ps)
   | .throw tagIdx =>
     match getTagFuncType? ctx tagIdx with
@@ -372,14 +427,22 @@ def validateInstr (ctx : ModuleValidationCtx) (locals : Array ValType) (fnResult
     | none => .error s!"br_table default depth {defaultLbl} out of bounds"
     | some defTarget => do
       let (_, st0) ← popOpd st (.known .i32)
-      let defArity := defTarget.labelTypes.size
+      let defTys := defTarget.labelTypes
       for lbl in labels do
         match getCtrlAt st0 lbl with
         | none => throw s!"br_table label depth {lbl} out of bounds"
         | some t =>
-          if t.labelTypes.size != defArity then
+          let tTys := t.labelTypes
+          if tTys.size != defTys.size then
             throw "br_table target label arity mismatch"
-      let st1 ← popOpds st0 defTarget.labelTypes
+          -- Check exact label type compatibility across all br_table targets (FA1!)
+          for k in [:defTys.size] do
+            match tTys[k]?, defTys[k]? with
+            | some lt, some dt =>
+              if !valTypeCompat lt dt then
+                throw "br_table target label type mismatch"
+            | _, _ => pure ()
+      let st1 ← popOpds st0 defTys
       .ok (markUnreachable st1)
   | .call fidx =>
     match ctx.mod.getFunctionType? fidx with
@@ -443,11 +506,11 @@ def validateInstr (ctx : ModuleValidationCtx) (locals : Array ValType) (fnResult
         let (_, st1) ← popOpd st (.known .i32)
         let (_, st2) ← popOpd st1 (.known vt)
         let (_, st3) ← popOpd st2 (.known vt)
-        .ok { st3 with opds := .known vt :: st3.opds }
+        .ok (pushOpd st3 (.known vt))
     | none => .error "empty typed select"
   | .localGet idx =>
     match locals[idx]? with
-    | some vt => .ok { st with opds := .known vt :: st.opds }
+    | some vt => .ok (pushOpd st (.known vt))
     | none => .error s!"local.get index {idx} out of bounds"
   | .localSet idx =>
     match locals[idx]? with
@@ -459,11 +522,11 @@ def validateInstr (ctx : ModuleValidationCtx) (locals : Array ValType) (fnResult
     match locals[idx]? with
     | some vt => do
       let (_, st1) ← popOpd st (.known vt)
-      .ok { st1 with opds := .known vt :: st1.opds }
+      .ok (pushOpd st1 (.known vt))
     | none => .error s!"local.tee index {idx} out of bounds"
   | .globalGet idx =>
     match ctx.globalTypes[idx]? with
-    | some (vt, _) => .ok { st with opds := .known vt :: st.opds }
+    | some (vt, _) => .ok (pushOpd st (.known vt))
     | none => .error s!"global.get index {idx} out of bounds"
   | .globalSet idx =>
     match ctx.globalTypes[idx]? with
@@ -476,7 +539,7 @@ def validateInstr (ctx : ModuleValidationCtx) (locals : Array ValType) (fnResult
     match ctx.tblIndexTys[tblIdx]?, ctx.tblElemTys[tblIdx]? with
     | some idxTy, some elemTy => do
       let (_, st1) ← popOpd st (.known idxTy)
-      .ok { st1 with opds := .known elemTy :: st1.opds }
+      .ok (pushOpd st1 (.known elemTy))
     | _, _ => .error s!"table.get table {tblIdx} out of bounds"
   | .tableSet tblIdx =>
     match ctx.tblIndexTys[tblIdx]?, ctx.tblElemTys[tblIdx]? with
@@ -485,10 +548,10 @@ def validateInstr (ctx : ModuleValidationCtx) (locals : Array ValType) (fnResult
       let (_, st2) ← popOpd st1 (.known idxTy)
       .ok st2
     | _, _ => .error s!"table.set table {tblIdx} out of bounds"
-  | .i32Const _ => .ok { st with opds := .known .i32 :: st.opds }
-  | .i64Const _ => .ok { st with opds := .known .i64 :: st.opds }
-  | .f32Const _ => .ok { st with opds := .known .f32 :: st.opds }
-  | .f64Const _ => .ok { st with opds := .known .f64 :: st.opds }
+  | .i32Const _ => .ok (pushOpd st (.known .i32))
+  | .i64Const _ => .ok (pushOpd st (.known .i64))
+  | .f32Const _ => .ok (pushOpd st (.known .f32))
+  | .f64Const _ => .ok (pushOpd st (.known .f64))
   | .refNull ht =>
     if ht >= 0 && ht.toNat >= ctx.numTypes then
       .error s!"ref.null type index {ht} out of bounds" -- catches #31!
@@ -498,10 +561,10 @@ def validateInstr (ctx : ModuleValidationCtx) (locals : Array ValType) (fnResult
         else if ht == -17 then .externref
         else if ht == -23 then .exnref
         else .ref true ht
-      .ok { st with opds := .known vt :: st.opds }
+      .ok (pushOpd st (.known vt))
   | .refFunc fidx =>
     if fidx >= ctx.numFuncs then .error s!"ref.func index {fidx} out of bounds"
-    else .ok { st with opds := .known .funcref :: st.opds }
+    else .ok (pushOpd st (.known .funcref))
   | .memOp op ma =>
     let memIdx := ma.memIdx.getD 0
     match ctx.memIndexTys[memIdx]? with
@@ -516,7 +579,7 @@ def validateInstr (ctx : ModuleValidationCtx) (locals : Array ValType) (fnResult
           else .f64
         do
           let (_, st1) ← popOpd st (.known addrTy) -- enforces memory64 i64 vs memory32 i32! (#34)
-          .ok { st1 with opds := .known resTy :: st1.opds }
+          .ok (pushOpd st1 (.known resTy))
       else if opN >= 0x36 && opN <= 0x3e then -- stores
         let valTy : ValType :=
           if opN == 0x36 || opN == 0x3a || opN == 0x3b then .i32
@@ -530,13 +593,13 @@ def validateInstr (ctx : ModuleValidationCtx) (locals : Array ValType) (fnResult
       else .error s!"unknown memOp opcode 0x{Nat.toDigits 16 opN |> String.ofList}"
   | .memorySize memIdx =>
     match ctx.memIndexTys[memIdx]? with
-    | some idxTy => .ok { st with opds := .known idxTy :: st.opds }
+    | some idxTy => .ok (pushOpd st (.known idxTy))
     | none => .error s!"memory.size index {memIdx} out of bounds"
   | .memoryGrow memIdx =>
     match ctx.memIndexTys[memIdx]? with
     | some idxTy => do
       let (_, st1) ← popOpd st (.known idxTy)
-      .ok { st1 with opds := .known idxTy :: st1.opds }
+      .ok (pushOpd st1 (.known idxTy))
     | none => .error s!"memory.grow index {memIdx} out of bounds"
   | .memoryInit dataIdx memIdx =>
     if dataIdx >= ctx.mod.datas.size then .error s!"memory.init data index {dataIdx} out of bounds"
@@ -595,11 +658,11 @@ def validateInstr (ctx : ModuleValidationCtx) (locals : Array ValType) (fnResult
     | some idxTy, some elemTy => do
       let (_, st1) ← popOpd st (.known idxTy)
       let (_, st2) ← popOpd st1 (.known elemTy)
-      .ok { st2 with opds := .known idxTy :: st2.opds }
+      .ok (pushOpd st2 (.known idxTy))
     | _, _ => .error s!"table.grow table {tblIdx} out of bounds"
   | .tableSize tblIdx =>
     match ctx.tblIndexTys[tblIdx]? with
-    | some idxTy => .ok { st with opds := .known idxTy :: st.opds }
+    | some idxTy => .ok (pushOpd st (.known idxTy))
     | none => .error s!"table.size table {tblIdx} out of bounds"
   | .tableFill tblIdx =>
     match ctx.tblIndexTys[tblIdx]?, ctx.tblElemTys[tblIdx]? with
@@ -610,115 +673,199 @@ def validateInstr (ctx : ModuleValidationCtx) (locals : Array ValType) (fnResult
       .ok st3
     | _, _ => .error s!"table.fill table {tblIdx} out of bounds"
   | .fcNoImm sub =>
-    let (inT, outT) : ValType × ValType :=
-      match sub with
-      | 0 | 1 => (.f32, .i32)
-      | 2 | 3 => (.f64, .i32)
-      | 4 | 5 => (.f32, .i64)
-      | _     => (.f64, .i64)
-    do
-      let (_, st1) ← popOpd st (.known inT)
-      .ok { st1 with opds := .known outT :: st1.opds }
+    match sub with
+    | 0 | 1 => do let (_, st1) ← popOpd st (.known .f32); .ok (pushOpd st1 (.known .i32))
+    | 2 | 3 => do let (_, st1) ← popOpd st (.known .f64); .ok (pushOpd st1 (.known .i32))
+    | 4 | 5 => do let (_, st1) ← popOpd st (.known .f32); .ok (pushOpd st1 (.known .i64))
+    | 6 | 7 => do let (_, st1) ← popOpd st (.known .f64); .ok (pushOpd st1 (.known .i64))
+    | _ => .error s!"unknown 0xfc sub-opcode {sub}"
   | .simple op =>
     let n := op.toNat
-    if n == 0x45 then do let (_, s1) ← popOpd st (.known .i32); .ok { s1 with opds := .known .i32 :: s1.opds }
-    else if n >= 0x46 && n <= 0x4f then do let (_, s1) ← popOpd st (.known .i32); let (_, s2) ← popOpd s1 (.known .i32); .ok { s2 with opds := .known .i32 :: s2.opds }
-    else if n == 0x50 then do let (_, s1) ← popOpd st (.known .i64); .ok { s1 with opds := .known .i32 :: s1.opds }
-    else if n >= 0x51 && n <= 0x5a then do let (_, s1) ← popOpd st (.known .i64); let (_, s2) ← popOpd s1 (.known .i64); .ok { s2 with opds := .known .i32 :: s2.opds }
-    else if n >= 0x5b && n <= 0x60 then do let (_, s1) ← popOpd st (.known .f32); let (_, s2) ← popOpd s1 (.known .f32); .ok { s2 with opds := .known .i32 :: s2.opds }
-    else if n >= 0x61 && n <= 0x66 then do let (_, s1) ← popOpd st (.known .f64); let (_, s2) ← popOpd s1 (.known .f64); .ok { s2 with opds := .known .i32 :: s2.opds }
-    else if n >= 0x67 && n <= 0x69 then do let (_, s1) ← popOpd st (.known .i32); .ok { s1 with opds := .known .i32 :: s1.opds }
-    else if n >= 0x6a && n <= 0x78 then do let (_, s1) ← popOpd st (.known .i32); let (_, s2) ← popOpd s1 (.known .i32); .ok { s2 with opds := .known .i32 :: s2.opds }
-    else if n >= 0x79 && n <= 0x7b then do let (_, s1) ← popOpd st (.known .i64); .ok { s1 with opds := .known .i64 :: s1.opds }
-    else if n >= 0x7c && n <= 0x8a then do let (_, s1) ← popOpd st (.known .i64); let (_, s2) ← popOpd s1 (.known .i64); .ok { s2 with opds := .known .i64 :: s2.opds }
-    else if n >= 0x8b && n <= 0x91 then do let (_, s1) ← popOpd st (.known .f32); .ok { s1 with opds := .known .f32 :: s1.opds }
-    else if n >= 0x92 && n <= 0x98 then do let (_, s1) ← popOpd st (.known .f32); let (_, s2) ← popOpd s1 (.known .f32); .ok { s2 with opds := .known .f32 :: s2.opds }
-    else if n >= 0x99 && n <= 0x9f then do let (_, s1) ← popOpd st (.known .f64); .ok { s1 with opds := .known .f64 :: s1.opds }
-    else if n >= 0xa0 && n <= 0xa6 then do let (_, s1) ← popOpd st (.known .f64); let (_, s2) ← popOpd s1 (.known .f64); .ok { s2 with opds := .known .f64 :: s2.opds }
-    else if n == 0xa7 then do let (_, s1) ← popOpd st (.known .i64); .ok { s1 with opds := .known .i32 :: s1.opds }
-    else if n == 0xa8 || n == 0xa9 || n == 0xbc then do let (_, s1) ← popOpd st (.known .f32); .ok { s1 with opds := .known .i32 :: s1.opds }
-    else if n == 0xaa || n == 0xab then do let (_, s1) ← popOpd st (.known .f64); .ok { s1 with opds := .known .i32 :: s1.opds }
-    else if n == 0xac || n == 0xad then do let (_, s1) ← popOpd st (.known .i32); .ok { s1 with opds := .known .i64 :: s1.opds }
-    else if n == 0xae || n == 0xaf then do let (_, s1) ← popOpd st (.known .f32); .ok { s1 with opds := .known .i64 :: s1.opds }
-    else if n == 0xb0 || n == 0xb1 || n == 0xbd then do let (_, s1) ← popOpd st (.known .f64); .ok { s1 with opds := .known .i64 :: s1.opds }
-    else if n == 0xb2 || n == 0xb3 || n == 0xbe then do let (_, s1) ← popOpd st (.known .i32); .ok { s1 with opds := .known .f32 :: s1.opds }
-    else if n == 0xb4 || n == 0xb5 then do let (_, s1) ← popOpd st (.known .i64); .ok { s1 with opds := .known .f32 :: s1.opds }
-    else if n == 0xb6 then do let (_, s1) ← popOpd st (.known .f64); .ok { s1 with opds := .known .f32 :: s1.opds }
-    else if n == 0xb7 || n == 0xb8 then do let (_, s1) ← popOpd st (.known .i32); .ok { s1 with opds := .known .f64 :: s1.opds }
-    else if n == 0xb9 || n == 0xba || n == 0xbf then do let (_, s1) ← popOpd st (.known .i64); .ok { s1 with opds := .known .f64 :: s1.opds }
-    else if n == 0xbb then do let (_, s1) ← popOpd st (.known .f32); .ok { s1 with opds := .known .f64 :: s1.opds }
-    else if n >= 0xc0 && n <= 0xc1 then do let (_, s1) ← popOpd st (.known .i32); .ok { s1 with opds := .known .i32 :: s1.opds }
-    else if n >= 0xc2 && n <= 0xc4 then do let (_, s1) ← popOpd st (.known .i64); .ok { s1 with opds := .known .i64 :: s1.opds }
-    else if n == 0xd1 then do let (_, s1) ← popOpd st .any; .ok { s1 with opds := .known .i32 :: s1.opds }
-    else if n == 0xd3 then do let (_, s1) ← popOpd st .any; let (_, s2) ← popOpd s1 .any; .ok { s2 with opds := .known .i32 :: s2.opds }
-    else if n == 0xd4 then do let (t, s1) ← popOpd st .any; .ok { s1 with opds := t :: s1.opds }
-    else .ok st
-  -- SIMD, Atomics, and GC instructions
+    if n == 0x45 then do let (_, s1) ← popOpd st (.known .i32); .ok (pushOpd s1 (.known .i32))
+    else if n >= 0x46 && n <= 0x4f then do let (_, s1) ← popOpd st (.known .i32); let (_, s2) ← popOpd s1 (.known .i32); .ok (pushOpd s2 (.known .i32))
+    else if n == 0x50 then do let (_, s1) ← popOpd st (.known .i64); .ok (pushOpd s1 (.known .i32))
+    else if n >= 0x51 && n <= 0x5a then do let (_, s1) ← popOpd st (.known .i64); let (_, s2) ← popOpd s1 (.known .i64); .ok (pushOpd s2 (.known .i32))
+    else if n >= 0x5b && n <= 0x60 then do let (_, s1) ← popOpd st (.known .f32); let (_, s2) ← popOpd s1 (.known .f32); .ok (pushOpd s2 (.known .i32))
+    else if n >= 0x61 && n <= 0x66 then do let (_, s1) ← popOpd st (.known .f64); let (_, s2) ← popOpd s1 (.known .f64); .ok (pushOpd s2 (.known .i32))
+    else if n >= 0x67 && n <= 0x69 then do let (_, s1) ← popOpd st (.known .i32); .ok (pushOpd s1 (.known .i32))
+    else if n >= 0x6a && n <= 0x78 then do let (_, s1) ← popOpd st (.known .i32); let (_, s2) ← popOpd s1 (.known .i32); .ok (pushOpd s2 (.known .i32))
+    else if n >= 0x79 && n <= 0x7b then do let (_, s1) ← popOpd st (.known .i64); .ok (pushOpd s1 (.known .i64))
+    else if n >= 0x7c && n <= 0x8a then do let (_, s1) ← popOpd st (.known .i64); let (_, s2) ← popOpd s1 (.known .i64); .ok (pushOpd s2 (.known .i64))
+    else if n >= 0x8b && n <= 0x91 then do let (_, s1) ← popOpd st (.known .f32); .ok (pushOpd s1 (.known .f32))
+    else if n >= 0x92 && n <= 0x98 then do let (_, s1) ← popOpd st (.known .f32); let (_, s2) ← popOpd s1 (.known .f32); .ok (pushOpd s2 (.known .f32))
+    else if n >= 0x99 && n <= 0x9f then do let (_, s1) ← popOpd st (.known .f64); .ok (pushOpd s1 (.known .f64))
+    else if n >= 0xa0 && n <= 0xa6 then do let (_, s1) ← popOpd st (.known .f64); let (_, s2) ← popOpd s1 (.known .f64); .ok (pushOpd s2 (.known .f64))
+    else if n == 0xa7 then do let (_, s1) ← popOpd st (.known .i64); .ok (pushOpd s1 (.known .i32))
+    else if n == 0xa8 || n == 0xa9 || n == 0xbc then do let (_, s1) ← popOpd st (.known .f32); .ok (pushOpd s1 (.known .i32))
+    else if n == 0xaa || n == 0xab then do let (_, s1) ← popOpd st (.known .f64); .ok (pushOpd s1 (.known .i32))
+    else if n == 0xac || n == 0xad then do let (_, s1) ← popOpd st (.known .i32); .ok (pushOpd s1 (.known .i64))
+    else if n == 0xae || n == 0xaf then do let (_, s1) ← popOpd st (.known .f32); .ok (pushOpd s1 (.known .i64))
+    else if n == 0xb0 || n == 0xb1 || n == 0xbd then do let (_, s1) ← popOpd st (.known .f64); .ok (pushOpd s1 (.known .i64))
+    else if n == 0xb2 || n == 0xb3 || n == 0xbe then do let (_, s1) ← popOpd st (.known .i32); .ok (pushOpd s1 (.known .f32))
+    else if n == 0xb4 || n == 0xb5 then do let (_, s1) ← popOpd st (.known .i64); .ok (pushOpd s1 (.known .f32))
+    else if n == 0xb6 then do let (_, s1) ← popOpd st (.known .f64); .ok (pushOpd s1 (.known .f32))
+    else if n == 0xb7 || n == 0xb8 then do let (_, s1) ← popOpd st (.known .i32); .ok (pushOpd s1 (.known .f64))
+    else if n == 0xb9 || n == 0xba || n == 0xbf then do let (_, s1) ← popOpd st (.known .i64); .ok (pushOpd s1 (.known .f64))
+    else if n == 0xbb then do let (_, s1) ← popOpd st (.known .f32); .ok (pushOpd s1 (.known .f64))
+    else if n >= 0xc0 && n <= 0xc1 then do let (_, s1) ← popOpd st (.known .i32); .ok (pushOpd s1 (.known .i32))
+    else if n >= 0xc2 && n <= 0xc4 then do let (_, s1) ← popOpd st (.known .i64); .ok (pushOpd s1 (.known .i64))
+    else if n == 0xd1 then do -- ref.is_null requires a reference type (rejects i32, FA5!)
+      let (t, s1) ← popOpd st .any
+      if !isRefVType t then .error "ref.is_null expects a reference type"
+      else .ok (pushOpd s1 (.known .i32))
+    else if n == 0xd3 then do -- ref.eq requires two reference types
+      let (t2, s1) ← popOpd st .any
+      let (t1, s2) ← popOpd s1 .any
+      if !isRefVType t1 || !isRefVType t2 then .error "ref.eq expects reference types"
+      else .ok (pushOpd s2 (.known .i32))
+    else if n == 0xd4 then do -- ref.as_non_null requires a reference type
+      let (t, s1) ← popOpd st .any
+      if !isRefVType t then .error "ref.as_non_null expects a reference type"
+      else .ok (pushOpd s1 t)
+    else .error s!"unknown simple opcode 0x{Nat.toDigits 16 n |> String.ofList}"
+  -- SIMD, Atomics, and GC instructions (ALL use polymorphic `popOpd`/`popAnyOpds` — NEVER raw `.drop`!)
   | .simdMem sub ma =>
     let memIdx := ma.memIdx.getD 0
-    if memIdx >= ctx.numMems then .error s!"simdMem memory index {memIdx} out of bounds"
-    else if sub == 11 then do -- v128.store
-      let (_, s1) ← popOpd st (.known .v128)
-      let (_, s2) ← popOpd s1 .any
-      .ok s2
-    else .ok { st with opds := .known .v128 :: st.opds.drop 1 }
+    match ctx.memIndexTys[memIdx]? with
+    | none => .error s!"simdMem memory index {memIdx} out of bounds"
+    | some addrTy =>
+      if sub == 11 then do -- v128.store
+        let (_, s1) ← popOpd st (.known .v128)
+        let (_, s2) ← popOpd s1 (.known addrTy)
+        .ok s2
+      else do -- v128.load*
+        let (_, s1) ← popOpd st (.known addrTy)
+        .ok (pushOpd s1 (.known .v128))
   | .simdMemLane sub ma _ =>
     let memIdx := ma.memIdx.getD 0
-    if memIdx >= ctx.numMems then .error s!"simdMemLane memory index {memIdx} out of bounds"
-    else if sub >= 88 && sub <= 91 then do -- v128.store*_lane
-      let (_, s1) ← popOpd st (.known .v128)
-      let (_, s2) ← popOpd s1 .any
-      .ok s2
-    else .ok { st with opds := .known .v128 :: st.opds.drop 2 }
+    match ctx.memIndexTys[memIdx]? with
+    | none => .error s!"simdMemLane memory index {memIdx} out of bounds"
+    | some addrTy =>
+      if sub >= 88 && sub <= 91 then do -- v128.store*_lane
+        let (_, s1) ← popOpd st (.known .v128)
+        let (_, s2) ← popOpd s1 (.known addrTy)
+        .ok s2
+      else do -- v128.load*_lane: pops v128, addr -> pushes v128
+        let (_, s1) ← popOpd st (.known .v128)
+        let (_, s2) ← popOpd s1 (.known addrTy)
+        .ok (pushOpd s2 (.known .v128))
   | .simdBytes16 sub _ =>
-    if sub == 12 then .ok { st with opds := .known .v128 :: st.opds } -- v128.const
+    if sub == 12 then .ok (pushOpd st (.known .v128)) -- v128.const
     else do -- i8x16.shuffle (13)
       let (_, s1) ← popOpd st (.known .v128)
       let (_, s2) ← popOpd s1 (.known .v128)
-      .ok { s2 with opds := .known .v128 :: s2.opds }
+      .ok (pushOpd s2 (.known .v128))
   | .simdLane sub _ =>
-    if sub >= 21 && sub <= 34 then .ok { st with opds := .any :: st.opds.drop 1 } -- extract_lane
-    else .ok { st with opds := .known .v128 :: st.opds.drop 2 } -- replace_lane
+    if sub >= 21 && sub <= 34 then do -- extract_lane
+      let (_, s1) ← popOpd st (.known .v128)
+      .ok (pushOpd s1 .any)
+    else do -- replace_lane (pops laneVal, v128 -> pushes v128)
+      let (_, s1) ← popOpd st .any
+      let (_, s2) ← popOpd s1 (.known .v128)
+      .ok (pushOpd s2 (.known .v128))
   | .simdNoImm sub =>
     let (pops, pushes) := simdSimpleArity sub
-    let rec popAny (k : Nat) (cur : ValState) : Except String ValState :=
-      match k with
-      | 0 => .ok cur
-      | k' + 1 => do let (_, cur') ← popOpd cur .any; popAny k' cur'
     do
-      let s1 ← popAny pops st
-      let s2 := (List.range pushes).foldl (init := s1) fun acc _ => { acc with opds := .any :: acc.opds }
+      let s1 ← popAnyOpds pops st
+      let s2 := (List.range pushes).foldl (init := s1) fun acc _ => pushOpd acc .any
       .ok s2
   | .atomicFence => .ok st
   | .atomicMem sub ma =>
     let memIdx := ma.memIdx.getD 0
-    if memIdx >= ctx.numMems then .error s!"atomic memory index {memIdx} out of bounds"
-    else if sub == 0 || sub == 1 || sub == 2 then .ok { st with opds := .known .i32 :: st.opds.drop 3 }
-    else if sub >= 0x10 && sub <= 0x16 then .ok { st with opds := .any :: st.opds.drop 1 } -- atomic.load
-    else if sub >= 0x17 && sub <= 0x1d then .ok { st with opds := st.opds.drop 2 } -- atomic.store
-    else if sub >= 0x48 && sub <= 0x4e then .ok { st with opds := .any :: st.opds.drop 3 } -- cmpxchg
-    else .ok { st with opds := .any :: st.opds.drop 2 } -- rmw
-  | .gcNoImm _ => .ok { st with opds := .any :: st.opds.drop 1 }
-  | .gcTypeImm _ ti =>
+    match ctx.memIndexTys[memIdx]? with
+    | none => .error s!"atomic memory index {memIdx} out of bounds"
+    | some addrTy =>
+      if sub == 0 then do -- memory.atomic.notify: pops count:i32, addr -> pushes i32 (2 pops, NOT 3!)
+        let (_, s1) ← popOpd st (.known .i32)
+        let (_, s2) ← popOpd s1 (.known addrTy)
+        .ok (pushOpd s2 (.known .i32))
+      else if sub == 1 then do -- memory.atomic.wait32: pops timeout:i64, expected:i32, addr -> pushes i32
+        let (_, s1) ← popOpd st (.known .i64)
+        let (_, s2) ← popOpd s1 (.known .i32)
+        let (_, s3) ← popOpd s2 (.known addrTy)
+        .ok (pushOpd s3 (.known .i32))
+      else if sub == 2 then do -- memory.atomic.wait64: pops timeout:i64, expected:i64, addr -> pushes i32
+        let (_, s1) ← popOpd st (.known .i64)
+        let (_, s2) ← popOpd s1 (.known .i64)
+        let (_, s3) ← popOpd s2 (.known addrTy)
+        .ok (pushOpd s3 (.known .i32))
+      else if sub >= 0x10 && sub <= 0x16 then do -- atomic.load: pops addr -> pushes val
+        let (_, s1) ← popOpd st (.known addrTy)
+        .ok (pushOpd s1 .any)
+      else if sub >= 0x17 && sub <= 0x1d then do -- atomic.store: pops val, addr -> pushes nothing
+        let (_, s1) ← popOpd st .any
+        let (_, s2) ← popOpd s1 (.known addrTy)
+        .ok s2
+      else if sub >= 0x48 && sub <= 0x4e then do -- cmpxchg: pops repl, expected, addr -> pushes old
+        let (_, s1) ← popOpd st .any
+        let (_, s2) ← popOpd s1 .any
+        let (_, s3) ← popOpd s2 (.known addrTy)
+        .ok (pushOpd s3 .any)
+      else do -- atomic rmw: pops val, addr -> pushes old
+        let (_, s1) ← popOpd st .any
+        let (_, s2) ← popOpd s1 (.known addrTy)
+        .ok (pushOpd s2 .any)
+  | .gcNoImm _ => do
+    let s1 ← popAnyOpds 1 st
+    .ok (pushOpd s1 .any)
+  | .gcTypeImm sub ti =>
     if ti >= ctx.numTypes then .error s!"GC type index {ti} out of bounds"
-    else .ok { st with opds := .any :: st.opds }
-  | .gcTypeFieldImm _ ti _ =>
+    else match sub with
+    | 0 => do -- struct.new: pops numFields operands -> pushes ref
+      let numFields :=
+        match ctx.flatSubTypes[ti]? with
+        | some subt =>
+          match subt.comp with
+          | .struct fs => fs.size
+          | _ => 0
+        | none => 0
+      let s1 ← popAnyOpds numFields st
+      .ok (pushOpd s1 .any)
+    | 1 => .ok (pushOpd st .any) -- struct.new_default
+    | 6 => do let s1 ← popAnyOpds 2 st; .ok (pushOpd s1 .any) -- array.new
+    | 7 => do let s1 ← popAnyOpds 1 st; .ok (pushOpd s1 .any) -- array.new_default
+    | 11 | 12 | 13 => do let s1 ← popAnyOpds 2 st; .ok (pushOpd s1 .any) -- array.get*
+    | 14 => popAnyOpds 3 st -- array.set: pops val, idx, arr -> pushes 0
+    | 16 => popAnyOpds 4 st -- array.fill: pops n, val, d, arr -> pushes 0
+    | _ => do let s1 ← popAnyOpds 1 st; .ok (pushOpd s1 .any)
+  | .gcTypeFieldImm sub ti fieldOrLen =>
     if ti >= ctx.numTypes then .error s!"GC struct/array type index {ti} out of bounds"
-    else .ok { st with opds := .any :: st.opds }
-  | .gcTypeSegImm _ ti _ =>
+    else match sub with
+    | 5 => popAnyOpds 2 st -- struct.set: pops val, structref -> pushes 0
+    | 8 => do let s1 ← popAnyOpds fieldOrLen st; .ok (pushOpd s1 .any) -- array.new_fixed
+    | _ => do let s1 ← popAnyOpds 1 st; .ok (pushOpd s1 .any) -- struct.get/get_s/get_u
+  | .gcTypeSegImm sub ti _ =>
     if ti >= ctx.numTypes then .error s!"GC seg type index {ti} out of bounds"
-    else .ok { st with opds := .any :: st.opds }
+    else match sub with
+    | 17 => popAnyOpds 5 st -- array.copy
+    | 18 | 19 => popAnyOpds 4 st -- array.init_data / array.init_elem
+    | _ => do let s1 ← popAnyOpds 2 st; .ok (pushOpd s1 .any) -- array.new_data / array.new_elem
   | .gcHeapTypeImm _ ht =>
     if ht >= 0 && ht.toNat >= ctx.numTypes then .error s!"ref.test/cast type {ht} out of bounds"
-    else .ok { st with opds := .any :: st.opds.drop 1 }
+    else do
+      let s1 ← popAnyOpds 1 st
+      .ok (pushOpd s1 .any)
   | .gcBrOnCast _ _ depth ht1 ht2 =>
     if st.ctrls[depth]?.isNone then .error s!"br_on_cast depth {depth} out of bounds"
     else if (ht1 >= 0 && ht1.toNat >= ctx.numTypes) || (ht2 >= 0 && ht2.toNat >= ctx.numTypes) then
       .error "br_on_cast heap type out of bounds"
-    else .ok st
-  | .brOnNull depth | .brOnNonNull depth =>
-    if st.ctrls[depth]?.isNone then .error s!"br_on_null depth {depth} out of bounds"
-    else .ok st
+    else do
+      let s1 ← popAnyOpds 1 st
+      .ok (pushOpd s1 .any)
+  | .brOnNull depth =>
+    match getCtrlAt st depth with
+    | none => .error s!"br_on_null depth {depth} out of bounds"
+    | some _ => do
+      let (t, s1) ← popOpd st .any
+      if !isRefVType t then .error "br_on_null expects a reference type"
+      else .ok (pushOpd s1 t)
+  | .brOnNonNull depth =>
+    match getCtrlAt st depth with
+    | none => .error s!"br_on_non_null depth {depth} out of bounds"
+    | some _ => do
+      let (t, s1) ← popOpd st .any
+      if !isRefVType t then .error "br_on_non_null expects a reference type"
+      else .ok s1
 
 /-- Validate a complete defined function body `(ft, body)` under `ctx` (`0 partial`, `0 !`). -/
 def validateFuncBody (ctx : ModuleValidationCtx) (ft : FuncType) (body : FuncBody) : Except String Unit := do
@@ -734,27 +881,63 @@ def validateFuncBody (ctx : ModuleValidationCtx) (ft : FuncType) (body : FuncBod
     resultTypes := ft.results
     height := 0
   }
-  let mut st : ValState := { opds := [], ctrls := [initFrame] }
+  let mut st : ValState := { opds := [], ctrls := [initFrame], opdCount := 0 }
   for ins in body.instrs do
     st ← validateInstr ctx locals ft.results ins st
   if !st.ctrls.isEmpty then
     throw "unclosed control blocks at end of function body"
-  if st.opds.length != ft.results.size then
+  if st.opdCount != ft.results.size then
     throw "residual operands at end of function body"
 
-/-- Validate a module-level constant expression (global init, data/elem offset, table init). -/
-def validateConstExpr (ctx : ModuleValidationCtx) (expr : Array Instr) : Except String Unit := do
+/-- Validate a module-level constant expression and verify its result type against `expectedOpt` (FA7!). -/
+def validateConstExpr (ctx : ModuleValidationCtx) (expr : Array Instr)
+    (expectedOpt : Option ValType := none) : Except String Unit := do
+  let mut stk : List VType := []
+  let mut sawGc := false
   for ins in expr do
     match ins with
-    | .simple 0x0b | .i32Const _ | .i64Const _ | .f32Const _ | .f64Const _ | .simdBytes16 _ _ => pure ()
-    | .simple 0x6a | .simple 0x6b | .simple 0x6c | .simple 0x7c | .simple 0x7d | .simple 0x7e => pure ()
+    | .simple 0x0b => pure ()
+    | .i32Const _ => stk := .known .i32 :: stk
+    | .i64Const _ => stk := .known .i64 :: stk
+    | .f32Const _ => stk := .known .f32 :: stk
+    | .f64Const _ => stk := .known .f64 :: stk
+    | .simdBytes16 12 _ => stk := .known .v128 :: stk
+    | .simple 0x6a | .simple 0x6b | .simple 0x6c =>
+      match stk with
+      | .known .i32 :: .known .i32 :: rest => stk := .known .i32 :: rest
+      | _ => throw "const expr i32 extended-const operand type mismatch"
+    | .simple 0x7c | .simple 0x7d | .simple 0x7e =>
+      match stk with
+      | .known .i64 :: .known .i64 :: rest => stk := .known .i64 :: rest
+      | _ => throw "const expr i64 extended-const operand type mismatch"
     | .globalGet g =>
-      if g >= ctx.numGlobals then throw s!"const expr global.get {g} out of bounds"
+      match ctx.globalTypes[g]? with
+      | some (vt, false) => stk := .known vt :: stk
+      | some (_, true) => throw s!"const expr global.get {g} references mutable global"
+      | none => throw s!"const expr global.get {g} out of bounds"
     | .refFunc f =>
       if f >= ctx.numFuncs then throw s!"const expr ref.func {f} out of bounds"
+      stk := .known .funcref :: stk
     | .refNull ht =>
       if ht >= 0 && ht.toNat >= ctx.numTypes then throw s!"const expr ref.null {ht} out of bounds"
-    | _ => pure () -- allow GC const exprs (`struct.new`, `array.new`, etc.)
+      let vt : ValType :=
+        if ht == -16 then .funcref
+        else if ht == -17 then .externref
+        else if ht == -23 then .exnref
+        else .ref true ht
+      stk := .known vt :: stk
+    | .gcTypeImm _ ti | .gcTypeFieldImm _ ti _ | .gcTypeSegImm _ ti _ =>
+      if ti >= ctx.numTypes then throw s!"const expr GC type index {ti} out of bounds"
+      sawGc := true
+    | .gcNoImm _ => sawGc := true
+    | _ => throw "non-constant instruction in constant expression"
+  if !sawGc then
+    if let some expVt := expectedOpt then
+      match stk with
+      | [actual] =>
+        if !vtypeCompat actual (.known expVt) then
+          throw "constant expression result type mismatch"
+      | _ => throw "constant expression stack arity mismatch"
 
 /--
 Total, zero-`partial`, zero-`!` WebAssembly 3.0 structural & type validator.
@@ -798,8 +981,8 @@ def validateWasmModule (m : WasmModule) : Except String Unit := do
     if let some tt := m.tables[idx]? then
       if !validValType ctx.numTypes tt.elemType then throw s!"table {idx} invalid elemType"
       if !validTableLimits tt.limits then throw s!"table {idx} invalid limits"
-    if let some (some initExpr) := m.tableInitExprs[idx]? then
-      validateConstExpr ctx initExpr
+      if let some (some initExpr) := m.tableInitExprs[idx]? then
+        validateConstExpr ctx initExpr (some tt.elemType)
 
   -- 6. Defined memories (catches MEMORY64=2 unclamped max > 65536, #28!)
   for idx in [:m.memories.size] do
@@ -812,14 +995,18 @@ def validateWasmModule (m : WasmModule) : Except String Unit := do
     if !m.isFuncTypeAt tt.typeIdx then
       throw s!"tag type index {tt.typeIdx} invalid"
 
-  -- 8. Defined globals
+  -- 8. Defined globals (checks init expr result type matches g.valType, FA7!)
   for g in m.globals do
     if !validValType ctx.numTypes g.valType then
       throw "global invalid ValType"
-    validateConstExpr ctx g.init
+    validateConstExpr ctx g.init (some g.valType)
 
-  -- 9. Exports (bounds + unique export names)
+  -- 9. Exports (bounds + unique export names, FA3!)
+  let mut seenExports : Std.HashSet String := {}
   for e in m.exports do
+    if seenExports.contains e.name then
+      throw s!"duplicate export name '{e.name}'"
+    seenExports := seenExports.insert e.name
     match e.kind with
     | .func => if e.index >= ctx.numFuncs then throw s!"export '{e.name}' func index {e.index} out of bounds"
     | .table => if e.index >= ctx.numTables then throw s!"export '{e.name}' table index {e.index} out of bounds"
@@ -827,9 +1014,14 @@ def validateWasmModule (m : WasmModule) : Except String Unit := do
     | .global => if e.index >= ctx.numGlobals then throw s!"export '{e.name}' global index {e.index} out of bounds"
     | .tag => if e.index >= ctx.numTags then throw s!"export '{e.name}' tag index {e.index} out of bounds"
 
-  -- 10. Start function
+  -- 10. Start function (bounds + empty () -> () signature, FA4!)
   if let some s := m.start then
     if s >= ctx.numFuncs then throw s!"start function index {s} out of bounds"
+    match m.getFunctionType? s with
+    | some ft =>
+      if !ft.params.isEmpty || !ft.results.isEmpty then
+        throw s!"start function {s} must have signature () -> ()"
+    | none => throw s!"start function {s} missing function type"
 
   -- 11. Element segments (ALL 8 structured forms, #29!)
   for el in m.elements do
@@ -837,26 +1029,29 @@ def validateWasmModule (m : WasmModule) : Except String Unit := do
       if fi >= ctx.numFuncs then throw s!"elem segment func index {fi} out of bounds"
     match el with
     | .activeFuncs off _ | .activeExprs off _ =>
-      if ctx.numTables == 0 then throw "active elem segment references missing table 0"
-      validateConstExpr ctx off
+      match ctx.tblIndexTys[0]? with
+      | some idxTy => validateConstExpr ctx off (some idxTy)
+      | none => throw "active elem segment references missing table 0"
     | .activeTableFuncs tidx off _ _ | .activeTableExprs tidx off _ _ =>
-      if tidx >= ctx.numTables then throw s!"active elem segment table index {tidx} out of bounds"
-      validateConstExpr ctx off
+      match ctx.tblIndexTys[tidx]? with
+      | some idxTy => validateConstExpr ctx off (some idxTy)
+      | none => throw s!"active elem segment table index {tidx} out of bounds"
     | .passiveExprs rt _ | .declarativeExprs rt _ =>
       if !validValType ctx.numTypes rt then throw "elem segment invalid refType"
     | _ => pure ()
     match el with
     | .activeExprs _ exprs | .passiveExprs _ exprs | .activeTableExprs _ _ _ exprs | .declarativeExprs _ exprs =>
-      for e in exprs do validateConstExpr ctx e
+      for e in exprs do validateConstExpr ctx e none
     | _ => pure ()
 
   -- 12. Data segments & DataCount consistency
   for seg in m.datas do
     if !seg.isPassive then
-      if seg.memIdx >= ctx.numMems then
-        throw s!"active data segment memory index {seg.memIdx} out of bounds"
-      if let some off := seg.offsetExpr then
-        validateConstExpr ctx off
+      match ctx.memIndexTys[seg.memIdx]? with
+      | none => throw s!"active data segment memory index {seg.memIdx} out of bounds"
+      | some idxTy =>
+        if let some off := seg.offsetExpr then
+          validateConstExpr ctx off (some idxTy)
 
   -- 13. Defined function bodies (full stack + control-depth + width validation)
   for ci in [:m.codes.size] do

@@ -155,17 +155,20 @@ instance : Std.Http.Server.Handler EmrunHandler where
       if let some rawFile := extractEmrunFileParam rawPath rawQuery then
         match parseSafeSingleFilename rawFile with
         | .ok dumpName =>
-          let dest := st.serveRoot / dumpName
-          -- Ensure dump target does not follow a symlink outside `serveRoot`
-          let symlinkEscape ← do
-            let mdOpt ← try some <$> dest.symlinkMetadata catch _ => pure none
-            match mdOpt with
-            | some md => pure (md.type == .symlink)
-            | none => pure false
-          if symlinkEscape then
+          if dumpName == "index.html" then
             return ← buildSingleContentTypeResponse Std.Http.Response.notFound
               "text/plain; charset=utf-8" "Forbidden".toUTF8
-          IO.FS.writeBinFile dest bodyBytes
+          let dest := st.serveRoot / dumpName
+          -- Reject symlinks or directories so POST ?file= never traverses or overwrites dirs
+          let badTarget ← do
+            let mdOpt ← try some <$> dest.symlinkMetadata catch _ => pure none
+            match mdOpt with
+            | some md => pure (md.type == .symlink || md.type == .dir)
+            | none => pure false
+          if badTarget then
+            return ← buildSingleContentTypeResponse Std.Http.Response.notFound
+              "text/plain; charset=utf-8" "Forbidden".toUTF8
+          writeFileAtomic dest bodyBytes
           return ← buildSingleContentTypeResponse Std.Http.Response.ok
             "text/plain; charset=utf-8" "OK".toUTF8
         | .error _ =>
@@ -196,22 +199,33 @@ instance : Std.Http.Server.Handler EmrunHandler where
       return ← buildSingleContentTypeResponse Std.Http.Response.notFound
         "text/plain; charset=utf-8" "Forbidden".toUTF8
     | .ok segs =>
-      let cleanRel := "/".intercalate segs
       let candidate := segs.foldl (init := st.serveRoot) fun acc seg => acc / seg
       match ← resolveContainedRealPath st.serveRoot candidate with
       | none =>
         return ← buildSingleContentTypeResponse Std.Http.Response.notFound
           "text/plain; charset=utf-8" "Forbidden".toUTF8
       | some canonicalPath =>
-        if ← isRegularFile canonicalPath then
-          let data ← IO.FS.readBinFile canonicalPath
+        let (servePathOpt, serveRel) : Option System.FilePath × String ←
+          if ← isRegularFile canonicalPath then
+            pure (some canonicalPath, "/".intercalate segs)
+          else if ← canonicalPath.isDir then
+            let idxCand := canonicalPath / "index.html"
+            match ← resolveContainedRealPath st.serveRoot idxCand with
+            | some idxReal =>
+              if ← isRegularFile idxReal then pure (some idxReal, "index.html")
+              else pure (none, "")
+            | none => pure (none, "")
+          else
+            pure (none, "")
+        if let some servePath := servePathOpt then
+          let data ← IO.FS.readBinFile servePath
           let mut builder := Std.Http.Response.ok
-          for (k, v) in emrunStaticHeaders cleanRel do
+          for (k, v) in emrunStaticHeaders serveRel do
             builder := builder.header! k v
           return ← builder.fromBytes data
         else
           return ← buildSingleContentTypeResponse Std.Http.Response.notFound
-            "text/plain; charset=utf-8" s!"Not Found: {cleanRel}".toUTF8
+            "text/plain; charset=utf-8" s!"Not Found: {"/".intercalate segs}".toUTF8
 
 /-- Parse IPv4 dotted quad string into `Std.Net.IPv4Addr` (defaulting to `127.0.0.1`). -/
 private def parseIPv4 (host : String) : Std.Net.IPv4Addr :=

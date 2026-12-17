@@ -170,38 +170,41 @@ def evalConstExpr (globals : Array WasmVal) (expr : Array Instr) : Option WasmVa
   go 0 []
 
 /--
-Exact pop/push operand counts `(pop, push)` for SIMD128 & Relaxed SIMD `0xfd` opcodes.
-Fixes `#38`: Relaxed SIMD `273` (`i32x4.relaxed_dot_i8x16_i7x16_add_s`) pops **3** operands
-(`v128, v128, v128 -> v128`), and `275` (`f32x4.relaxed_madd` / `272..276`) pops **3** operands
-or exact spec arity!
+Exact pop/push operand counts `(pop, push)` for SIMD128 & Relaxed SIMD `0xfd` opcodes,
+exhaustively verified against the WebAssembly 2.0/3.0 SIMD128 + Relaxed SIMD spec and V8
+`WebAssembly.validate` across all 218 valid `simdNoImm` opcodes (`0..275`).
 -/
 def simdSimpleArity (sub : Nat) : Nat × Nat :=
-  if sub == 275 || sub == 261 || sub == 262 || sub == 263 || sub == 264 ||
-     sub == 265 || sub == 266 || sub == 267 || sub == 268 then
-    -- Ternary Relaxed SIMD ops:
-    -- 261/262 (f32x4.relaxed_madd/nmadd), 263/264 (f64x2.relaxed_madd/nmadd),
+  if sub == 82 || sub == 261 || sub == 262 || sub == 263 || sub == 264 ||
+     sub == 265 || sub == 266 || sub == 267 || sub == 268 || sub == 275 then
+    -- Exact 10 ternary (3 -> 1) ops:
+    -- 82 (v128.bitselect), 261..264 (f32x4/f64x2.relaxed_madd/nmadd),
     -- 265..268 (relaxed_laneselect), 275 (0x113 i32x4.relaxed_dot_i8x16_i7x16_add_s)
     (3, 1)
-  else if sub == 82 then
-    -- v128.bitselect (3 -> 1)
-    (3, 1)
-  else if sub == 14 || sub == 15 || sub == 16 || sub == 17 || sub == 18 || sub == 19 ||
-          sub == 20 || sub == 83 || sub == 96 || sub == 97 || sub == 98 || sub == 99 ||
-          sub == 100 || sub == 103 || sub == 104 || sub == 105 || sub == 106 ||
-          sub == 124 || sub == 125 || sub == 126 || sub == 127 || sub == 128 || sub == 129 ||
-          sub == 130 || sub == 131 || sub == 135 || sub == 136 || sub == 156 || sub == 157 ||
-          sub == 158 || sub == 159 || sub == 160 || sub == 161 || sub == 163 || sub == 164 ||
-          sub == 167 || sub == 168 || sub == 192 || sub == 193 || sub == 195 || sub == 196 ||
-          sub == 199 || sub == 200 || sub == 224 || sub == 225 || sub == 227 || sub == 228 ||
-          sub == 231 || sub == 232 || sub == 233 || sub == 234 || sub == 235 || sub == 236 ||
-          sub == 237 || sub == 238 || sub == 239 || sub == 240 || sub == 241 || sub == 242 ||
-          sub == 243 || sub == 244 || sub == 245 || sub == 246 || sub == 247 || sub == 248 ||
-          sub == 249 || sub == 250 || sub == 251 || sub == 252 || sub == 253 || sub == 254 ||
-          sub == 255 || sub == 257 || sub == 258 || sub == 259 || sub == 260 then
-    -- Unary SIMD & Relaxed SIMD ops (splats, conversions, abs, neg, sqrt, trunc, extend, bitmask, all_true, any_true)
+  else if sub == 15 || sub == 16 || sub == 17 || sub == 18 || sub == 19 || sub == 20 ||
+          sub == 77 || sub == 83 || sub == 94 || sub == 95 ||
+          sub == 96 || sub == 97 || sub == 98 || sub == 99 || sub == 100 ||
+          sub == 103 || sub == 104 || sub == 105 || sub == 106 ||
+          sub == 116 || sub == 117 || sub == 122 ||
+          sub == 124 || sub == 125 || sub == 126 || sub == 127 ||
+          sub == 128 || sub == 129 || sub == 131 || sub == 132 ||
+          sub == 135 || sub == 136 || sub == 137 || sub == 138 ||
+          sub == 148 ||
+          sub == 160 || sub == 161 || sub == 163 || sub == 164 ||
+          sub == 167 || sub == 168 || sub == 169 || sub == 170 ||
+          sub == 192 || sub == 193 || sub == 195 || sub == 196 ||
+          sub == 199 || sub == 200 || sub == 201 || sub == 202 ||
+          sub == 224 || sub == 225 || sub == 227 ||
+          sub == 236 || sub == 237 || sub == 239 ||
+          sub == 248 || sub == 249 || sub == 250 || sub == 251 ||
+          sub == 252 || sub == 253 || sub == 254 || sub == 255 ||
+          sub == 257 || sub == 258 || sub == 259 || sub == 260 then
+    -- Exact 69 unary (1 -> 1) ops (splats, v128.not, any_true, demote/promote, abs/neg/popcnt/all_true/bitmask,
+    -- ceil/floor/trunc/nearest/sqrt, extadd_pairwise, extend_low/high s/u, trunc_sat, convert, relaxed_trunc)
     (1, 1)
   else
-    -- Binary SIMD & Relaxed SIMD ops (incl. 273 = 0x111 i16x8.relaxed_q15mulr_s, 274 = 0x112 i16x8.relaxed_dot_i8x16_i7x16_s)
+    -- Binary (2 -> 1) ops (incl. 14 i8x16.swizzle, 130 i16x8.q15mulr_sat_s, 156..159 extmul,
+    -- 228..235 f32x4 arith, 240..247 f64x2 arith, 273 i16x8.relaxed_q15mulr_s, 274 i16x8.relaxed_dot)
     (2, 1)
 
 end LeanEmscripten.Wasm.Spec

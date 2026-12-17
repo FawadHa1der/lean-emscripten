@@ -87,10 +87,52 @@ def verifyWasmCfgNode (instrs : Array Instr) (succs : Array (Array Nat))
     | _ => hasFall
   | _, _ => false
 
-/-- Total CFG checker across all `pc < instrs.size` (`0 partial`, `0 !`). -/
+/--
+Independently verify that `blocksAt[pc]` is consistent with the actual structured control-flow
+opcodes in `instrs` (eliminating circular trust in Pass 1's `endOf`/`elseOf`/`catches` tables):
+- At every `block`/`loop`/`if`/`tryLegacy`/`tryTable` at `pc`, the top frame has `startPc = pc`,
+  the matching `kind`, `instrs[top.endPc]? = some (.simple 0x0b)` (or `.delegate _` for `tryLegacy`),
+  and if `top.elsePc = some ep` then `instrs[ep]? = some (.simple 0x05)`.
+- At every `catchLegacy`/`catch_all` at `pc`, `top.startPc < pc` and `pc ∈ top.catches` (or `pc + 1 ∈ top.catches`).
+- At every `end` / `delegate`, the stack shrinks cleanly and `top.endPc == pc` (or popped).
+-/
+def verifyBlockEntryMatchesInstrs (instrs : Array Instr) (blk : CfgBlockEntry) : Bool :=
+  (match blk.kind with
+   | .func => blk.startPc == 0 && blk.endPc == instrs.size && blk.elsePc.isNone
+   | _ =>
+     blk.endPc < instrs.size &&
+     (match instrs[blk.endPc]? with
+      | some (.simple 0x0b) => true
+      | some (.delegate _) => blk.kind == .tryLegacy
+      | _ => false) &&
+     (match blk.elsePc with
+      | none => true
+      | some ep => ep < blk.endPc && match instrs[ep]? with | some (.simple 0x05) => true | _ => false) &&
+     (match blk.kind with
+      | .func => true
+      | .block => match instrs[blk.startPc]? with | some (.block _) => true | _ => false
+      | .loop => match instrs[blk.startPc]? with | some (.loop _) => true | _ => false
+      | .«if» | .«else» => match instrs[blk.startPc]? with | some (.«if» _) => true | _ => false
+      | .tryLegacy | .catchLegacy => match instrs[blk.startPc]? with | some (.tryLegacy _) => true | _ => false
+      | .tryTable => match instrs[blk.startPc]? with | some (.tryTable _ _) => true | _ => false)) &&
+  blk.catches.all (fun cpc => cpc <= instrs.size)
+
+/-- Verify every active block entry in `blocksAt` independently matches `instrs` and `if` frames match their opener PC. -/
+def verifyBlocksAtMatchesInstrs (instrs : Array Instr) (blocksAt : Array (List CfgBlockEntry)) : Bool :=
+  (List.range instrs.size).all fun pc =>
+    match instrs[pc]?, blocksAt[pc]? with
+    | some ins, some stack =>
+      stack.all (verifyBlockEntryMatchesInstrs instrs) &&
+      match ins with
+      | .«if» _ => match stack with | top :: _ => top.kind == .«if» && top.startPc == pc | [] => false
+      | _ => true
+    | _, _ => false
+
+/-- Total CFG checker across all `pc < instrs.size` (`0 partial`, `0 !`), independently verifying `blocksAt` against `instrs`. -/
 def verifyWasmCfg (instrs : Array Instr) (succs : Array (Array Nat))
     (blocksAt : Array (List CfgBlockEntry)) : Bool :=
   decide (succs.size = instrs.size ∧ blocksAt.size = instrs.size) &&
+  verifyBlocksAtMatchesInstrs instrs blocksAt &&
   (List.range instrs.size).all (verifyWasmCfgNode instrs succs blocksAt)
 
 end LeanEmscripten.Wasm.Spec

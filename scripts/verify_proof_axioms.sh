@@ -40,7 +40,7 @@ open Lean
     throwError s!"Proof axiom audit failed with {rep.errors.size} error(s)"
   if rep.scannedFiles == 0 then
     throwError "Expected LeanEmscripten/Proofs files on disk, scannedFiles=0"
-  IO.println s!"AUDIT_OK modules={rep.auditedModules} proofModules={rep.proofModules} consts={rep.auditedConsts} proofTheorems={rep.proofTheorems} scannedFiles={rep.scannedFiles}"
+  IO.println s!"AUDIT_OK modules={rep.auditedModules} proofModules={rep.proofModules} consts={rep.auditedConsts} publicTheorems={rep.publicTheorems} proofDecls={rep.proofTheorems} scannedFiles={rep.scannedFiles}"
 EOF
 )" || RC=$?
 echo "$OUT"
@@ -62,7 +62,7 @@ fi
 if [ "$RUN_ADVERSARIAL" -eq 1 ]; then
   echo ""
   echo "================================================================"
-  echo "  Adversarial Bypass Test Suite (18 Attack & Hygiene Cases)"
+  echo "  Adversarial Bypass Test Suite (19 Attack & Hygiene Cases)"
   echo "================================================================"
 
   TMP_DIR="$(mktemp -d /tmp/proof_audit_adv.XXXXXX)"
@@ -274,6 +274,16 @@ theorem a17_silenced : 1 = 2 := by sorry
 "import ProofAudit.Core
 macro \"a18_hide\" : tactic => \`(tactic| sorry)
 theorem a18_macro_bad : 1 = 2 := by a18_hide
+#eval show Lean.CoreM Unit from do
+  let rep ← ProofAudit.auditEnvAxioms #[] none none false
+  if !rep.errors.isEmpty then throwError (\"\n\".intercalate rep.errors.toList)"
+
+  # A19: `@[implemented_by]` runtime override on a production def is caught by ProofAudit
+  expect_audit_rejects "A19: @[implemented_by] runtime override on production def is rejected" "implemented_by" \
+"import ProofAudit.Core
+def evilRuntime : Nat := 999
+@[implemented_by evilRuntime] def verifiedSpec : Nat := 42
+theorem verifiedSpec_eq_42 : verifiedSpec = 42 := rfl
 #eval show Lean.CoreM Unit from do
   let rep ← ProofAudit.auditEnvAxioms #[] none none false
   if !rep.errors.isEmpty then throwError (\"\n\".intercalate rep.errors.toList)"

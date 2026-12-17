@@ -1443,23 +1443,28 @@ def evalStmtAux (fuel : Nat) (sc : JsScope) (s : JsStmt) : IO JsFlow := do
       if (← evalExprAux fuel sc test).isTruthy then evalStmtAux fuel sc cons
       else match altOpt with | some alt => evalStmtAux fuel sc alt | none => return .normal .undef
     | .«while» test body =>
-      let mut loopFuel : Nat := 100000
+      let mut loopFuel : Nat := 1000000
       while loopFuel > 0 && (← evalExprAux fuel sc test).isTruthy do
         loopFuel := loopFuel - 1
         match ← evalStmtAux fuel sc body with
         | .normal _ | .cont _ => pure ()
         | .brk _ => break
         | other => return other
+      if loopFuel == 0 && (← evalExprAux fuel sc test).isTruthy then
+        return .thrown (.str "InternalError: JS while-loop iteration limit exceeded")
       return .normal .undef
     | .doWhile body test =>
-      let mut loopFuel : Nat := 100000
+      let mut loopFuel : Nat := 1000000
+      let mut broke := false
       while loopFuel > 0 do
         loopFuel := loopFuel - 1
         match ← evalStmtAux fuel sc body with
         | .normal _ | .cont _ => pure ()
-        | .brk _ => break
+        | .brk _ => broke := true; break
         | other => return other
-        if !(← evalExprAux fuel sc test).isTruthy then break
+        if !(← evalExprAux fuel sc test).isTruthy then broke := true; break
+      if !broke && loopFuel == 0 then
+        return .thrown (.str "InternalError: JS do-while loop iteration limit exceeded")
       return .normal .undef
     | .forLoop initOpt testOpt updOpt body =>
       let loopEnv ← sc.mkChild
@@ -1467,18 +1472,21 @@ def evalStmtAux (fuel : Nat) (sc : JsScope) (s : JsStmt) : IO JsFlow := do
       | some (.inl initS) => let _ ← evalStmtAux fuel loopEnv initS
       | some (.inr initE) => let _ ← evalExprAux fuel loopEnv initE
       | none => pure ()
-      let mut loopFuel : Nat := 100000
+      let mut loopFuel : Nat := 1000000
+      let mut broke := false
       while loopFuel > 0 do
         loopFuel := loopFuel - 1
         let ok ← match testOpt with
           | some te => pure (← evalExprAux fuel loopEnv te).isTruthy
           | none => pure true
-        if !ok then break
+        if !ok then broke := true; break
         match ← evalStmtAux fuel loopEnv body with
         | .normal _ | .cont _ => pure ()
-        | .brk _ => break
+        | .brk _ => broke := true; break
         | other => return other
         if let some ue := updOpt then let _ ← evalExprAux fuel loopEnv ue
+      if !broke && loopFuel == 0 then
+        return .thrown (.str "InternalError: JS for-loop iteration limit exceeded")
       return .normal .undef
     | .forIn kindOpt lv objExpr body =>
       let ov ← evalExprAux fuel sc objExpr

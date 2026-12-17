@@ -384,7 +384,7 @@ directly and NEVER followed outside the target subtree.
 -/
 def removeRecursiveAux (fuel : Nat) (path : System.FilePath) : IO Unit := do
   match fuel with
-  | 0 => return
+  | 0 => throw (IO.userError s!"removeRecursive: directory nesting depth exceeded at '{path}'")
   | fuel + 1 =>
     let mdOpt ← try some <$> path.symlinkMetadata catch _ => pure none
     match mdOpt with

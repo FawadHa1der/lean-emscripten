@@ -1175,7 +1175,7 @@ run_check "isolated emcc -sMEMORY64=2 lowering" run_isolated "$BIN/emcc" -O1 -sM
 run_check "isolated emcc -sEMULATE_FUNCTION_POINTER_CASTS=1" run_isolated "$BIN/emcc" -O1 -sEMULATE_FUNCTION_POINTER_CASTS=1 "$T8/fpcast.c" -o "$T10/out/iso_fpcast.js"
 run_check "isolated emcc --emit-minification-map" run_isolated "$BIN/emcc" -O2 --emit-minification-map "$T10/out/iso.min.map" "$T5/hello.c" -o "$T10/out/iso_min.js"
 run_check "isolated emcc -sSAFE_HEAP=1" run_isolated "$BIN/emcc" -O0 -sSAFE_HEAP=1 "$T8/null_deref.c" -o "$T10/out/iso_sh.js"
-run_check "isolated emcc -O3 --closure 1" run_isolated "$BIN/emcc" -O3 --closure 1 -sALLOW_UNVERIFIED_CLOSURE=1 "$T1/bench.c" -o "$T10/out/iso_closure.js"
+run_check "isolated emcc -O3 --closure 1" run_isolated "$BIN/emcc" -O3 --closure 1 "$T1/bench.c" -o "$T10/out/iso_closure.js"
 run_check "isolated emcc -O2 -sASYNCIFY=1" run_isolated "$BIN/emcc" -O2 -sASYNCIFY=1 "$T5/hello.c" -o "$T10/out/iso_async.js"
 run_check "isolated emcc -sWASMFS=1" run_isolated "$BIN/emcc" -O1 -sWASMFS=1 "$T5/hello.c" -o "$T10/out/iso_wasmfs.js"
 run_check "isolated emcoverage report" run_isolated env EMCOVERAGE_DIR="$T10/out/iso_cov" "$BIN/emcoverage" report
@@ -1634,15 +1634,15 @@ else
   fail "P4 ASan compile" "$(tail -n 6 "$T11/asan.log" | tr '\n' ' ')"
 fi
 
-# 11e. Phase P5: Production Pure Lean JS Optimizer & --closure 1/2 Pipeline (fail-closed by default in Track B+)
-if ! "$BIN/emcc" -O3 --closure 1 "$T1/bench.c" -o "$T11/clos1_blocked.js" >"$T11/clos1_blocked.log" 2>&1 \
-    && grep -q "ALLOW_UNVERIFIED_CLOSURE" "$T11/clos1_blocked.log"; then
-  pass "Track B+ bare --closure 1 fails closed without -sALLOW_UNVERIFIED_CLOSURE=1"
+# 11e. Phase P5: Production Pure Lean JS Optimizer & --closure 1/2 Pipeline (--closure 1 drop-in + --closure 2 fail-closed)
+if ! "$BIN/emcc" -O3 --closure 2 "$T1/bench.c" -o "$T11/clos2_blocked.js" >"$T11/clos2_blocked.log" 2>&1 \
+    && grep -q "ALLOW_UNVERIFIED_CLOSURE" "$T11/clos2_blocked.log"; then
+  pass "Track B+ bare --closure 2 fails closed without -sALLOW_UNVERIFIED_CLOSURE=1"
 else
-  fail "Track B+ bare --closure 1 fail-closed" "$(tail -n 4 "$T11/clos1_blocked.log" | tr '\n' ' ')"
+  fail "Track B+ bare --closure 2 fail-closed" "$(tail -n 4 "$T11/clos2_blocked.log" | tr '\n' ' ')"
 fi
 SZ_JS_O0=$(wc -c < "$T1/lean_c_O0.js")
-if "$BIN/emcc" -O3 --closure 1 -sALLOW_UNVERIFIED_CLOSURE=1 "$T1/bench.c" -o "$T11/clos1.js" >"$T11/clos1.log" 2>&1; then
+if "$BIN/emcc" -O3 --closure 1 "$T1/bench.c" -o "$T11/clos1.js" >"$T11/clos1.log" 2>&1; then
   SZ_JS_C1=$(wc -c < "$T11/clos1.js")
   check_eq "P5 --closure 1 matches upstream stdout" "$("$NODE_BIN" "$T11/clos1.js" hello 2>&1)" "$REF_C_OUT"
   if [[ "$((SZ_JS_C1 * 2))" -lt "$SZ_JS_O0" ]]; then
@@ -1660,32 +1660,32 @@ else
   fail "P5 --closure 2 compile" "$(tail -n 6 "$T11/clos2.log" | tr '\n' ' ')"
 fi
 
-if "$BIN/emcc" -O3 --closure 1 -sALLOW_UNVERIFIED_CLOSURE=1 -sMODULARIZE=1 "$T5/hello.c" -o "$T11/clos_mod.js" >"$T11/clos_mod.log" 2>&1; then
+if "$BIN/emcc" -O3 --closure 1 -sMODULARIZE=1 "$T5/hello.c" -o "$T11/clos_mod.js" >"$T11/clos_mod.log" 2>&1; then
   check_eq "P5 --closure 1 + MODULARIZE=1" "$("$NODE_BIN" -e "require('$T11/clos_mod.js')()" 2>&1)" "hi=42"
 else
   fail "P5 --closure 1 + MODULARIZE=1 compile" "$(tail -n 6 "$T11/clos_mod.log" | tr '\n' ' ')"
 fi
 
-if "$BIN/emcc" -O3 --closure 1 -sALLOW_UNVERIFIED_CLOSURE=1 -sSINGLE_FILE=1 "$T5/hello.c" -o "$T11/clos_sf.js" >"$T11/clos_sf.log" 2>&1; then
+if "$BIN/emcc" -O3 --closure 1 -sSINGLE_FILE=1 "$T5/hello.c" -o "$T11/clos_sf.js" >"$T11/clos_sf.log" 2>&1; then
   check_eq "P5 --closure 1 + SINGLE_FILE=1" "$("$NODE_BIN" "$T11/clos_sf.js" 2>&1)" "hi=42"
 else
   fail "P5 --closure 1 + SINGLE_FILE=1 compile" "$(tail -n 6 "$T11/clos_sf.log" | tr '\n' ' ')"
 fi
 
-if "$BIN/emcc" -O3 --closure 1 -sALLOW_UNVERIFIED_CLOSURE=1 -sASYNCIFY=1 "$T11/async_torture.c" -o "$T11/clos_async.js" >"$T11/clos_async.log" 2>&1; then
+if "$BIN/emcc" -O3 --closure 1 -sASYNCIFY=1 "$T11/async_torture.c" -o "$T11/clos_async.js" >"$T11/clos_async.log" 2>&1; then
   check_eq "P5 --closure 1 + ASYNCIFY=1 torture" "$("$NODE_BIN" "$T11/clos_async.js" 2>&1)" "async_torture=114,10,21"
 else
   fail "P5 --closure 1 + ASYNCIFY=1 compile" "$(tail -n 6 "$T11/clos_async.log" | tr '\n' ' ')"
 fi
 
-if "$BIN/em++" -O3 --closure 1 -sALLOW_UNVERIFIED_CLOSURE=1 --bind -sMODULARIZE=1 "$T8/embind_test.cpp" -o "$T11/clos_embind.js" >"$T11/clos_embind.log" 2>&1; then
+if "$BIN/em++" -O3 --closure 1 --bind -sMODULARIZE=1 "$T8/embind_test.cpp" -o "$T11/clos_embind.js" >"$T11/clos_embind.log" 2>&1; then
   CE_OUT="$("$NODE_BIN" -e "require('$T11/clos_embind.js')().then(m => { const b = new m.Box(5); console.log('ce=' + m.lerpInt(4, 16) + ',' + b.scale(m.Box.magic())); b.delete(); });" 2>&1)"
   check_eq "P5 --closure 1 + Embind" "$CE_OUT" "ce=10,35"
 else
   fail "P5 --closure 1 + Embind compile" "$(tail -n 6 "$T11/clos_embind.log" | tr '\n' ' ')"
 fi
 
-if "$BIN/emcc" -O3 --closure 1 -sALLOW_UNVERIFIED_CLOSURE=1 -pthread -sPTHREAD_POOL_SIZE=2 -sEXIT_RUNTIME=1 "$T8/pt.c" -o "$T11/clos_pt.js" >"$T11/clos_pt.log" 2>&1; then
+if "$BIN/emcc" -O3 --closure 1 -pthread -sPTHREAD_POOL_SIZE=2 -sEXIT_RUNTIME=1 "$T8/pt.c" -o "$T11/clos_pt.js" >"$T11/clos_pt.log" 2>&1; then
   check_eq "P5 --closure 1 + -pthread" "$(timeout 15 "$NODE_BIN" "$T11/clos_pt.js" 2>&1)" "pt=42"
 else
   fail "P5 --closure 1 + -pthread compile" "$(tail -n 6 "$T11/clos_pt.log" | tr '\n' ' ')"

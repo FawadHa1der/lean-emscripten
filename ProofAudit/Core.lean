@@ -272,9 +272,27 @@ structure AxiomAuditReport where
   proofModules    : Nat := 0
   auditedConsts   : Nat := 0
   proofTheorems   : Nat := 0
+  publicTheorems  : Nat := 0
   scannedFiles    : Nat := 0
   errors          : Array String := #[]
   deriving Repr, Inhabited
+
+/-- Check whether `sub` occurs as a substring of `s`. -/
+private def hasSubstr (s sub : String) : Bool :=
+  (s.splitOn sub).length > 1
+
+/-- Heuristic filter distinguishing human-written public theorems from compiler-generated equational/inductor lemmas. -/
+def isHumanPublicTheorem (cn : Name) : Bool :=
+  if isPrivateName cn then false
+  else
+    let s := cn.toString
+    if hasSubstr s "._" || s.endsWith ".eq_def" || s.endsWith ".eq_unfold" ||
+       s.endsWith ".induct" || s.endsWith ".induct_unfolding" || s.endsWith ".rec" ||
+       s.endsWith ".casesOn" || s.endsWith ".noConfusion" || s.endsWith ".below" ||
+       s.endsWith ".brecOn" || s.endsWith ".sizeOf_spec" || hasSubstr s ".eq_" ||
+       hasSubstr s ".match_" || hasSubstr s ".proof_" then
+      false
+    else true
 
 /-- Check whether module `mn` matches any prefix in `prefixes` (exact match or submodule). -/
 def moduleMatchesPrefixes (mn : Name) (prefixes : Array String) : Bool :=
@@ -287,16 +305,17 @@ def isProofModuleName (mn : Name) : Bool :=
   s == "LeanEmscripten.Proofs" || s.startsWith "LeanEmscripten.Proofs."
 
 /--
-Run all four audit checks against `env` (used both by `#audit_proof_axioms` during `lake build`
+Run all five audit checks against `env` (used both by `#audit_proof_axioms` during `lake build`
 and by the adversarial test harness):
 1. All constants in imported modules matching `targetPrefixes` + local `env.constants.map₂`:
    - zero `.axiomInfo _` (custom axioms, even unused)
    - `Lean.collectAxioms` ⊆ `{propext, Classical.choice, Quot.sound}`
+   - zero `@[implemented_by]`, `@[extern]`, or `unsafe` runtime overrides on production or proof code
 2. When `checkProofRoot` / `checkProofDir` exist on disk:
    - every `.lean` proof file is imported in `env.header.moduleNames`
    - every `.lean` proof file passes `scanLeanSourceForForbiddenTokens`
 3. When `requireNonEmptyProofs` is true:
-   - asserts `proofModules ≥ 1 ∧ proofTheorems ≥ 1`.
+   - asserts `proofModules ≥ 1 ∧ publicTheorems ≥ 1`.
 -/
 def auditEnvAxioms
     (targetPrefixes : Array String := #["LeanEmscripten"])
@@ -310,13 +329,28 @@ def auditEnvAxioms
   let checkConst (modLabel : String) (cn : Name) (isProofMod : Bool) (r : AxiomAuditReport)
       : CoreM AxiomAuditReport := do
     let mut r := { r with auditedConsts := r.auditedConsts + 1 }
+    let cnStr := cn.toString
+    let isLeanGeneratedCtorIdx := cnStr.endsWith ".ctorIdx"
+    let isLeanGeneratedCtorIdxImpl := cnStr.endsWith ".ctorIdx._impl"
+    -- Reject user `@[implemented_by]` / `@[extern]` runtime-override loopholes across ALL audited modules
+    if let some implFn := Lean.Compiler.getImplementedBy? env cn then
+      if !(isLeanGeneratedCtorIdx && implFn == Name.str cn "_impl") then
+        r := { r with errors := r.errors.push s!"[{modLabel}] `@[implemented_by {implFn}]` runtime override forbidden on `{cn}`" }
+    if Lean.isExtern env cn then
+      r := { r with errors := r.errors.push s!"[{modLabel}] `@[extern]` declaration forbidden on `{cn}`" }
     match env.find? cn with
     | some (.axiomInfo _) =>
       r := { r with errors := r.errors.push s!"[{modLabel}] custom `axiom` declaration forbidden: `{cn}`" }
     | some ci =>
+      if ci.isUnsafe && !isLeanGeneratedCtorIdxImpl then
+        r := { r with errors := r.errors.push s!"[{modLabel}] `unsafe` declaration forbidden: `{cn}`" }
       if isProofMod then
         if let .thmInfo _ := ci then
-          r := { r with proofTheorems := r.proofTheorems + 1 }
+          r := {
+            r with
+            proofTheorems := r.proofTheorems + 1
+            publicTheorems := r.publicTheorems + (if isHumanPublicTheorem cn then 1 else 0)
+          }
       let axs ← Lean.collectAxioms cn
       let extra := axs.toList.filter fun a => !allowedAxioms.contains a
       if !extra.isEmpty then

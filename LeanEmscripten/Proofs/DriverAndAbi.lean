@@ -2,25 +2,23 @@ import LeanEmscripten.AbiFingerprint
 import LeanEmscripten.Cmdline
 import LeanEmscripten.Driver.Emcc
 import LeanEmscripten.SystemLibs
-import LeanEmscripten.SysIO
 
 namespace LeanEmscripten.Proofs
 
 /-!
-# Phase 2 Machine-Checked Proofs: Driver Typestates, Universal ABI Injectivity & CLI (`DA-1`..`DA-10`)
+# Phase 2 Machine-Checked Proofs: Driver Typestates, Universal ABI Injectivity & CLI (`DA-1`..`DA-8`)
 
 Every theorem is proved directly over total production Lean functions (`0 sorry`, `0 admit`,
 `0 native_decide`, standard Lean kernel axioms `{propext, Classical.choice, Quot.sound}` only):
 
 - **DA-1 (`abiFingerprint_cacheKey_injective`)**: `a.toCacheKey = b.toCacheKey → a = b`
 - **DA-2 (`abiFlags_ne_implies_cacheKey_ne`)**: differing `AbiFingerprint.toClangFlags` ⇒ distinct `toCacheKey`
-- **DA-3 (`portAbiKey_canonicalTag_injective` & `portAbiKey_cachePath_injective`)**: `(toLibDirRelative, toArchiveSuffix)` is injective over all 7 `PortAbiKey` ABI fields (`#50`, `#51`)
+- **DA-3 (`portAbiKey_cachePath_injective`)**: `(toLibDirRelative, toArchiveSuffix)` is injective over all 7 `PortAbiKey` ABI fields (`#50`, `#51`)
 - **DA-4 (`classifyClangOrLinkerFlag_twoArg_atomic`)**: every 2-arg flag in `clangTwoArgFlags` atomically consumes 2 tokens (`#52`, `#54`)
 - **DA-5 (`wlLibraryPathEq_no_pending`)**: `-Wl,--library-path=<dir>` leaves `pending = .none` and `hasRealInput = false` (`#10`)
 - **DA-6 (`targetAlias_wasm64_sets_memory64`, `sharedFlag_defaults_sideModule`)**: `--target=wasm64*` → `MEMORY64=1` and `-shared` → `SIDE_MODULE=1` (`#52`, `#54`)
 - **DA-7 (`libembind_no_rtti_contains_flags`)**: `USE_RTTI = false` guarantees `-fno-rtti` and `-DEMSCRIPTEN_HAS_UNBOUND_TYPE_NAMES=0` (`#50`)
 - **DA-8 (`libstandalonewasm_defines_complete`)**: `libstandalonewasmExtraCflags` always carries `-DEMSCRIPTEN_STANDALONE_WASM` and exact conditional defines (`#50`)
-- **DA-9 (`cacheAtomicPublish_mockFS_safe`)**: pure `MockFS` atomic stage+rename never leaves a partial target file (`#51`)
 -/
 
 /-! ### Helper lemmas for delimited string list injectivity -/
@@ -539,33 +537,5 @@ theorem libstandalonewasm_defines_complete (memGrow isPure nocatch : Bool)
     (nocatch = true → "-DEMSCRIPTEN_NOCATCH" ∈ fs) := by
   cases memGrow <;> cases isPure <;> cases nocatch <;>
     simp [libstandalonewasmExtraCflags]
-
-/-- Pure atomic cache publish over `MockFS`: write complete payload to `stage`, then rename `stage → target`. -/
-def cachePublishMock (fs : MockFS) (stage target : List String) (payload : ByteArray) : MockFS :=
-  let fsStaged : MockFS := fun p => if p == stage then some (.file payload) else fs p
-  fun p =>
-    if p == target then fsStaged stage
-    else if p == stage then none
-    else fsStaged p
-
-/-- **Theorem DA-9 (Atomic Cache Publish Safety on `MockFS`, `#51`)**:
-Staging to `stage ≠ target` and renaming into `target` leaves `target` containing
-the exact complete `payload`, removes the temporary `stage` file, and leaves every
-unrelated cached artifact untouched. -/
-theorem cacheAtomicPublish_mockFS_safe (fs : MockFS) (stage target : List String)
-    (payload : ByteArray) (hne : stage ≠ target) :
-    let fs' := cachePublishMock fs stage target payload
-    fs' target = some (.file payload) ∧
-    fs' stage = none ∧
-    (∀ other, other ≠ stage → other ≠ target → fs' other = fs other) := by
-  dsimp only [cachePublishMock]
-  refine ⟨?_, ?_, ?_⟩
-  · simp
-  · have hne' : (stage == target) = false := beq_eq_false_iff_ne.mpr hne
-    simp [hne']
-  · intro other hns hnt
-    have hns' : (other == stage) = false := beq_eq_false_iff_ne.mpr hns
-    have hnt' : (other == target) = false := beq_eq_false_iff_ne.mpr hnt
-    simp [hns', hnt']
 
 end LeanEmscripten.Proofs

@@ -71,7 +71,7 @@ structure AbiFingerprint where
   longjmpMode    : LongjmpMode := .none
   lto            : LtoMode := .none
   pic            : Bool := false
-  rtti           : Bool := false
+  rtti           : Bool := true
   standaloneWasm : Bool := false
   assertions     : Bool := false
   asan           : Bool := false
@@ -154,7 +154,7 @@ structure PortAbiKey where
   threadMode  : ThreadMode := .single
   ehMode      : EhMode := .none
   longjmpMode : LongjmpMode := .none
-  rtti        : Bool := false
+  rtti        : Bool := true
   deriving BEq, DecidableEq, Repr, Inhabited
 
 /-- Extract the `PortAbiKey` projection from an `AbiFingerprint`. -/
@@ -195,8 +195,9 @@ def PortAbiKey.toLibDirRelative (k : PortAbiKey) : String :=
 /--
 Unambiguous, provably injective filename suffix appended to port `.a` archives for all ABI dimensions
 not already separated by `toLibDirRelative` (`threadMode`, `ehMode`, `longjmpMode`, `rtti`).
-Defaults (`single`, `noeh`, `emscripten` SjLj, `rtti=false`) produce `""` so upstream default filenames
-(e.g. `libz.a`, `libSDL2_image-jpg-png-mt.a`) remain unchanged while any ABI change gets a distinct archive (`#50`, `#51`).
+Defaults (`single`, `noeh`, `emscripten` SjLj, `rtti=true` matching `USE_RTTI=1` in `settings.js`) produce `""`
+so upstream default filenames (e.g. `libz.a`, `libSDL2_image-jpg-png-mt.a`) remain unchanged while any ABI
+change gets a distinct archive (`#50`, `#51`).
 -/
 def PortAbiKey.toArchiveSuffix (k : PortAbiKey) : String :=
   let parts : List String :=

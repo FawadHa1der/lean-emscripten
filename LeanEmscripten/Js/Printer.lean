@@ -3,7 +3,7 @@ import LeanEmscripten.Js.Manipulation
 
 namespace LeanEmscripten.Js
 
-def defaultPrintFuel : Nat := 16384
+def defaultPrintFuel : Nat := 65536
 
 private def quoteJsStr (s : String) : String :=
   "\"" ++ (s.replace "\\" "\\\\" |>.replace "\"" "\\\"" |>.replace "\n" "\\n" |>.replace "\r" "\\r" |>.replace "\t" "\\t") ++ "\""

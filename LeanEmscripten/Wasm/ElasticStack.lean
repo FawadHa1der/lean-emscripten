@@ -698,16 +698,19 @@ def applyElasticStackPass (m : WasmModule) (cfg : ElasticStackConfig := {}) : El
       | some w => w
       | none => if forceRootTableWrap then f else depthIsoWrapOf.getD f f
 
+  let remapRefIns (ins : Instr) : Instr :=
+    match ins with
+    | .refFunc f =>
+      match tableWrapOf.get? f with
+      | some w => .refFunc w
+      | none =>
+        if forceRootTableWrap then ins
+        else match depthIsoWrapOf.get? f with | some w => .refFunc w | none => ins
+    | other => other
   let newGlobals := b.mod.globals.map fun g =>
-    { g with init := g.init.map fun ins =>
-        match ins with
-        | .refFunc f =>
-          match tableWrapOf.get? f with
-          | some w => .refFunc w
-          | none =>
-            if forceRootTableWrap then ins
-            else match depthIsoWrapOf.get? f with | some w => .refFunc w | none => ins
-        | other => other }
+    { g with init := g.init.map remapRefIns }
+  let newTableInitExprs := b.mod.tableInitExprs.map fun exprOpt =>
+    exprOpt.map (·.map remapRefIns)
 
   let outMod : WasmModule := {
     b.mod with
@@ -715,6 +718,7 @@ def applyElasticStackPass (m : WasmModule) (cfg : ElasticStackConfig := {}) : El
     start := newStart
     elements := newElems
     globals := newGlobals
+    tableInitExprs := newTableInitExprs
   }
 
   -- 6. Run translation validator; fail closed on any structural or Memory 0 isolation violation

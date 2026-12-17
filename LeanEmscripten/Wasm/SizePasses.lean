@@ -263,6 +263,9 @@ def dedupTypes (m : WasmModule) (gcUnused : Bool := false) : WasmModule := Id.ru
     for tidx in m.funcTypes do usedOld := usedOld.insert tidx
     for tag in m.tags do usedOld := usedOld.insert tag.typeIdx
     for tt in m.tables do usedOld := collectValTypeIdx tt.elemType usedOld
+    for tiOpt in m.tableInitExprs do
+      if let some expr := tiOpt then
+        for ins in expr do usedOld := collectInstrTypeIdx ins usedOld
     for g in m.globals do
       usedOld := collectValTypeIdx g.valType usedOld
       for ins in g.init do usedOld := collectInstrTypeIdx ins usedOld
@@ -324,6 +327,8 @@ def dedupTypes (m : WasmModule) (gcUnused : Bool := false) : WasmModule := Id.ru
   let newFuncTypes := m.funcTypes.map mapT
   let newTags := m.tags.map fun tg => { tg with typeIdx := mapT tg.typeIdx }
   let newTables := m.tables.map fun tt => { tt with elemType := remapValType mapT tt.elemType }
+  let newTableInitExprs := m.tableInitExprs.map fun exprOpt =>
+    exprOpt.map (·.map (remapInstrTypes mapT))
   let newGlobals := m.globals.map fun g =>
     { g with valType := remapValType mapT g.valType, init := g.init.map (remapInstrTypes mapT) }
   let newElements := m.elements.map (remapElemSegmentTypes mapT)
@@ -341,6 +346,7 @@ def dedupTypes (m : WasmModule) (gcUnused : Bool := false) : WasmModule := Id.ru
     imports := newImports
     funcTypes := newFuncTypes
     tables := newTables
+    tableInitExprs := newTableInitExprs
     globals := newGlobals
     tags := newTags
     elements := newElements
@@ -1008,6 +1014,7 @@ def reorderFunctionsByFrequency (m : WasmModule) : WasmModule := Id.run do
   let newExports := m.exports.map fun ex => if ex.kind == .func then { ex with index := mapF ex.index } else ex
   let newStart := m.start.map mapF
   let newGlobals := m.globals.map fun g => { g with init := g.init.map mapInstr }
+  let newTableInitExprs := m.tableInitExprs.map fun exprOpt => exprOpt.map (·.map mapInstr)
   let newElems := m.elements.map fun el => el.mapAll mapInstr mapF
   let newCustom := remapNameSectionFull m (some mapFOpt) none
 
@@ -1017,6 +1024,7 @@ def reorderFunctionsByFrequency (m : WasmModule) : WasmModule := Id.run do
     codes := finalCodes
     exports := newExports
     start := newStart
+    tableInitExprs := newTableInitExprs
     globals := newGlobals
     elements := newElems
     customSections := newCustom

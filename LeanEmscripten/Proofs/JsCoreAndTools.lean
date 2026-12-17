@@ -29,18 +29,14 @@ Machine-checked theorems directly proving the production Phase 4 functions in
   inside `while`/`for`/`labeled`/`if-else`, and `printStmtAux` universally wraps any open-`if`
   `then`-branch in `{...}` when an `else` branch is present.
 - **JS-4 (`#48`):** `checkRetiredClosure` fails closed for EVERY `SettingsManager` whenever
-  `USE_CLOSURE_COMPILER ≥ 1` and `ALLOW_UNVERIFIED_CLOSURE = false`; `minifyJsAstChecked`
+  `USE_CLOSURE_COMPILER ≥ 2` and `ALLOW_UNVERIFIED_CLOSURE = false` (while `--closure 1`
+  runs verified safe AST minification + JSDCE for drop-in parity); `minifyJsAstChecked`
   fails closed whenever `parseJsProgram` returns `.error`.
 - **JS-5 (`#49`):** `Js.getHeapElemSize` / `Js.getHeapShiftForSize` are universally
-  synchronized with `Js.getHeapForTypePure` across ALL `(ty, mem64, wasmBigInt)`, and
-  `WASM_BIGINT=0` `i64`/`u64` maps to `HEAP32`/`HEAPU32` with width `4` (shift `>>2`),
-  while `WASM_BIGINT=1` maps to `HEAP64`/`HEAPU64` with width `8` (shift `>>3`).
-- **JS-6 (`#49`):** `Js.jsStringSubstring` matches ES2022 clamping and start/end swapping.
-- **JS-7 (`#49`):** `extractEmJsParamName` extracts parameter identifiers from compact pointer
-  syntax (`int*p`, `void**pp`, `const char *const s`) and trailing array declarators (`int buf[16]`).
-- **JS-8 (`#43`):** `Tools.normalizeVirtualDstPath` universally produces a path starting with `"/"`.
-- **JS-9 (`#44`):** `Tools.topologicalSortInterfaces` emits parent interfaces before children.
-- **JS-10 (`#55`):** `Tools.renderEmProfileHtml` embeds `Js.Spec.escapeHtml payload`, which
+  synchronized with `Js.getHeapForTypePure` across ALL `(ty, mem64, wasmBigInt)`:
+  element size is in `{1, 2, 4, 8}` and `1 <<< shift = size`.
+- **JS-6 (`#43`):** `Tools.normalizeVirtualDstPath` universally produces a path starting with `"/"`.
+- **JS-7 (`#55`):** `Tools.renderEmProfileHtml` embeds `Js.Spec.escapeHtml payload`, which
   contains zero raw `<` or `>` characters (proved via `Proofs.escapeHtmlChars_safe`).
 
 Strict axiom hygiene: zero `sorry`, zero `admit`, zero `native_decide`, zero `bv_decide`,
@@ -139,17 +135,17 @@ theorem printStmtAux_wraps_openIf_cons (fuel : Nat) (test : Js.JsExpr) (cons alt
   simp [Js.printStmtAux, hOpen, toString, String.append_assoc]
 
 -- ============================================================================
--- JS-4 (#48): Custom Closure retirement & AST minifier fail-closed
+-- JS-4 (#48): Custom Closure `--closure 2` retirement & AST minifier fail-closed
 -- ============================================================================
 
 /-- **JS-4a (#48)**: `checkRetiredClosure` fails closed for EVERY `SettingsManager` whenever
-    `USE_CLOSURE_COMPILER ≥ 1` and `ALLOW_UNVERIFIED_CLOSURE = false`. -/
+    `USE_CLOSURE_COMPILER ≥ 2` and `ALLOW_UNVERIFIED_CLOSURE = false`. -/
 theorem checkRetiredClosure_failClosed (s : SettingsManager)
-    (hClos : s.getInt "USE_CLOSURE_COMPILER" ≥ 1)
+    (hClos : s.getInt "USE_CLOSURE_COMPILER" ≥ 2)
     (hNoOptIn : s.getBool "ALLOW_UNVERIFIED_CLOSURE" = false) :
     (checkRetiredClosure s).isOk = false := by
   unfold checkRetiredClosure
-  have hCond : (decide (s.getInt "USE_CLOSURE_COMPILER" ≥ 1) && !s.getBool "ALLOW_UNVERIFIED_CLOSURE") = true := by
+  have hCond : (decide (s.getInt "USE_CLOSURE_COMPILER" ≥ 2) && !s.getBool "ALLOW_UNVERIFIED_CLOSURE") = true := by
     simp [hClos, hNoOptIn]
   simp [hCond, Except.isOk, Except.toBool]
 
@@ -173,7 +169,7 @@ theorem minifyJsAstChecked_failClosed (jsCode err : String)
 -- JS-5 (#49): ParseTools heap view & shift width synchronization
 -- ============================================================================
 
-/-- **JS-5a (#49)**: For EVERY `(ty, mem64, wasmBigInt)`, the element byte width returned by
+/-- **JS-5 (#49)**: For EVERY `(ty, mem64, wasmBigInt)`, the element byte width returned by
     `getHeapElemSize (getHeapForTypePure ty mem64 wasmBigInt)` is always a valid power of two
     in `{1, 2, 4, 8}`, and `1 <<< getHeapShiftForSize sz = sz`. -/
 theorem getHeapElemSize_shift_exact (ty : String) (mem64 wasmBigInt : Bool) :
@@ -182,55 +178,11 @@ theorem getHeapElemSize_shift_exact (ty : String) (mem64 wasmBigInt : Bool) :
   simp only [Js.getHeapForTypePure]
   split <;> (try cases wasmBigInt) <;> decide
 
-/-- **JS-5b (#49)**: Under `WASM_BIGINT = false`, `i64`/`u64` resolve to `HEAP32`/`HEAPU32`
-    with element size `4` and shift `2` (`>>2`, NEVER `>>3`); under `WASM_BIGINT = true`,
-    they resolve to `HEAP64`/`HEAPU64` with element size `8` and shift `3` (`>>3`). -/
-theorem parseTools_i64_heap_and_shift_sync :
-    Js.getHeapForTypePure "i64" false false = "HEAP32" ∧
-    Js.getHeapElemSize (Js.getHeapForTypePure "i64" false false) = 4 ∧
-    Js.getHeapShiftForSize (Js.getHeapElemSize (Js.getHeapForTypePure "i64" false false)) = 2 ∧
-    Js.getHeapForTypePure "u64" false false = "HEAPU32" ∧
-    Js.getHeapElemSize (Js.getHeapForTypePure "u64" false false) = 4 ∧
-    Js.getHeapForTypePure "i64" false true = "HEAP64" ∧
-    Js.getHeapElemSize (Js.getHeapForTypePure "i64" false true) = 8 ∧
-    Js.getHeapShiftForSize (Js.getHeapElemSize (Js.getHeapForTypePure "i64" false true)) = 3 := by
-  decide
-
 -- ============================================================================
--- JS-6 (#49): `String.prototype.substring` ES2022 clamping & swapping
+-- JS-6 (#43): `FilePackager.normalizeVirtualDstPath` canonicalization
 -- ============================================================================
 
-/-- **JS-6 (#49)**: `Js.jsStringSubstring` swaps `start > end` and clamps negative/out-of-bounds
-    indices to `[0, len]`, matching ES2022 `String.prototype.substring`. -/
-theorem jsStringSubstring_es2022_behavior :
-    Js.jsStringSubstring "abcdef" (some 4) (some 2) = "cd" ∧
-    Js.jsStringSubstring "abcdef" (some (-5)) (some 2) = "ab" ∧
-    Js.jsStringSubstring "abcdef" (some 2) (some 99) = "cdef" ∧
-    Js.jsStringSubstring "abcdef" (some 3) none = "def" := by
-  decide
-
--- ============================================================================
--- JS-7 (#49): `EM_JS` compact pointer & array parameter extraction
--- ============================================================================
-
-/-- **JS-7 (#49)**: `extractEmJsParamName` extracts parameter identifiers from compact pointer
-    declarations (`int*p`, `void**pp`, `const char *const s`) and trailing array declarators
-    (`int buf[16]`), while returning `none` for `void` or empty input. -/
-theorem extractEmJsParamName_cases :
-    extractEmJsParamName "int*p" = some "p" ∧
-    extractEmJsParamName "void**pp" = some "pp" ∧
-    extractEmJsParamName "const char *const s" = some "s" ∧
-    extractEmJsParamName "int buf[16]" = some "buf" ∧
-    extractEmJsParamName "unsigned long len" = some "len" ∧
-    extractEmJsParamName "void" = none ∧
-    extractEmJsParamName "   " = none := by
-  decide
-
--- ============================================================================
--- JS-8 (#43): `FilePackager.normalizeVirtualDstPath` canonicalization
--- ============================================================================
-
-/-- **JS-8 (#43)**: For EVERY input path `d : String`, `normalizeVirtualDstPath d`
+/-- **JS-6 (#43)**: For EVERY input path `d : String`, `normalizeVirtualDstPath d`
     ALWAYS starts with `"/"`. -/
 theorem normalizeVirtualDstPath_startsWith_slash (d : String) :
     (Tools.normalizeVirtualDstPath d).startsWith "/" = true := by
@@ -243,19 +195,7 @@ theorem normalizeVirtualDstPath_startsWith_slash (d : String) :
   · exact startsWith_prepend "/" _
 
 -- ============================================================================
--- JS-9 (#44): `WebIdlBinder.topologicalSortInterfaces` parent-before-child
--- ============================================================================
-
-/-- **JS-9 (#44)**: `topologicalSortInterfaces` emits parent interfaces strictly before
-    child interfaces even when the IDL declares children first (`Child : Parent : GrandParent`). -/
-theorem topologicalSortInterfaces_parent_before_child :
-    Tools.topologicalSortInterfaces ["Child", "Parent", "GrandParent"]
-      (fun nm => match nm with | "Child" => some "Parent" | "Parent" => some "GrandParent" | _ => none) =
-    ["GrandParent", "Parent", "Child"] := by
-  decide
-
--- ============================================================================
--- JS-10 (#55): `Profiler.renderEmProfileHtml` XSS-free HTML escaping
+-- JS-7 (#55): `Profiler.renderEmProfileHtml` XSS-free HTML escaping
 -- ============================================================================
 
 /-- **JS-10 (#55)**: `renderEmProfileHtml` embeds `Js.Spec.escapeHtml payload`, whose

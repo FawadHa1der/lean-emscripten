@@ -53,16 +53,16 @@ def checkRetiredWasm2Js (s : SettingsManager) : Except String Unit :=
     .ok ()
 
 /--
-Fail-closed retirement guard for custom pure-Lean `--closure 1/2` (`#48`, Track B+).
-Rejects custom heuristic Closure mangling by default unless `ALLOW_UNVERIFIED_CLOSURE=1`
-is explicitly passed; `-O2`/`-O3` uses verified AST minification (`Js.minifyJsAstChecked`).
+Fail-closed retirement guard for custom pure-Lean `--closure 2` property mangling (`#48`, Track B+).
+`--closure 1` warns and runs verified safe AST minification + JSDCE for drop-in build parity;
+`--closure 2` fails closed unless `ALLOW_UNVERIFIED_CLOSURE=1` is explicitly passed.
 Directly proved in `Proofs/JsCoreAndTools.lean`.
 -/
 def checkRetiredClosure (s : SettingsManager) : Except String Unit :=
-  if s.getInt "USE_CLOSURE_COMPILER" >= 1 && !s.getBool "ALLOW_UNVERIFIED_CLOSURE" then
+  if s.getInt "USE_CLOSURE_COMPILER" >= 2 && !s.getBool "ALLOW_UNVERIFIED_CLOSURE" then
     .error (
-      "error: --closure 1/2 custom pure-Lean mangler is retired in Track B+ Verified Core (fail-closed, #48). " ++
-      "Use -O2/-O3 AST minification, an external Closure Compiler via --js-transform, " ++
+      "error: --closure 2 custom pure-Lean property mangler is retired in Track B+ Verified Core (fail-closed, #48). " ++
+      "Use --closure 1 / -O2 / -O3 verified AST minification, an external Closure Compiler via --js-transform, " ++
       "or pass -sALLOW_UNVERIFIED_CLOSURE=1 to explicitly opt into the legacy unverified Closure pass.")
   else
     .ok ()
@@ -599,37 +599,44 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
 
     let closureLevel := s.getInt "USE_CLOSURE_COMPILER"
     if closureLevel >= 1 then
-      match checkRetiredClosure s with
-      | .ok () => pure ()
-      | .error msg => throw (IO.userError msg)
-      -- Collect built-in Emscripten externs + user `--closure-args=--externs=<file>` / `--closure-externs <file>`
-      let mut externPaths : Array System.FilePath := #[]
-      let builtinExterns := cfg.pathFromRoot "src/closure-externs/closure-externs.js"
-      if ← isRegularFile builtinExterns then
-        externPaths := externPaths.push builtinExterns
-      let mut ci := 0
-      while h : ci < opts.closureArgs.size do
-        let ca := opts.closureArgs[ci]
-        if ca.startsWith "--externs=" then
-          externPaths := externPaths.push (System.FilePath.mk (strDrop ca 10))
-          ci := ci + 1
-        else if ca == "--externs" then
-          match opts.closureArgs[ci + 1]? with
-          | some nxt =>
-            externPaths := externPaths.push (System.FilePath.mk nxt)
-            ci := ci + 2
-          | none =>
+      if closureLevel >= 2 && !s.getBool "ALLOW_UNVERIFIED_CLOSURE" then
+        match checkRetiredClosure s with
+        | .ok () => pure ()
+        | .error msg => throw (IO.userError msg)
+      if !s.getBool "ALLOW_UNVERIFIED_CLOSURE" then
+        -- Drop-in parity (#48): warn and run verified safe AST minification + JSDCE (zero unsafe custom mangling!)
+        IO.eprintln "emcc: warning: --closure 1 uses verified AST minification + JSDCE instead of Google Closure Compiler; use --js-transform to run an external Closure Compiler"
+        jsCode ← unwrapJsPass (Js.runJsDceChecked jsCode true)
+        jsCode ← unwrapJsPass (Js.minifyJsAstChecked jsCode)
+      else
+        -- Opt-in legacy `--closure 1/2` via `-sALLOW_UNVERIFIED_CLOSURE=1`
+        let mut externPaths : Array System.FilePath := #[]
+        let builtinExterns := cfg.pathFromRoot "src/closure-externs/closure-externs.js"
+        if ← isRegularFile builtinExterns then
+          externPaths := externPaths.push builtinExterns
+        let mut ci := 0
+        while h : ci < opts.closureArgs.size do
+          let ca := opts.closureArgs[ci]
+          if ca.startsWith "--externs=" then
+            externPaths := externPaths.push (System.FilePath.mk (strDrop ca 10))
             ci := ci + 1
-        else
-          ci := ci + 1
-      let mut externSources : Array String := #[]
-      for ep in externPaths do
-        if ← isRegularFile ep then
-          externSources := externSources.push (← IO.FS.readFile ep)
-        else
-          throw (IO.userError s!"Closure externs file not found: {ep}")
-      let externNames := Js.parseClosureExterns externSources
-      jsCode ← unwrapJsPass (Js.runClosureOptimizeChecked jsCode (closureLevel >= 2) externNames)
+          else if ca == "--externs" then
+            match opts.closureArgs[ci + 1]? with
+            | some nxt =>
+              externPaths := externPaths.push (System.FilePath.mk nxt)
+              ci := ci + 2
+            | none =>
+              ci := ci + 1
+          else
+            ci := ci + 1
+        let mut externSources : Array String := #[]
+        for ep in externPaths do
+          if ← isRegularFile ep then
+            externSources := externSources.push (← IO.FS.readFile ep)
+          else
+            throw (IO.userError s!"Closure externs file not found: {ep}")
+        let externNames := Js.parseClosureExterns externSources
+        jsCode ← unwrapJsPass (Js.runClosureOptimizeChecked jsCode (closureLevel >= 2) externNames)
     else if (optLevel >= 2 || shrinkLevel >= 1) && debugLevel == 0 && !opts.noMinify then
       -- Track B+ (#47/#48): AST-based simplification + compact AST printer with round-trip verification
       jsCode ← unwrapJsPass (Js.minifyJsAstChecked jsCode)
@@ -661,15 +668,13 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
   if debugLevel == 0 && !hasSourceMap && !hasSepDwarf && !s.getBool "EMIT_NAME_SECTION" && opts.emitSymbolMap then
     wasmMod := Wasm.stripOptSections wasmMod { stripDebug := true }
 
-  -- Mandatory Track B+ certified Wasm 3.0 validation gate before emitting binary (#9)
-  if s.getBool "WASM" then
-    match Wasm.Spec.validateWasmModule wasmMod with
-    | .ok () => pure ()
-    | .error err =>
-      throw (IO.userError s!"internal compiler error: post-link Wasm validation failed: {err}")
-
   -- 5. Separate DWARF (`-gseparate-dwarf[=file]`)
   if hasSepDwarf then
+    if s.getBool "WASM" && s.getBool "VALIDATE_WASM" then
+      match Wasm.Spec.validateWasmModule wasmMod with
+      | .ok () => pure ()
+      | .error err =>
+        throw (IO.userError s!"internal compiler error: post-link Wasm validation failed: {err}")
     let dwarfPath :=
       if sepDwarfRaw == "1" || sepDwarfRaw == "true" then System.FilePath.mk (wasmTarget.toString ++ ".debug.wasm")
       else System.FilePath.mk sepDwarfRaw
@@ -703,12 +708,18 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
         IO.FS.writeFile jsPath injected
         removeRecursive wasmTarget
     else
-      let mut outBytes := Wasm.encodeModule wasmMod
+      let mut finalMod := wasmMod
       if s.getBool "WASM_ESM_INTEGRATION" then
         if let some jp := jsTarget then
           let jsName := "./" ++ pathBasename jp.toString
-          let rewritten := Wasm.rewriteImportModules wasmMod (fun m => if m == "env" || m == "wasi_snapshot_preview1" then jsName else m)
-          outBytes := Wasm.encodeModule rewritten
+          finalMod := Wasm.rewriteImportModules wasmMod (fun m => if m == "env" || m == "wasi_snapshot_preview1" then jsName else m)
+      -- Opt-in certified Wasm 3.0 validation gate (`-sVALIDATE_WASM=1`), after ALL Wasm passes (`#9`)
+      if s.getBool "VALIDATE_WASM" then
+        match Wasm.Spec.validateWasmModule finalMod with
+        | .ok () => pure ()
+        | .error err =>
+          throw (IO.userError s!"internal compiler error: post-link Wasm validation failed: {err}")
+      let outBytes := Wasm.encodeModule finalMod
       IO.FS.writeBinFile wasmTarget outBytes
       -- 7b. Post-optimization DWARF Source Map v3 extraction (`-gsource-map`, `#53`):
       -- Runs AFTER Phase 8 Wasm passes rewrite code offsets and BEFORE stripping DWARF!

@@ -16,12 +16,13 @@ def minifyHtml (html : String) : String := Id.run do
   for line in html.splitOn "\n" do
     let t := strTrim line
     if t.isEmpty then continue
-    if strContainsSubstr t "<script" || strContainsSubstr t "<style" then inScriptOrStyle := true
+    let tl := t.toLower
+    if strContainsSubstr tl "<script" || strContainsSubstr tl "<style" then inScriptOrStyle := true
     if inScriptOrStyle then
       out := out.push line
     else
       out := out.push t
-    if strContainsSubstr t "</script" || strContainsSubstr t "</style" then inScriptOrStyle := false
+    if strContainsSubstr tl "</script" || strContainsSubstr tl "</style" then inScriptOrStyle := false
   return "\n".intercalate out.toList
 
 /--
@@ -95,8 +96,8 @@ def expandMinimalRuntimeHtml (shellHtml exportName jsName wasmName : String)
     let downloadJs :=
       s!"  var s = document.createElement('script');\n" ++
       (if exportEs6 then "  s.type = 'module';\n" else "") ++
-      s!"  s.src = '{Js.Spec.escapeInlineScript jsName}';\n" ++
-      s!"  if (typeof {exportName} === 'object') {exportName}.wasmBinaryFile = '{Js.Spec.escapeInlineScript wasmName}';\n" ++
+      s!"  s.src = '{Js.Spec.escapeJsSingleQuote jsName}';\n" ++
+      s!"  if (typeof {exportName} === 'object') {exportName}.wasmBinaryFile = '{Js.Spec.escapeJsSingleQuote wasmName}';\n" ++
       s!"  document.body.appendChild(s);"
     let scriptTag := s!"<script async{tyAttr} src=\"{Js.Spec.escapeHtml jsName}\"></script>"
     let repls : List (String × String) := [

@@ -735,8 +735,9 @@ def retrievePort (cfg : Config) (cache : Cache) (spec : PortSpec) : IO System.Fi
       else ".tar.gz"
     let archivePath := portsRoot / (spec.name ++ archiveExt)
     let pid ← IO.Process.getPID
+    let nonce ← IO.monoNanosNow
     if !(← isRegularFile archivePath) then
-      let archiveTmp := System.FilePath.mk (archivePath.toString ++ s!".tmp.{pid}")
+      let archiveTmp := System.FilePath.mk (archivePath.toString ++ s!".tmp.{pid}.{nonce}")
       try
         checkCall cfg "curl" #["-fsSL", "-o", archiveTmp.toString, spec.url]
         if !spec.sha512.isEmpty then
@@ -753,7 +754,7 @@ def retrievePort (cfg : Config) (cache : Cache) (spec : PortSpec) : IO System.Fi
       let actual := Encoding.sha512Hex data
       if actual.toLower != spec.sha512.toLower then
         throw (IO.userError s!"port '{spec.name}' SHA-512 mismatch: expected {spec.sha512}, got {actual}")
-    let stageDir := portsRoot / s!"{spec.name}.tmp.{pid}"
+    let stageDir := portsRoot / s!"{spec.name}.tmp.{pid}.{nonce}"
     removeRecursive stageDir
     safeEnsureDirs stageDir
     try
@@ -790,7 +791,7 @@ private def writePortPkgConfig (cache : Cache) (spec : PortSpec) : IO Unit := do
 
 /-- Fuel-bounded recursive copy of public header files (`*.h`, `*.hpp`, `*.hh`) from `srcDir` into `dstDir`. -/
 private def copyPortHeadersFuel : Nat → System.FilePath → System.FilePath → Bool → IO Unit
-  | 0, _, _, _ => pure ()
+  | 0, srcDir, _, _ => throw (IO.userError s!"copyPortHeaders: directory nesting depth exceeded at '{srcDir}'")
   | fuel + 1, srcDir, dstDir, recursive => do
     if !(← srcDir.isDir) then return
     safeEnsureDirs dstDir
@@ -808,7 +809,7 @@ private def copyPortHeaders (srcDir dstDir : System.FilePath) (recursive : Bool 
 
 /-- Fuel-bounded recursive collector of C/C++ source files for a port (honoring `excludeDirs` and `excludeFiles`). -/
 private def collectPortSourcesFuel : Nat → System.FilePath → Array String → Array String → IO (Array System.FilePath)
-  | 0, _, _, _ => pure #[]
+  | 0, dir, _, _ => throw (IO.userError s!"collectPortSources: directory nesting depth exceeded at '{dir}'")
   | fuel + 1, dir, excludeDirs, excludeFiles => do
     if !(← dir.isDir) then return #[]
     let defaultSkipDirs : Array String := #["test", "tests", "example", "examples", "bench", "benchmark", "demo", "contrib", "doc", "docs"]
@@ -916,12 +917,13 @@ def buildPort (cfg : Config) (cache : Cache) (s : SettingsManager) (opts : EmccO
       return none
 
     let fp := AbiFingerprint.fromSettings s opts
-    let buildDir := cache.rootDir / "ports-builds" / (unsuffixedBasename effLib)
+    let abiHash := ((Encoding.sha1String fp.toCacheKey).take 8).toString
+    let buildDir := cache.rootDir / "ports-builds" / s!"{unsuffixedBasename effLib}_{abiHash}"
     safeEnsureDirs buildDir
     safeEnsureDirs (System.FilePath.mk (pathDirname libPath.toString))
 
+    -- Derive canonical C/C++ ABI flags directly from `AbiFingerprint.toClangFlags` (verified in `Proofs/DriverAndAbi.lean`!)
     let mut commonFlags : Array String := #[
-      "-target", fp.targetTriple,
       s!"--sysroot={cache.rootDir / "sysroot"}",
       "-O2",
       "-Wno-unused-command-line-argument",
@@ -935,27 +937,13 @@ def buildPort (cfg : Config) (cache : Cache) (s : SettingsManager) (opts : EmccO
     for sub in spec.sysrootIncludeDirs do
       commonFlags := commonFlags.push ("-I" ++ (cache.getIncludeDir / sub).toString)
     commonFlags := commonFlags ++ portOptionFlags s spec reqOpt
-    if fp.pic then
-      commonFlags := commonFlags ++ #["-fPIC", "-fvisibility=default"]
-    match fp.threadMode with
-    | .pthreads =>
-      commonFlags := commonFlags ++ #["-pthread", "-matomics", "-mbulk-memory"] ++ spec.pthreadFlags
-    | .wasmWorkers =>
-      commonFlags := commonFlags ++ #["-matomics", "-mbulk-memory"] ++ spec.pthreadFlags
-    | .single =>
-      commonFlags := commonFlags ++ spec.nonPthreadFlags
-    match fp.longjmpMode with
-    | .emscripten =>
-      commonFlags := commonFlags ++ #["-mllvm", "-enable-emscripten-sjlj"]
-    | .wasmLegacy =>
-      commonFlags := commonFlags ++ #["-mllvm", "-wasm-enable-sjlj", "-mexception-handling", "-mllvm", "-wasm-use-legacy-eh"]
-    | .wasmExnref =>
-      commonFlags := commonFlags ++ #["-mllvm", "-wasm-enable-sjlj", "-mexception-handling", "-mllvm", "-wasm-use-legacy-eh=false"]
-    | .none => pure ()
-    match fp.lto with
-    | .thin => commonFlags := commonFlags.push "-flto=thin"
-    | .full => commonFlags := commonFlags.push "-flto"
-    | .none => pure ()
+    let cxxAbiFlags := fp.toClangFlags
+    let cOnlyExclude : Array String := #["-fno-threadsafe-statics", "-fno-exceptions", "-femscripten-exceptions", "-fwasm-exceptions", "-frtti", "-fno-rtti"]
+    let cAbiFlags := cxxAbiFlags.filter fun fl => !cOnlyExclude.contains fl
+    let threadExtra :=
+      match fp.threadMode with
+      | .pthreads | .wasmWorkers => spec.pthreadFlags
+      | .single => spec.nonPthreadFlags
 
     let mut objs : Array String := #[]
     for idx in [:srcs.size] do
@@ -963,22 +951,16 @@ def buildPort (cfg : Config) (cache : Cache) (s : SettingsManager) (opts : EmccO
         let isCxx := src.toString.endsWith ".cpp" || src.toString.endsWith ".cc" || src.toString.endsWith ".cxx"
         let objPath := buildDir / s!"{idx}_{unsuffixedBasename src.toString}.o"
         let compiler := cfg.clangTool isCxx
-        let mut cmd := commonFlags
+        let mut cmd := (if isCxx then cxxAbiFlags else cAbiFlags) ++ commonFlags ++ threadExtra
         if isCxx then
-          cmd := cmd ++ #[
-            "-I" ++ (cache.getIncludeDir / "c++" / "v1").toString
-          ] ++ (match fp.ehMode with
-            | .none => #["-fno-exceptions"]
-            | .emscripten => #["-femscripten-exceptions"]
-            | .wasmLegacy => #["-fwasm-exceptions", "-mllvm", "-wasm-use-legacy-eh"]
-            | .wasmExnref => #["-fwasm-exceptions", "-mllvm", "-wasm-use-legacy-eh=0"]) ++
-            (if fp.rtti then #["-frtti"] else #["-fno-rtti"])
+          cmd := cmd.push ("-I" ++ (cache.getIncludeDir / "c++" / "v1").toString)
         cmd := cmd ++ #["-c", src.toString, "-o", objPath.toString]
         checkCall cfg compiler cmd
         objs := objs.push objPath.toString
 
     let pid ← IO.Process.getPID
-    let stageLib := System.FilePath.mk (libPath.toString ++ s!".tmp.{pid}")
+    let nonce ← IO.monoNanosNow
+    let stageLib := System.FilePath.mk (libPath.toString ++ s!".tmp.{pid}.{nonce}")
     try
       removeRecursive stageLib
       checkCall cfg (cfg.llvmTool "llvm-ar") (#["rcs", stageLib.toString] ++ objs)
