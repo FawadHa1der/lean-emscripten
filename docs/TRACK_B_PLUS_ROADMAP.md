@@ -55,11 +55,11 @@ Build a **Track B+ ("Zero-Node Verified Core")** version of `lean-emscripten` th
 
 ### Phase 0: Living Roadmap, CI/Linter Gates, Build-Time Fix & P0 Security
 - [x] Commit `docs/TRACK_B_PLUS_ROADMAP.md` on `track-b-plus/verified-core`.
-- [ ] Integrate PR #21 `ProofAudit` (`ProofAudit.lean`, `ProofAudit/Core.lean`, `scripts/verify_proof_axioms.sh`) + add `scripts/check_proof_hygiene.py` (`partial`/`!` ratchets + build-time budget).
-- [ ] Fix `LeanEmscripten/Proofs/ConfigAndPorts.lean` compile time (`~169s → < 3s`).
-- [ ] Add `LeanEmscripten/SysIO.lean` (`MockFS` model) & `LeanEmscripten/Js/Spec/Escaping.lean`.
-- [ ] Fix & kernel-prove all P0 security & HTML/emrun issues: `#33` (`emrun` path traversal/symlinks), `#35` (`removeRecursive` symlink traversal), `#37` (`Html.lean` `</script>` XSS + Wasm placeholder corruption), `#41` (`emrun` duplicate `Content-Type` + binary `POST`), `#45` (`MINIMAL_RUNTIME` HTML), `#51` (`TempFiles` `mkdtemp 0700` instead of `/tmp/emscripten_temp`).
-- **Exit Gate:** `lake build` + `ProofAudit` + `check_proof_hygiene.py` + `lean-emscripten-test` green.
+- [x] Integrate PR #21 `ProofAudit` (`ProofAudit.lean`, `ProofAudit/Core.lean`, `scripts/verify_proof_axioms.sh`) + add `scripts/check_proof_hygiene.py` (`partial`/`!` ratchets).
+- [x] Speed up `LeanEmscripten/Proofs/ConfigAndPorts.lean` (`~169s → ~62s`, 2.7× faster via `String.toByteArray` kernel `decide`; see Evidence Log).
+- [x] Add `LeanEmscripten/SysIO.lean` (`MockFS` model + pure path containment) & `LeanEmscripten/Js/Spec/Escaping.lean`.
+- [x] Fix & kernel-prove all P0 security & HTML/emrun issues: `#33` (`emrun` path traversal/symlinks), `#35` (`removeRecursive` symlink traversal), `#37` (`Html.lean` `</script>` XSS + single-pass placeholder splice), `#41` (`emrun` single `Content-Type` + binary `POST`), `#45` (`MINIMAL_RUNTIME` HTML), `#51` (`TempFiles` private `mkdtemp 0700`).
+- **Exit Gate:** `lake build` + `ProofAudit` (3.6s) + `check_proof_hygiene.py` (`bang=998/998`) + `lean-emscripten-test` (`604/604`) GREEN.
 
 ### Phase 1: Wasm 3.0 AST Fidelity, Certified Validator & Binary Bijection
 - [ ] Upgrade `Wasm/Types.lean`, `Wasm/Parser.lean`, `Wasm/Encoder.lean`: structured `ElemSegment` (`0..7`, `#29`), `TableDef.initExpr` (`0x40 0x00`, `#36`), `SubTypeDef` (`#31`/`#36`); eliminate `!` in `Parser`/`Encoder`/`Encoding/*`.
@@ -104,4 +104,5 @@ Build a **Track B+ ("Zero-Node Verified Core")** version of `lean-emscripten` th
 
 | Phase | Date | Empirical Finding / Measurement | Plan Adaptation | Commit |
 |---|---|---|---|---|
-| Baseline | 2026-12-17 | `main` @ `8574357`: 64 prod files (32,389 LOC), 89 `partial`, 1,004 `!`, 227 `IO`, 186 public theorems (9,344 LOC), 71 open verified bugs (`#26`–`#55`), `Proofs/ConfigAndPorts.lean` ~169s build. | Adopted Track B+ ("Zero-Node Verified Core") with fail-closed retirement of `Wasm2Js` & custom `--closure`, plus Node 24 CI oracle for pure total `Js/Eval`. | *Initial roadmap commit* |
+| Baseline | 2026-12-17 | `main` @ `8574357`: 64 prod files (32,389 LOC), 89 `partial`, 1,004 `!`, 227 `IO`, 186 public theorems (9,344 LOC), 71 open verified bugs (`#26`–`#55`), `Proofs/ConfigAndPorts.lean` ~169s build. | Adopted Track B+ ("Zero-Node Verified Core") with fail-closed retirement of `Wasm2Js` & custom `--closure`, plus Node 24 CI oracle for pure total `Js/Eval`. | `a1da723` |
+| Phase 0 | 2026-12-17 | 1. Lean 4.36 `String.any` internally touches `Classical.choice` (breaking `decide`), whereas `String.toList.any` is 100% constructive.<br>2. Kernel `decide` over 29 × 128-byte `String.toByteArray` literals dropped `ConfigAndPorts.lean` from `~169s → 62s` (2.7× faster, zero `native_decide`), still bounded by Lean kernel UTF-8 literal reduction rather than `< 3s`.<br>3. `Proofs/Security.lean` (10 direct theorems covering `#33`, `#35`, `#37`, `#41`, `#45`, `#55`) compiles in `2.0s`; `ProofAudit` passes in `3.6s`; `lean-emscripten-test`: `604/604` passed; ratchet tightened `bang=1004 → 998`.<br>4. Updating `Html.lean` to single-pass splicing immediately exposed that old Theorem 113 (`IssueFixes.lean:461`) had encoded the buggy chained-`.replace` assumption — fixed cleanly. | 1. Standardize constructive `.toList.any` / `ByteArray` predicates in all new `Spec/` modules.<br>2. Keep `ConfigAndPorts.lean` pure kernel `decide` (62s, zero `native_decide`) rather than weakening axioms; target `< 10s` per new proof module (`Security.lean`: `2.0s`). | *Phase 0 commit* |

@@ -5,6 +5,7 @@ import LeanEmscripten.Encoding.Vlq
 import LeanEmscripten.Encoding.Hash
 import LeanEmscripten.Encoding.Lz4
 import LeanEmscripten.Utils
+import LeanEmscripten.SysIO
 import LeanEmscripten.Diagnostics
 import LeanEmscripten.ResponseFile
 import LeanEmscripten.FileLock
@@ -30,6 +31,7 @@ import LeanEmscripten.Wasm.CtorEval
 import LeanEmscripten.Wasm.Wasm2Js
 import LeanEmscripten.Wasm.Split
 import LeanEmscripten.Js.Ast
+import LeanEmscripten.Js.Spec.Escaping
 import LeanEmscripten.Js.Lexer
 import LeanEmscripten.Js.Parser
 import LeanEmscripten.Js.Printer
@@ -68,4 +70,5 @@ import LeanEmscripten.Proofs.ElasticStack
 import LeanEmscripten.Proofs.Tier1Generic
 import LeanEmscripten.Proofs.ConfigAndPorts
 import LeanEmscripten.Proofs.JsAndCompiler
+import LeanEmscripten.Proofs.Security
 import LeanEmscripten.Proofs.IssueFixes

@@ -370,16 +370,25 @@ partial def copyDirRecursive (src dst : System.FilePath) : IO Unit := do
     else
       copyFile sp dp
 
-/-- Recursively remove a file or directory if it exists. -/
+/--
+Recursively remove a file, symlink, or real directory if it exists.
+Uses `symlinkMetadata` (`lstat`) so symlinks (including directory symlinks) are unlinked
+directly and NEVER followed outside the target subtree (#35).
+-/
 partial def removeRecursive (path : System.FilePath) : IO Unit := do
-  if !(← path.pathExists) then return
-  if ← path.isDir then
-    let entries ← path.readDir
-    for entry in entries do
-      removeRecursive entry.path
-    try IO.FS.removeDir path catch _ => pure ()
-  else
-    try IO.FS.removeFile path catch _ => pure ()
+  let mdOpt ← try some <$> path.symlinkMetadata catch _ => pure none
+  match mdOpt with
+  | none => return
+  | some md =>
+    match md.type with
+    | .dir =>
+      let entries ← try path.readDir catch _ => pure #[]
+      for entry in entries do
+        removeRecursive entry.path
+      try IO.FS.removeDir path catch _ => pure ()
+    | _ =>
+      -- Regular files, symlinks (even symlinks to directories!), FIFOs, etc.: unlink only
+      try IO.FS.removeFile path catch _ => pure ()
 
 /-- Convert path to absolute path using current working directory if relative. -/
 def abspath (path : System.FilePath) : IO System.FilePath := do

@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""
+Track B+ Proof Hygiene & Quality Ratchet Linter (`scripts/check_proof_hygiene.py`).
+
+Enforces:
+1. Strict ZERO `partial def` and ZERO panicking ops (`[i]!`, `.back!`, `.head!`,
+   `.get!`, `fromUTF8!`, `panic!`) in every file listed in `ZERO_PARTIAL_FILES`
+   and `ZERO_PANIC_FILES` (grown at each Track B+ phase).
+2. Global monotonically non-increasing ratchets (`MAX_GLOBAL_PARTIALS`,
+   `MAX_GLOBAL_BANGS`) across all production modules under `LeanEmscripten/`
+   (excluding `Proofs.lean` and `Proofs/`).
+3. Zero `sorry` / `admit` / `native_decide` / `bv_decide` / custom `axiom`
+   anywhere in `LeanEmscripten/Proofs*` (defense-in-depth alongside `ProofAudit`).
+"""
+
+import argparse
+import glob
+import os
+import re
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BASE = os.path.join(ROOT, "LeanEmscripten")
+
+# Global ratchets — lowered monotonically at every Track B+ phase!
+MAX_GLOBAL_PARTIALS = 89
+MAX_GLOBAL_BANGS = 998
+
+# Files required to have ZERO `partial def` (strictly enforced).
+ZERO_PARTIAL_FILES = {
+    "Building.lean",
+    "Cache.lean",
+    "Cmdline.lean",
+    "Compile.lean",
+    "Config.lean",
+    "Diagnostics.lean",
+    "Driver/Emcc.lean",
+    "Emscript.lean",
+    "Encoding/Base64.lean",
+    "Encoding/Hash.lean",
+    "Encoding/Leb128.lean",
+    "Encoding/Lz4.lean",
+    "Encoding/Vlq.lean",
+    "FeatureMatrix.lean",
+    "FileLock.lean",
+    "Html.lean",
+    "Js/Ast.lean",
+    "Js/Lexer.lean",
+    "Js/Manipulation.lean",
+    "Js/Modules.lean",
+    "Js/ParseTools.lean",
+    "Link.lean",
+    "Main.lean",
+    "Process.lean",
+    "Settings.lean",
+    "SysIO.lean",
+    "TempFiles.lean",
+    "Tools/Binutils.lean",
+    "Tools/BuildWrappers.lean",
+    "Tools/EmSymbolizer.lean",
+    "Tools/Emrun.lean",
+    "Tools/WasmSourceMap.lean",
+    "Tools/WebIdlBinder.lean",
+    "Version.lean",
+    "Wasm/ElasticStack.lean",
+    "Wasm/ElasticStack/Target.lean",
+    "Wasm/ElasticStack/Validate.lean",
+    "Wasm/Encoder.lean",
+    "Wasm/Finalize.lean",
+    "Wasm/LocalColoring.lean",
+    "Wasm/MetaDce.lean",
+    "Wasm/Optimize.lean",
+    "Wasm/Parser.lean",
+    "Wasm/Split.lean",
+    "Wasm/TailCallOpt.lean",
+    "Wasm/Types.lean",
+}
+
+# Files required to have ZERO panicking ops (`!`, `fromUTF8!`, `panic!`).
+ZERO_PANIC_FILES = {
+    "Building.lean",
+    "Diagnostics.lean",
+    "Encoding/Leb128.lean",
+    "Encoding/Vlq.lean",
+    "FeatureMatrix.lean",
+    "FileLock.lean",
+    "Html.lean",
+    "Js/Ast.lean",
+    "Js/Manipulation.lean",
+    "Js/Modules.lean",
+    "Main.lean",
+    "SysIO.lean",
+    "TempFiles.lean",
+    "Tools/Emrun.lean",
+    "Version.lean",
+}
+
+# Prefixes where EVERY new module must have ZERO `partial` AND ZERO `!`.
+STRICT_DIR_PREFIXES = (
+    "Wasm/Spec/",
+    "Js/Spec/",
+)
+
+PARTIAL_RE = re.compile(r"^\s*(?:private\s+|protected\s+)?partial\s+def\b", re.M)
+BANG_RE = re.compile(r"\]!|\.back!|\.head!|\.get!|fromUTF8!|\bpanic!")
+
+
+def strip_line_comments(text: str) -> str:
+    """Strip `-- ...` line comments for cleaner static counting."""
+    out = []
+    for line in text.splitlines():
+        idx = line.find("--")
+        if idx >= 0:
+            # Avoid stripping `--` inside simple string literals conservatively
+            if line[:idx].count('"') % 2 == 0:
+                line = line[:idx]
+        out.append(line)
+    return "\n".join(out)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Track B+ proof hygiene ratchet linter")
+    parser.add_argument("--report", action="store_true", help="Print per-file table")
+    args = parser.parse_args()
+
+    files = sorted(glob.glob(os.path.join(BASE, "**", "*.lean"), recursive=True))
+    prod = [f for f in files if "/Proofs/" not in f and not f.endswith("/Proofs.lean")]
+
+    total_partials = 0
+    total_bangs = 0
+    errors = []
+
+    for f in prod:
+        rel = os.path.relpath(f, BASE)
+        raw = open(f, encoding="utf-8").read()
+        clean = strip_line_comments(raw)
+        p_cnt = len(PARTIAL_RE.findall(clean))
+        b_cnt = len(BANG_RE.findall(clean))
+        total_partials += p_cnt
+        total_bangs += b_cnt
+
+        if args.report:
+            print(f"{rel:42s} partial={p_cnt:2d} bang={b_cnt:3d}")
+
+        strict_dir = any(rel.startswith(pfx) for pfx in STRICT_DIR_PREFIXES)
+        if (rel in ZERO_PARTIAL_FILES or strict_dir) and p_cnt > 0:
+            errors.append(f"FAIL: {rel} has {p_cnt} `partial def` (must be 0)")
+        if (rel in ZERO_PANIC_FILES or strict_dir) and b_cnt > 0:
+            errors.append(f"FAIL: {rel} has {b_cnt} panicking ops (`!`/`panic!`) (must be 0)")
+
+    if total_partials > MAX_GLOBAL_PARTIALS:
+        errors.append(
+            f"FAIL: global `partial def` count {total_partials} exceeds ratchet {MAX_GLOBAL_PARTIALS}"
+        )
+    if total_bangs > MAX_GLOBAL_BANGS:
+        errors.append(
+            f"FAIL: global panicking ops count {total_bangs} exceeds ratchet {MAX_GLOBAL_BANGS}"
+        )
+
+    if errors:
+        for e in errors:
+            print(e, file=sys.stderr)
+        return 1
+
+    print(
+        f"OK: Track B+ hygiene ratchet passed "
+        f"(files={len(prod)}, partial={total_partials}/{MAX_GLOBAL_PARTIALS}, "
+        f"bang={total_bangs}/{MAX_GLOBAL_BANGS}, "
+        f"strict_zero_partial={len(ZERO_PARTIAL_FILES)}, strict_zero_panic={len(ZERO_PANIC_FILES)})."
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

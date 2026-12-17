@@ -451,16 +451,15 @@ theorem html_missing_script_fails_closed (html scriptTag exportName : String)
   simp [hNoScript, Except.isOk, Except.toBool]
 
 /-- **Theorem 113 (Issue #2 — HTML Shell Fails Closed When `{{{ SHELL_CSS }}}` Asset Is Missing)**:
-Whenever `{{{ SCRIPT }}}` is present and `{{{ SHELL_CSS }}}` remains present after script/export
-substitution, omitting `cssOpt` (`none`) causes `expandTraditionalHtmlPlaceholders` to fail closed. -/
+Whenever `{{{ SCRIPT }}}` and `{{{ SHELL_CSS }}}` are present in the shell template `html`,
+omitting `cssOpt` (`none`) causes `expandTraditionalHtmlPlaceholders` to fail closed. -/
 theorem html_missing_css_fails_closed (html scriptTag exportName : String)
     (logoHtmlOpt : Option String)
     (hHasScript : strContainsSubstr html "{{{ SCRIPT }}}" = true)
-    (hHasCss : strContainsSubstr ((html.replace "{{{ SCRIPT }}}" scriptTag).replace "{{{ EXPORT_NAME }}}" exportName)
-      "{{{ SHELL_CSS }}}" = true) :
+    (hHasCss : strContainsSubstr html "{{{ SHELL_CSS }}}" = true) :
     (expandTraditionalHtmlPlaceholders html scriptTag exportName none logoHtmlOpt).isOk = false := by
   unfold expandTraditionalHtmlPlaceholders
-  simp [hHasScript, hHasCss, Except.isOk, Except.toBool, Except.map]
+  simp [hHasScript, hHasCss, Except.isOk, Except.toBool]
 
 -- ============================================================================
 -- Issue #3: Strict Radix Parsing & Filesystem Umask Preservation

@@ -2721,6 +2721,102 @@ def testElasticScalingAndParityFixes (r : TestRunner) : IO Unit := do
   r.check "ELASTIC_STACK_ONLY: multiple patterns all matching eligible functions succeed and validate"
     (resOnlyMultiOk.validated && resOnlyMultiOk.error?.isNone && resOnlyMultiOk.instrumentedCount == 1)
 
+def testTrackBPlusPhase0Security (r : TestRunner) : IO Unit := do
+  -- 1. #35: Utils.removeRecursive MUST NOT follow directory symlinks
+  let baseTmp ← IO.FS.createTempDir
+  try
+    let victimDir := baseTmp / "victim"
+    let victimFile := victimDir / "secret.txt"
+    let workDir := baseTmp / "work"
+    safeEnsureDirs victimDir
+    safeEnsureDirs workDir
+    IO.FS.writeFile victimFile "DO_NOT_DELETE"
+    let linkPath := workDir / "escape_link"
+    let _ ← IO.Process.output { cmd := "ln", args := #["-s", victimDir.toString, linkPath.toString] }
+    removeRecursive workDir
+    r.check "Phase0 #35: removeRecursive deletes workDir and symlink without touching victim target"
+      (!(← workDir.pathExists) && (← isRegularFile victimFile) &&
+       (← IO.FS.readFile victimFile) == "DO_NOT_DELETE")
+  finally
+    removeRecursive baseTmp
+
+  -- 2. #33: emrun path containment rejects //etc/passwd, .., and escaping symlinks
+  r.check "Phase0 #33: parseSafeHttpRelSegments rejects //etc/passwd"
+    (match parseSafeHttpRelSegments "//etc/passwd" with | .error _ => true | .ok _ => false)
+  r.check "Phase0 #33: parseSafeHttpRelSegments rejects /../etc/passwd"
+    (match parseSafeHttpRelSegments "/../etc/passwd" with | .error _ => true | .ok _ => false)
+  r.check "Phase0 #33: parseSafeSingleFilename rejects ../evil.bin"
+    (match parseSafeSingleFilename "../evil.bin" with | .error _ => true | .ok _ => false)
+  let rootTmp ← IO.FS.createTempDir
+  try
+    let serveDir := rootTmp / "serve"
+    let outsideFile := rootTmp / "outside.txt"
+    safeEnsureDirs serveDir
+    IO.FS.writeFile outsideFile "TOP_SECRET"
+    let symEscape := serveDir / "leak.txt"
+    let _ ← IO.Process.output { cmd := "ln", args := #["-s", outsideFile.toString, symEscape.toString] }
+    let resEscape ← resolveContainedRealPath serveDir symEscape
+    r.check "Phase0 #33: resolveContainedRealPath rejects symlink escaping serveRoot"
+      resEscape.isNone
+    let goodFile := serveDir / "app.wasm"
+    IO.FS.writeBinFile goodFile (ByteArray.mk #[0, 97, 115, 109])
+    let resGood ← resolveContainedRealPath serveDir goodFile
+    r.check "Phase0 #33: resolveContainedRealPath allows regular file inside serveRoot"
+      resGood.isSome
+  finally
+    removeRecursive rootTmp
+
+  -- 3. #41: emrunStaticHeaders emits Content-Type exactly once & extracts ?file=
+  let wasmHdrs := Tools.emrunStaticHeaders "app.wasm"
+  r.checkEq "Phase0 #41: emrunStaticHeaders emits exactly 1 Content-Type for .wasm"
+    ((wasmHdrs.filter (fun kv => kv.1 == "Content-Type")).length) 1
+  r.check "Phase0 #41: emrunStaticHeaders sets application/wasm for .wasm"
+    (wasmHdrs.any (fun kv => kv.1 == "Content-Type" && kv.2 == "application/wasm"))
+  r.checkEq "Phase0 #41: extractEmrunFileParam reads ?file=dump.bin"
+    (Tools.extractEmrunFileParam "/stdio.html" (some "file=dump.bin")) (some "dump.bin")
+
+  -- 4. #37: Html.lean escapes </script> XSS and preserves placeholder text inside payload
+  let xssJs := "var x = '</SCRIPT><img src=x onerror=alert(1)>'; var y = '{{{ EXPORT_NAME }}}';"
+  let escaped := Js.Spec.escapeInlineScript xssJs
+  r.check "Phase0 #37: escapeInlineScript eliminates case-insensitive </script"
+    (!Js.Spec.containsCloseScriptCI escaped.toList)
+  let shell := "<style>{{{ SHELL_CSS }}}</style>{{{ SCRIPT }}}<script>var n = '{{{ EXPORT_NAME }}}';</script>"
+  match expandTraditionalHtmlPlaceholders shell (mkInlineScriptTag xssJs) "MyMod" (some "body{}") none with
+  | .ok rendered =>
+    r.check "Phase0 #37: single-pass splice preserves literal {{{ EXPORT_NAME }}} inside embedded JS payload"
+      (strContainsSubstr rendered "var y = '{{{ EXPORT_NAME }}}';" &&
+       strContainsSubstr rendered "var n = 'MyMod';")
+  | .error e => r.check s!"Phase0 #37: expandTraditionalHtmlPlaceholders unexpected error: {e}" false
+
+  -- 5. #45: MINIMAL_RUNTIME HTML shell expands DOWNLOAD_JS_AND_WASM_FILES & JS_CONTENTS_IN_SINGLE_FILE_BUILD
+  let minShell := "<script>var {{{ EXPORT_NAME }}}={};{{{ DOWNLOAD_JS_AND_WASM_FILES }}}\n{{{ JS_CONTENTS_IN_SINGLE_FILE_BUILD }}}</script>"
+  match expandMinimalRuntimeHtml minShell "Module" "app.js" "app.wasm" false false none with
+  | .ok (htmlOut, inlined) =>
+    r.check "Phase0 #45: MINIMAL_RUNTIME non-single-file injects loader script & inlined=false"
+      (!inlined && strContainsSubstr htmlOut "app.js" && strContainsSubstr htmlOut "app.wasm" &&
+       !strContainsSubstr htmlOut "{{{ DOWNLOAD_JS_AND_WASM_FILES }}}")
+  | .error e => r.check s!"Phase0 #45 non-single-file error: {e}" false
+  match expandMinimalRuntimeHtml minShell "Module" "app.js" "app.wasm" true false (some "console.log('</script>');") with
+  | .ok (htmlOut, inlined) =>
+    r.check "Phase0 #45: MINIMAL_RUNTIME SINGLE_FILE=1 inlines escaped JS & inlined=true"
+      (inlined && strContainsSubstr htmlOut "console.log('<\\/script>');" &&
+       !strContainsSubstr htmlOut "{{{ JS_CONTENTS_IN_SINGLE_FILE_BUILD }}}")
+  | .error e => r.check s!"Phase0 #45 single-file error: {e}" false
+
+  -- 6. #51: TempFiles.create with debugMode=true never uses fixed /tmp/emscripten_temp
+  let tf ← TempFiles.create (debugMode := true)
+  try
+    r.check "Phase0 #51: TempFiles.create (debugMode := true) does not use predictable /tmp/emscripten_temp"
+      (tf.tmpDir.toString != "/tmp/emscripten_temp")
+  finally
+    removeRecursive tf.tmpDir
+
+  -- 7. #55: escapeHtml & escapeJsonForScript block raw angle brackets
+  r.check "Phase0 #55: escapeHtml strips raw < > \" '"
+    (!strContainsSubstr (Js.Spec.escapeHtml "<script>\"'</script>") "<")
+  r.check "Phase0 #55: escapeJsonForScript strips raw < > &"
+    (!strContainsSubstr (Js.Spec.escapeJsonForScript "{\"x\":\"</script>&\"}") "<")
+
 def main : IO UInt32 := do
   let r : TestRunner := { passed := ← IO.mkRef 0, failed := ← IO.mkRef 0 }
   testEncodings r
@@ -2736,6 +2832,7 @@ def main : IO UInt32 := do
   testLocalColoringTailCallAndElasticStack r
   testTier1GenericFeatures r
   testElasticScalingAndParityFixes r
+  testTrackBPlusPhase0Security r
   let p ← r.passed.get
   let f ← r.failed.get
   IO.println s!"LeanEmscripten tests: {p} passed, {f} failed"
