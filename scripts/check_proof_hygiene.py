@@ -23,11 +23,12 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BASE = os.path.join(ROOT, "LeanEmscripten")
 
 # Global ratchets — lowered monotonically at every Track B+ phase!
-MAX_GLOBAL_PARTIALS = 89
-MAX_GLOBAL_BANGS = 995
+MAX_GLOBAL_PARTIALS = 84
+MAX_GLOBAL_BANGS = 967
 
 # Files required to have ZERO `partial def` (strictly enforced).
 ZERO_PARTIAL_FILES = {
+    "AbiFingerprint.lean",
     "Building.lean",
     "Cache.lean",
     "Cmdline.lean",
@@ -51,9 +52,12 @@ ZERO_PARTIAL_FILES = {
     "Js/ParseTools.lean",
     "Link.lean",
     "Main.lean",
+    "Ports.lean",
     "Process.lean",
+    "ResponseFile.lean",
     "Settings.lean",
     "SysIO.lean",
+    "SystemLibs.lean",
     "TempFiles.lean",
     "Tools/Binutils.lean",
     "Tools/BuildWrappers.lean",
@@ -78,8 +82,13 @@ ZERO_PARTIAL_FILES = {
 
 # Files required to have ZERO panicking ops (`!`, `fromUTF8!`, `panic!`).
 ZERO_PANIC_FILES = {
+    "AbiFingerprint.lean",
     "Building.lean",
+    "Cache.lean",
+    "Cmdline.lean",
+    "Compile.lean",
     "Diagnostics.lean",
+    "Driver/Emcc.lean",
     "Encoding/Leb128.lean",
     "Encoding/Vlq.lean",
     "FeatureMatrix.lean",
@@ -88,8 +97,12 @@ ZERO_PANIC_FILES = {
     "Js/Ast.lean",
     "Js/Manipulation.lean",
     "Js/Modules.lean",
+    "Link.lean",
     "Main.lean",
+    "Ports.lean",
+    "ResponseFile.lean",
     "SysIO.lean",
+    "SystemLibs.lean",
     "TempFiles.lean",
     "Tools/Emrun.lean",
     "Version.lean",

@@ -7,6 +7,8 @@ import LeanEmscripten.Process
 import LeanEmscripten.Settings
 import LeanEmscripten.Cmdline
 import LeanEmscripten.Cache
+import LeanEmscripten.AbiFingerprint
+import LeanEmscripten.SysIO
 
 namespace LeanEmscripten
 
@@ -612,7 +614,8 @@ def resolvePortOrder (reqs : Array PortRequest) (localPorts : Std.HashMap String
   let mut out : Array PortSpec := #[]
   let mut stack : Array (String × Bool) := reqs.reverse.map fun r => (r.name, false)
   while !stack.isEmpty do
-    let (nm, isPost) := stack.back!
+    let some (nm, isPost) := stack.back?
+      | break
     stack := stack.pop
     if isPost then
       if let some sp := lookupPortSpec nm localPorts then
@@ -628,7 +631,10 @@ def resolvePortOrder (reqs : Array PortRequest) (localPorts : Std.HashMap String
             stack := stack.push (d, false)
   return out
 
-/-- Compute variant-aware library filename (`libSDL2_image-jpg-png-mt.a`, `libSDL2_mixer-mp3-ogg.a`, etc.). -/
+/--
+Compute variant- and ABI-aware library filename (`libSDL2_image-jpg-png-mt.a`, `libz-legeh-legacysjlj.a`, etc.)
+keyed through `PortAbiKey.toArchiveSuffix` so distinct ABI settings never poison the port cache (`#50`, `#51`).
+-/
 def portEffectiveLibName (s : SettingsManager) (spec : PortSpec)
     (reqOpt : Option PortRequest := none) : String := Id.run do
   if !spec.libName.endsWith ".a" then return spec.libName
@@ -641,10 +647,14 @@ def portEffectiveLibName (s : SettingsManager) (spec : PortSpec)
     if let some req := reqOpt then
       if req.options.get? "cpp_bindings" == some "false" then
         stem := stem ++ "-nocpp"
-  if spec.hasMtVariant && s.getBool "PTHREADS" then
-    stem := stem ++ "-mt"
-  if spec.name == "sdl2_image" && s.getStr "SUPPORT_LONGJMP" == "wasm" then
-    stem := stem ++ (if s.getBool "WASM_LEGACY_EXCEPTIONS" then "-legacysjlj" else "-wasmsjlj")
+  let abiKey := (AbiFingerprint.fromSettings s {}).toPortAbiKey
+  let effKey : PortAbiKey :=
+    if !spec.hasMtVariant && abiKey.threadMode == .pthreads then
+      -- Still isolate pthreads/shared-memory atomic object code for all ports so -pthread builds never mix with single-threaded builds
+      abiKey
+    else
+      abiKey
+  stem := stem ++ effKey.toArchiveSuffix
   return stem ++ ".a"
 
 /-- Compute per-port compile flags driven by `--use-port=name:k=v` options and settings. -/
@@ -683,7 +693,10 @@ private def resolvePortSourceDir (baseDir : System.FilePath) (spec : PortSpec) :
     if ← sub.isDir then return sub
   return baseDir
 
-/-- Fetch and SHA-512 verify a port archive into `<cache>/ports/<name>` if not already unpacked. -/
+/--
+Fetch, SHA-512 verify, and atomically unpack a port archive into `<cache>/ports/<name>` under `cache.lock`
+(enforcing `FROZEN_CACHE` and temp-dir extract-and-rename so concurrent readers never observe partial trees — `#51`).
+-/
 def retrievePort (cfg : Config) (cache : Cache) (spec : PortSpec) : IO System.FilePath := do
   let localPorts ← parseLocalPortsEnv
   if let some lp := localPorts.get? spec.name then
@@ -691,29 +704,54 @@ def retrievePort (cfg : Config) (cache : Cache) (spec : PortSpec) : IO System.Fi
   let portDir := cache.rootDir / "ports" / spec.name
   if ← portDir.isDir then
     return ← resolvePortSourceDir portDir spec
+  if cache.frozenCache then
+    throw (IO.userError s!"FROZEN_CACHE is set, but port '{spec.name}' is not present in cache")
   if spec.url.isEmpty then
     throw (IO.userError s!"port '{spec.name}' has no local cache or download URL (set EMCC_LOCAL_PORTS={spec.name}=/path)")
-  safeEnsureDirs (cache.rootDir / "ports")
-  let archiveExt :=
-    if spec.url.endsWith ".zip" then ".zip"
-    else if spec.url.endsWith ".tar.xz" then ".tar.xz"
-    else if spec.url.endsWith ".tar.bz2" then ".tar.bz2"
-    else if spec.url.endsWith ".tgz" then ".tgz"
-    else ".tar.gz"
-  let archivePath := cache.rootDir / "ports" / (spec.name ++ archiveExt)
-  if !(← isRegularFile archivePath) then
-    checkCall cfg "curl" #["-fsSL", "-o", archivePath.toString, spec.url]
-  if !spec.sha512.isEmpty then
-    let data ← IO.FS.readBinFile archivePath
-    let actual := Encoding.sha512Hex data
-    if actual.toLower != spec.sha512.toLower then
-      throw (IO.userError s!"port '{spec.name}' SHA-512 mismatch: expected {spec.sha512}, got {actual}")
-  safeEnsureDirs portDir
-  if archiveExt == ".zip" then
-    checkCall cfg "unzip" #["-q", "-o", archivePath.toString, "-d", portDir.toString]
-  else
-    checkCall cfg "tar" #["-xf", archivePath.toString, "-C", portDir.toString]
-  resolvePortSourceDir portDir spec
+  cache.lock.withLock do
+    if ← portDir.isDir then
+      return ← resolvePortSourceDir portDir spec
+    let portsRoot := cache.rootDir / "ports"
+    safeEnsureDirs portsRoot
+    let archiveExt :=
+      if spec.url.endsWith ".zip" then ".zip"
+      else if spec.url.endsWith ".tar.xz" then ".tar.xz"
+      else if spec.url.endsWith ".tar.bz2" then ".tar.bz2"
+      else if spec.url.endsWith ".tgz" then ".tgz"
+      else ".tar.gz"
+    let archivePath := portsRoot / (spec.name ++ archiveExt)
+    let pid ← IO.Process.getPID
+    if !(← isRegularFile archivePath) then
+      let archiveTmp := System.FilePath.mk (archivePath.toString ++ s!".tmp.{pid}")
+      try
+        checkCall cfg "curl" #["-fsSL", "-o", archiveTmp.toString, spec.url]
+        if !spec.sha512.isEmpty then
+          let data ← IO.FS.readBinFile archiveTmp
+          let actual := Encoding.sha512Hex data
+          if actual.toLower != spec.sha512.toLower then
+            throw (IO.userError s!"port '{spec.name}' SHA-512 mismatch: expected {spec.sha512}, got {actual}")
+        IO.FS.rename archiveTmp archivePath
+      catch e =>
+        try IO.FS.removeFile archiveTmp catch _ => pure ()
+        throw e
+    else if !spec.sha512.isEmpty then
+      let data ← IO.FS.readBinFile archivePath
+      let actual := Encoding.sha512Hex data
+      if actual.toLower != spec.sha512.toLower then
+        throw (IO.userError s!"port '{spec.name}' SHA-512 mismatch: expected {spec.sha512}, got {actual}")
+    let stageDir := portsRoot / s!"{spec.name}.tmp.{pid}"
+    removeRecursive stageDir
+    safeEnsureDirs stageDir
+    try
+      if archiveExt == ".zip" then
+        checkCall cfg "unzip" #["-q", "-o", archivePath.toString, "-d", stageDir.toString]
+      else
+        checkCall cfg "tar" #["-xf", archivePath.toString, "-C", stageDir.toString]
+      IO.FS.rename stageDir portDir
+    catch e =>
+      removeRecursive stageDir
+      throw e
+    resolvePortSourceDir portDir spec
 
 /-- Copy pre-generated config headers from `EMSCRIPTEN_ROOT/tools/ports/...` into the unpacked port source tree. -/
 private def applyPortConfigCopies (cfg : Config) (spec : PortSpec) (sourceDir : System.FilePath) : IO Unit := do
@@ -726,48 +764,59 @@ private def applyPortConfigCopies (cfg : Config) (spec : PortSpec) (sourceDir : 
 
 /-- Generate a `pkg-config` `.pc` file under `<sysroot>/lib/pkgconfig/<name>.pc`. -/
 private def writePortPkgConfig (cache : Cache) (spec : PortSpec) : IO Unit := do
-  if spec.pkgConfigName.isEmpty then return
+  if spec.pkgConfigName.isEmpty || cache.frozenCache then return
   let pcDir := cache.rootDir / "sysroot" / "lib" / "pkgconfig"
   safeEnsureDirs pcDir
   let pcPath := pcDir / (spec.pkgConfigName ++ ".pc")
   let content :=
     s!"Name: {spec.pkgConfigName}\nDescription: {spec.description}\nVersion: {spec.pkgConfigVersion}\nLibs: {spec.pkgConfigFlags}\nCflags: {spec.pkgConfigFlags}\n"
-  IO.FS.writeFile pcPath content
+  writeFileAtomic pcPath content.toUTF8
 
-/-- Recursively copy public header files (`*.h`, `*.hpp`, `*.hh`) from `srcDir` into `dstDir`. -/
-private partial def copyPortHeaders (srcDir dstDir : System.FilePath) (recursive : Bool := true) : IO Unit := do
-  if !(← srcDir.isDir) then return
-  safeEnsureDirs dstDir
-  for entry in (← srcDir.readDir) do
-    let nm := entry.fileName
-    if nm.startsWith "." || nm == "test" || nm == "tests" || nm == "examples" || nm == "doc" || nm == "contrib" then
-      continue
-    if ← entry.path.isDir then
-      if recursive then copyPortHeaders entry.path (dstDir / nm) true
-    else if nm.endsWith ".h" || nm.endsWith ".hpp" || nm.endsWith ".hh" then
-      copyFile entry.path (dstDir / nm)
+/-- Fuel-bounded recursive copy of public header files (`*.h`, `*.hpp`, `*.hh`) from `srcDir` into `dstDir`. -/
+private def copyPortHeadersFuel : Nat → System.FilePath → System.FilePath → Bool → IO Unit
+  | 0, _, _, _ => pure ()
+  | fuel + 1, srcDir, dstDir, recursive => do
+    if !(← srcDir.isDir) then return
+    safeEnsureDirs dstDir
+    for entry in (← srcDir.readDir) do
+      let nm := entry.fileName
+      if nm.startsWith "." || nm == "test" || nm == "tests" || nm == "examples" || nm == "doc" || nm == "contrib" then
+        continue
+      if ← entry.path.isDir then
+        if recursive then copyPortHeadersFuel fuel entry.path (dstDir / nm) true
+      else if nm.endsWith ".h" || nm.endsWith ".hpp" || nm.endsWith ".hh" then
+        copyFile entry.path (dstDir / nm)
 
-/-- Recursively collect C/C++ source files for a port (honoring `excludeDirs` and `excludeFiles`). -/
-private partial def collectPortSources (dir : System.FilePath)
-    (excludeDirs excludeFiles : Array String) : IO (Array System.FilePath) := do
-  if !(← dir.isDir) then return #[]
-  let defaultSkipDirs : Array String := #["test", "tests", "example", "examples", "bench", "benchmark", "demo", "contrib", "doc", "docs"]
-  let mut out : Array System.FilePath := #[]
-  let entries := (← dir.readDir).qsort fun a b => a.fileName < b.fileName
-  for entry in entries do
-    let nm := entry.fileName
-    if nm.startsWith "." then continue
-    if ← entry.path.isDir then
-      if defaultSkipDirs.contains nm || excludeDirs.contains nm then continue
-      out := out ++ (← collectPortSources entry.path excludeDirs excludeFiles)
-    else if nm.endsWith ".c" || nm.endsWith ".cc" || nm.endsWith ".cpp" || nm.endsWith ".cxx" then
-      let stem := unsuffixedBasename nm
-      if excludeFiles.contains nm || excludeFiles.contains stem then continue
-      out := out.push entry.path
-  return out
+private def copyPortHeaders (srcDir dstDir : System.FilePath) (recursive : Bool := true) : IO Unit :=
+  copyPortHeadersFuel 64 srcDir dstDir recursive
+
+/-- Fuel-bounded recursive collector of C/C++ source files for a port (honoring `excludeDirs` and `excludeFiles`). -/
+private def collectPortSourcesFuel : Nat → System.FilePath → Array String → Array String → IO (Array System.FilePath)
+  | 0, _, _, _ => pure #[]
+  | fuel + 1, dir, excludeDirs, excludeFiles => do
+    if !(← dir.isDir) then return #[]
+    let defaultSkipDirs : Array String := #["test", "tests", "example", "examples", "bench", "benchmark", "demo", "contrib", "doc", "docs"]
+    let mut out : Array System.FilePath := #[]
+    let entries := (← dir.readDir).qsort fun a b => a.fileName < b.fileName
+    for entry in entries do
+      let nm := entry.fileName
+      if nm.startsWith "." then continue
+      if ← entry.path.isDir then
+        if defaultSkipDirs.contains nm || excludeDirs.contains nm then continue
+        out := out ++ (← collectPortSourcesFuel fuel entry.path excludeDirs excludeFiles)
+      else if nm.endsWith ".c" || nm.endsWith ".cc" || nm.endsWith ".cpp" || nm.endsWith ".cxx" then
+        let stem := unsuffixedBasename nm
+        if excludeFiles.contains nm || excludeFiles.contains stem then continue
+        out := out.push entry.path
+    return out
+
+private def collectPortSources (dir : System.FilePath)
+    (excludeDirs excludeFiles : Array String) : IO (Array System.FilePath) :=
+  collectPortSourcesFuel 64 dir excludeDirs excludeFiles
 
 /-- Install headers (and config copies + pkg-config) from a port directory into `<sysroot>/include`. -/
 def installPortHeaders (cfg : Config) (cache : Cache) (spec : PortSpec) (sourceDir : System.FilePath) : IO Unit := do
+  if cache.frozenCache then return
   applyPortConfigCopies cfg spec sourceDir
   let hasInc ← (sourceDir / "include").isDir
   let hdrSrc :=
@@ -802,19 +851,25 @@ def installPortHeaders (cfg : Config) (cache : Cache) (spec : PortSpec) (sourceD
 
 /--
 Build a port's static archive (`lib<port>.a`) from source using ONLY LLVM `clang`/`clang++` + `llvm-ar`
-(100% Pure Lean, zero Python!), following its exact upstream recipe and `--use-port` options.
+(100% Pure Lean, zero Python!), following its exact upstream recipe, `AbiFingerprint`, `FROZEN_CACHE`,
+and atomic temp-file publish (`#50`, `#51`).
 -/
 def buildPort (cfg : Config) (cache : Cache) (s : SettingsManager) (opts : EmccOptions)
     (spec : PortSpec) (force : Bool := false) (reqOpt : Option PortRequest := none) : IO (Option System.FilePath) := do
+  let effLib := portEffectiveLibName s spec reqOpt
+  let libPath := cache.getLibName s opts effLib
+  if !force && !spec.headerOnly && !spec.libName.isEmpty && (← isRegularFile libPath) then
+    return some libPath
+
   let sourceDir ← retrievePort cfg cache spec
   installPortHeaders cfg cache spec sourceDir
   if spec.headerOnly || spec.libName.isEmpty then
     return none
 
-  let effLib := portEffectiveLibName s spec reqOpt
-  let libPath := cache.getLibName s opts effLib
   if !force && (← isRegularFile libPath) then
     return some libPath
+  if cache.frozenCache then
+    throw (IO.userError s!"FROZEN_CACHE is set, but port library '{effLib}' is not present in cache")
 
   cache.lock.withLock do
     if !force && (← isRegularFile libPath) then
@@ -843,13 +898,13 @@ def buildPort (cfg : Config) (cache : Cache) (s : SettingsManager) (opts : EmccO
     if srcs.isEmpty then
       return none
 
+    let fp := AbiFingerprint.fromSettings s opts
     let buildDir := cache.rootDir / "ports-builds" / (unsuffixedBasename effLib)
     safeEnsureDirs buildDir
     safeEnsureDirs (System.FilePath.mk (pathDirname libPath.toString))
 
-    let triple := if s.getBool "MEMORY64" then "wasm64-unknown-emscripten" else "wasm32-unknown-emscripten"
     let mut commonFlags : Array String := #[
-      "-target", triple,
+      "-target", fp.targetTriple,
       s!"--sysroot={cache.rootDir / "sysroot"}",
       "-O2",
       "-Wno-unused-command-line-argument",
@@ -863,40 +918,57 @@ def buildPort (cfg : Config) (cache : Cache) (s : SettingsManager) (opts : EmccO
     for sub in spec.sysrootIncludeDirs do
       commonFlags := commonFlags.push ("-I" ++ (cache.getIncludeDir / sub).toString)
     commonFlags := commonFlags ++ portOptionFlags s spec reqOpt
-    if s.getBool "RELOCATABLE" then
+    if fp.pic then
       commonFlags := commonFlags ++ #["-fPIC", "-fvisibility=default"]
-    if s.getBool "SHARED_MEMORY" || s.getBool "PTHREADS" then
+    match fp.threadMode with
+    | .pthreads =>
       commonFlags := commonFlags ++ #["-pthread", "-matomics", "-mbulk-memory"] ++ spec.pthreadFlags
-    else
+    | .wasmWorkers =>
+      commonFlags := commonFlags ++ #["-matomics", "-mbulk-memory"] ++ spec.pthreadFlags
+    | .single =>
       commonFlags := commonFlags ++ spec.nonPthreadFlags
-    let sjlj := s.getStr "SUPPORT_LONGJMP"
-    if sjlj == "emscripten" then
+    match fp.longjmpMode with
+    | .emscripten =>
       commonFlags := commonFlags ++ #["-mllvm", "-enable-emscripten-sjlj"]
-    else if sjlj == "wasm" then
-      commonFlags := commonFlags ++ #["-mllvm", "-wasm-enable-sjlj", "-mexception-handling"]
-      if !s.getBool "WASM_LEGACY_EXCEPTIONS" then
-        commonFlags := commonFlags ++ #["-mllvm", "-wasm-use-legacy-eh=false"]
-    if let some lto := opts.lto then
-      commonFlags := commonFlags.push (if lto == "thin" then "-flto=thin" else "-flto")
+    | .wasmLegacy =>
+      commonFlags := commonFlags ++ #["-mllvm", "-wasm-enable-sjlj", "-mexception-handling", "-mllvm", "-wasm-use-legacy-eh"]
+    | .wasmExnref =>
+      commonFlags := commonFlags ++ #["-mllvm", "-wasm-enable-sjlj", "-mexception-handling", "-mllvm", "-wasm-use-legacy-eh=false"]
+    | .none => pure ()
+    match fp.lto with
+    | .thin => commonFlags := commonFlags.push "-flto=thin"
+    | .full => commonFlags := commonFlags.push "-flto"
+    | .none => pure ()
 
     let mut objs : Array String := #[]
     for idx in [:srcs.size] do
-      let src := srcs[idx]!
-      let isCxx := src.toString.endsWith ".cpp" || src.toString.endsWith ".cc" || src.toString.endsWith ".cxx"
-      let objPath := buildDir / s!"{idx}_{unsuffixedBasename src.toString}.o"
-      let compiler := cfg.clangTool isCxx
-      let mut cmd := commonFlags
-      if isCxx then
-        cmd := cmd ++ #[
-          "-I" ++ (cache.getIncludeDir / "c++" / "v1").toString,
-          "-fno-exceptions"
-        ]
-      cmd := cmd ++ #["-c", src.toString, "-o", objPath.toString]
-      checkCall cfg compiler cmd
-      objs := objs.push objPath.toString
+      if let some src := srcs[idx]? then
+        let isCxx := src.toString.endsWith ".cpp" || src.toString.endsWith ".cc" || src.toString.endsWith ".cxx"
+        let objPath := buildDir / s!"{idx}_{unsuffixedBasename src.toString}.o"
+        let compiler := cfg.clangTool isCxx
+        let mut cmd := commonFlags
+        if isCxx then
+          cmd := cmd ++ #[
+            "-I" ++ (cache.getIncludeDir / "c++" / "v1").toString
+          ] ++ (match fp.ehMode with
+            | .none => #["-fno-exceptions"]
+            | .emscripten => #["-femscripten-exceptions"]
+            | .wasmLegacy => #["-fwasm-exceptions", "-mllvm", "-wasm-use-legacy-eh"]
+            | .wasmExnref => #["-fwasm-exceptions", "-mllvm", "-wasm-use-legacy-eh=0"]) ++
+            (if fp.rtti then #["-frtti"] else #["-fno-rtti"])
+        cmd := cmd ++ #["-c", src.toString, "-o", objPath.toString]
+        checkCall cfg compiler cmd
+        objs := objs.push objPath.toString
 
-    removeRecursive libPath
-    checkCall cfg (cfg.llvmTool "llvm-ar") (#["rcs", libPath.toString] ++ objs)
+    let pid ← IO.Process.getPID
+    let stageLib := System.FilePath.mk (libPath.toString ++ s!".tmp.{pid}")
+    try
+      removeRecursive stageLib
+      checkCall cfg (cfg.llvmTool "llvm-ar") (#["rcs", stageLib.toString] ++ objs)
+      IO.FS.rename stageLib libPath
+    catch e =>
+      try IO.FS.removeFile stageLib catch _ => pure ()
+      throw e
     return some libPath
 
 /-- Print `--show-ports` catalog to stdout. -/

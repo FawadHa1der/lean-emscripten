@@ -41,9 +41,11 @@ namespace LeanEmscripten
 /--
 Configure and normalize all linker settings based on CLI options, output format,
 target browser/Node versions, and feature flags (port of `tools/link.py:phase_linker_setup`).
+Runs `FeatureMatrix.applyMinBrowserVersions` and `SettingsManager.checkIncompatible` (`#54`).
 -/
 def phaseLinkerSetup (s : SettingsManager) (fm : FeatureMatrix) (opts : EmccOptions)
     (target : System.FilePath) (oformat : OFormat) (userRequestedExports : Std.HashSet String)
+    (diag : DiagnosticsState := default)
     : IO SettingsManager := do
   let mut cur := s
   let optLevel := cur.getInt "OPT_LEVEL"
@@ -218,8 +220,9 @@ def phaseLinkerSetup (s : SettingsManager) (fm : FeatureMatrix) (opts : EmccOpti
     if cur.getBool "USE_ASAN" && (cur.getList "ASYNCIFY_ONLY").isEmpty then
       cur := cur.setRaw "ASYNCIFY_REMOVE" (.list (dedupPreserveOrder (cur.getList "ASYNCIFY_REMOVE" |>.push "__asan_*")))
 
-  -- Auto-enable features from browser/Node minimum version matrix
-  cur := fm.autoEnableFeatures cur
+  -- Apply minimum browser/Node version requirements for enabled features (`#54`), then auto-enable compatible features
+  let (fm', curAfterMin) ← fm.applyMinBrowserVersions cur diag
+  cur := fm'.autoEnableFeatures curAfterMin
 
   -- WASM=0 (Wasm2Js) sets WASM2JS=1 and disables WASM_BIGINT (except MEMORY64=1 which requires BigInt pointers)
   if !cur.getBool "WASM" then
@@ -368,6 +371,8 @@ def phaseLinkerSetup (s : SettingsManager) (fm : FeatureMatrix) (opts : EmccOpti
     if cur.getStr "SUPPORT_LONGJMP" == "emscripten" && cur.userSettings.contains "SUPPORT_LONGJMP" then
       throw (IO.userError "ELASTIC_STACK=1 cannot be combined with JS longjmp (-sSUPPORT_LONGJMP=emscripten); use -sSUPPORT_LONGJMP=wasm instead")
 
+  -- Enforce all 36 upstream `INCOMPATIBLE_SETTINGS` rules (`#54`)
+  cur.checkIncompatible diag
   return cur
 
 /--
@@ -571,14 +576,18 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
       if ← isRegularFile builtinExterns then
         externPaths := externPaths.push builtinExterns
       let mut ci := 0
-      while ci < opts.closureArgs.size do
-        let ca := opts.closureArgs[ci]!
+      while h : ci < opts.closureArgs.size do
+        let ca := opts.closureArgs[ci]
         if ca.startsWith "--externs=" then
           externPaths := externPaths.push (System.FilePath.mk (strDrop ca 10))
           ci := ci + 1
-        else if ca == "--externs" && ci + 1 < opts.closureArgs.size then
-          externPaths := externPaths.push (System.FilePath.mk opts.closureArgs[ci + 1]!)
-          ci := ci + 2
+        else if ca == "--externs" then
+          match opts.closureArgs[ci + 1]? with
+          | some nxt =>
+            externPaths := externPaths.push (System.FilePath.mk nxt)
+            ci := ci + 2
+          | none =>
+            ci := ci + 1
         else
           ci := ci + 1
       let mut externSources : Array String := #[]
@@ -598,7 +607,9 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
 
     -- 3c. Run user `--js-transform <cmd>` in place on `jsPath` if requested
     if let some transformCmd := opts.jsTransform then
-      let parts := (transformCmd.splitOn " ").filter (!·.isEmpty) |>.toArray
+      let parts := match shlexSplit transformCmd with
+        | .ok toks => toks
+        | .error _ => (transformCmd.splitOn " ").filter (fun (s : String) => !s.isEmpty) |>.toArray
       if h : parts.size > 0 then
         let prog := parts[0]
         let tArgs := (parts.extract 1 parts.size).push jsPath.toString
@@ -667,6 +678,15 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
           let rewritten := Wasm.rewriteImportModules wasmMod (fun m => if m == "env" || m == "wasi_snapshot_preview1" then jsName else m)
           outBytes := Wasm.encodeModule rewritten
       IO.FS.writeBinFile wasmTarget outBytes
+      -- 7b. Post-optimization DWARF Source Map v3 extraction (`-gsource-map`, `#53`):
+      -- Runs AFTER Phase 8 Wasm passes rewrite code offsets and BEFORE stripping DWARF!
+      if hasSourceMap && (← isRegularFile wasmTarget) then
+        let (srcs, ents) ← Tools.extractDwarfMappings cfg wasmTarget
+        let mapJson ← Tools.buildSourceMapV3Json srcs ents (s.getInt "GENERATE_SOURCE_MAP" >= 2)
+        IO.FS.writeFile (wasmTarget.toString ++ ".map") mapJson
+        if debugLevel < 3 then
+          let strippedMod := Wasm.stripOptSections wasmMod { stripDwarf := true }
+          IO.FS.writeBinFile wasmTarget (Wasm.encodeModule strippedMod)
 
   -- 8. SINGLE_FILE=1: substitute upstream `<<< WASM_BINARY_DATA >>>` placeholder directly inside JS!
   if s.getBool "SINGLE_FILE" && s.getBool "WASM" then
@@ -728,15 +748,21 @@ def phaseFinalEmitting (cfg : Config) (s : SettingsManager) (opts : EmccOptions)
       else
         generateTraditionalHtml cfg.emscriptenRoot s opts.shellHtml jp target
 
+/-- Pure predicate checking whether raw bytes represent a Wasm `dylink.0` side module (`#53`). -/
+def isDylinkWasmModule (bytes : ByteArray) : Bool :=
+  match Wasm.parseModule bytes with
+  | .ok m => m.customSections.any fun cs => cs.name == "dylink.0"
+  | .error _ => false
+
 /--
 Execute the full 10-phase Emscripten link pipeline (100% Pure Lean 4 + LLVM `wasm-ld` ONLY!).
 -/
 def runLink (cfg : Config) (cache : Cache) (tf : TempFiles) (s0 : SettingsManager)
     (fm : FeatureMatrix) (opts : EmccOptions) (linkerInputs : Array String)
     (extraLinkerFlags : Array String) (target : System.FilePath) (oformat : OFormat)
-    (userRequestedExports : Std.HashSet String) : IO Unit := do
-  -- Phase 1: Linker setup & settings normalization
-  let mut s ← phaseLinkerSetup s0 fm opts target oformat userRequestedExports
+    (userRequestedExports : Std.HashSet String) (diag : DiagnosticsState := default) : IO Unit := do
+  -- Phase 1: Linker setup, browser min-version matrix & incompatible-settings validation (`#54`)
+  let mut s ← phaseLinkerSetup s0 fm opts target oformat userRequestedExports diag
 
   -- Determine target output filenames (`.wasm`, `.js`/`.mjs`, `.html`)
   let baseStem := unsuffixed target.toString
@@ -748,8 +774,28 @@ def runLink (cfg : Config) (cache : Cache) (tf : TempFiles) (s0 : SettingsManage
     | .js | .bare => (System.FilePath.mk (baseStem ++ ".wasm"), some target)
     | .object => (target, none)
 
+  -- Phase 1b: For `MAIN_MODULE`, detect Wasm `dylink.0` side modules passed on the command line (`#53`)
+  -- and record them in `RUNTIME_LINKED_LIBS` instead of passing shared modules to `wasm-ld` as static objects.
+  let mut allLinkerInputs : Array String := #[]
+  if s.getBool "MAIN_MODULE" then
+    let mut rtLibs := s.getList "RUNTIME_LINKED_LIBS"
+    for inp in linkerInputs do
+      if !inp.startsWith "-" && (← isRegularFile inp) then
+        let bytes ← IO.FS.readBinFile inp
+        if isDylinkWasmModule bytes then
+          let libName := pathBasename inp
+          if !rtLibs.contains libName then
+            rtLibs := rtLibs.push libName
+        else
+          allLinkerInputs := allLinkerInputs.push inp
+      else
+        allLinkerInputs := allLinkerInputs.push inp
+    if !rtLibs.isEmpty then
+      s := s.setRaw "RUNTIME_LINKED_LIBS" (.list rtLibs)
+  else
+    allLinkerInputs := linkerInputs
+
   -- Phase 2: Package `--preload-file` and `--embed-file` in-process via Pure Lean FilePackager!
-  let mut allLinkerInputs := linkerInputs
   if !opts.preloadFiles.isEmpty || !opts.embedFiles.isEmpty then
     let dataTarget := baseStem ++ ".data"
     let pkgJsPath ← tf.get ".js" "file_packager"
@@ -836,12 +882,6 @@ def runLink (cfg : Config) (cache : Cache) (tf : TempFiles) (s0 : SettingsManage
   let (sAfter, md, fwd) ← runEmscript cfg cache s tempWasm wasmTarget jsTarget userRequestedExports true sourceMapUrl symInfo.deps
   s := sAfter
 
-  -- Phase 6b: Pure Lean Source Map v3 generation when `-gsource-map` is enabled!
-  if s.getBool "GENERATE_SOURCE_MAP" && (← isRegularFile wasmTarget) then
-    let (srcs, ents) ← Tools.extractDwarfMappings cfg wasmTarget
-    let mapJson ← Tools.buildSourceMapV3Json srcs ents (s.getInt "GENERATE_SOURCE_MAP" >= 2)
-    IO.FS.writeFile (wasmTarget.toString ++ ".map") mapJson
-
   -- Phase 7: Emit TypeScript `.d.ts` if requested (`--emit-tsd` / `--embind-emit-tsd`)
   if !opts.emitTsd.isEmpty then
     let wasmModOpt : Option Wasm.WasmModule ←
@@ -851,7 +891,7 @@ def runLink (cfg : Config) (cache : Cache) (tf : TempFiles) (s0 : SettingsManage
       else pure none
     IO.FS.writeFile opts.emitTsd (createTsd s md wasmModOpt)
 
-  -- Phase 8: Pure Lean Wasm/JS post-link optimizations (replaces Binaryen + Acorn!)
+  -- Phase 8: Pure Lean Wasm/JS post-link optimizations + post-opt `-gsource-map` extraction (`#53`)!
   let allAsyncFuncs := dedupPreserveOrder (symInfo.asyncFuncs ++ fwd.asyncFuncs)
   let _ ← phasePostLinkOptimize cfg s opts wasmTarget jsTarget md allAsyncFuncs
 

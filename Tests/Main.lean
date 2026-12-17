@@ -2907,6 +2907,106 @@ def testTrackBPlusPhase1WasmSpec (r : TestRunner) : IO Unit := do
   r.check "Phase1 #38: validateWasmModule rejects parametrized/result-bearing if without else"
     (!(Wasm.Spec.validateWasmModule badIfNoElseMod).isOk)
 
+def testTrackBPlusPhase2DriverAndAbi (r : TestRunner) : IO Unit := do
+  -- 1. #50, #51: AbiFingerprint injectivity & cross-ABI port cache isolation
+  let fpBase : AbiFingerprint := {}
+  let fpWasmEh : AbiFingerprint := { ehMode := .wasmExnref, longjmpMode := .wasmExnref }
+  let fpRtti : AbiFingerprint := { rtti := true }
+  r.check "Phase2 #50: AbiFingerprint.toCacheKey distinguishes EH/SjLj"
+    (fpBase.toCacheKey != fpWasmEh.toCacheKey)
+  r.check "Phase2 #50: AbiFingerprint.toCacheKey distinguishes RTTI"
+    (fpBase.toCacheKey != fpRtti.toCacheKey)
+
+  let cfg ← Config.load
+  let sm ← SettingsManager.load cfg.emscriptenRoot
+  let zlibSpec := (lookupPortSpec "zlib").get!
+  let smWasmEh := sm.setRaw "WASM_EXCEPTIONS" (.int 1) |>.setRaw "WASM_LEGACY_EXCEPTIONS" (.int 0) |>.setRaw "SUPPORT_LONGJMP" (.str "wasm")
+  let smLegacyEh := smWasmEh.setRaw "WASM_LEGACY_EXCEPTIONS" (.int 1)
+  r.checkEq "Phase2 #50: zlib default archive name preserved"
+    (portEffectiveLibName sm zlibSpec none) "libz.a"
+  r.check "Phase2 #50: zlib wasm-eh vs legacy-eh get distinct archive names"
+    (portEffectiveLibName smWasmEh zlibSpec none != portEffectiveLibName smLegacyEh zlibSpec none &&
+     portEffectiveLibName smWasmEh zlibSpec none != "libz.a")
+
+  -- 2. #52, #54: Atomic 2-arg clang/linker flag classification (including -undefined bug caught by DA-4!)
+  r.checkEq "Phase2 DA-4: -undefined consumes 2 tokens as clang flag, not -u<sym>"
+    (Driver.classifyClangOrLinkerFlag "-undefined" (some "dynamic_lookup"))
+    (2, #["-undefined", "dynamic_lookup"], #[])
+  r.checkEq "Phase2 #52: -mllvm consumes 2 tokens atomically"
+    (Driver.classifyClangOrLinkerFlag "-mllvm" (some "-wasm-enable-sjlj"))
+    (2, #["-mllvm", "-wasm-enable-sjlj"], #[])
+  r.checkEq "Phase2 #52: -imacros consumes 2 tokens atomically"
+    (Driver.classifyClangOrLinkerFlag "-imacros" (some "config.h"))
+    (2, #["-imacros", "config.h"], #[])
+  r.checkEq "Phase2 #54: -u sym routes to extraLinkerFlags"
+    (Driver.classifyClangOrLinkerFlag "-u" (some "my_sym"))
+    (2, #[], #["-umy_sym"])
+  r.checkEq "Phase2 #54: -z stack-size=65536 routes to extraLinkerFlags"
+    (Driver.classifyClangOrLinkerFlag "-z" (some "stack-size=65536"))
+    (2, #[], #["-z", "stack-size=65536"])
+
+  -- 3. #10, #52, #54: --target=wasm64, -shared, -sUSE_PTHREADS=1, --js-eval=node, -Wl,--library-path=
+  let diag ← DiagnosticsState.init "emcc"
+  let parsed64 ← parseArguments cfg diag {} sm #["--target=wasm64-unknown-emscripten", "-shared", "--js-eval=node", "a.c"]
+  r.checkEq "Phase2 #52: --target=wasm64 sets MEMORY64=1" (parsed64.settings.getInt "MEMORY64") 1
+  r.checkEq "Phase2 #54: -shared sets SIDE_MODULE=1" (parsed64.settings.getInt "SIDE_MODULE") 1
+  r.checkEq "Phase2: --js-eval=node parsed into EmccOptions" parsed64.options.jsEvalMode "node"
+  let wlRes := Driver.routeWasmLdTokens {} #["--library-path=/opt/lib", "foo.o"]
+  r.check "Phase2 #10: -Wl,--library-path= does not swallow following .o"
+    (wlRes.pending == .none && wlRes.hasRealInput && wlRes.linkerInputs == #["-L/opt/lib", "foo.o"])
+
+  -- 4. #50: SystemLibs manifests (libembind -fno-rtti, libstandalonewasm defines & 15 sources, single-threaded libc C11 threads, libmalloc)
+  let libsDefault := getUsableSystemLibraries sm
+  let smNoRtti := sm.setRaw "USE_RTTI" (.int 0)
+  let embSpec := ((getUsableSystemLibraries smNoRtti).get? "libembind").get!
+  r.check "Phase2 #50: libembind includes -fno-rtti and -DEMSCRIPTEN_HAS_UNBOUND_TYPE_NAMES=0 when USE_RTTI=0"
+    (embSpec.extraCflags.contains "-fno-rtti" && embSpec.extraCflags.contains "-DEMSCRIPTEN_HAS_UNBOUND_TYPE_NAMES=0")
+  let smSa := sm.setRaw "ALLOW_MEMORY_GROWTH" (.int 1) |>.setRaw "PURE_WASI" (.int 1) |>.setRaw "DISABLE_EXCEPTION_CATCHING" (.int 1)
+  let saSpec := ((getUsableSystemLibraries smSa).get? "libstandalonewasm").get!
+  r.check "Phase2 #50: libstandalonewasm includes all defines and musl time/exit sources"
+    (saSpec.extraCflags.contains "-DEMSCRIPTEN_STANDALONE_WASM" &&
+     saSpec.extraCflags.contains "-DEMSCRIPTEN_MEMORY_GROWTH" &&
+     saSpec.extraCflags.contains "-DEMSCRIPTEN_PURE_WASI" &&
+     saSpec.extraCflags.contains "-DEMSCRIPTEN_NOCATCH" &&
+     saSpec.srcFiles.size == 15)
+  let libcSpec := (libsDefault.get? "libc").get!
+  r.check "Phase2 #50: single-threaded libc includes musl C11/attr thread sources"
+    (libcSpec.srcFiles.contains "system/lib/libc/musl/src/thread/mtx_lock.c" &&
+     libcSpec.srcFiles.contains "system/lib/libc/musl/src/thread/pthread_attr_init.c")
+  let smTrace := sm.setRaw "EMSCRIPTEN_TRACING" (.int 1) |>.setRaw "ASSERTIONS" (.int 1)
+  let mallocSpec := ((getUsableSystemLibraries smTrace).get? "libmalloc").get!
+  r.check "Phase2 #50: libmalloc debug + tracing emits -UNDEBUG -DDLMALLOC_DEBUG -D__EMSCRIPTEN_TRACING__=1"
+    (mallocSpec.extraCflags.contains "-UNDEBUG" &&
+     mallocSpec.extraCflags.contains "-DDLMALLOC_DEBUG" &&
+     mallocSpec.extraCflags.contains "-D__EMSCRIPTEN_TRACING__=1")
+
+  -- 5. #54: ResponseFile expandResponseFiles handles -Wl,@file and fails closed on cyclic response files
+  let tmpRspDir ← IO.FS.createTempDir
+  try
+    let rspFile := tmpRspDir / "link.rsp"
+    IO.FS.writeFile rspFile "--export=foo\nbar.o\n"
+    let expWl ← expandResponseFiles #[s!"-Wl,@{rspFile}"]
+    r.checkEq "Phase2 #54: expandResponseFiles expands -Wl,@file"
+      expWl #["-Wl,--export=foo", "-Wl,bar.o"]
+    let cycFile := tmpRspDir / "cycle.rsp"
+    IO.FS.writeFile cycFile s!"@{cycFile}\n"
+    let cycFailed ← try
+      let _ ← expandResponseFiles #[s!"@{cycFile}"] 4
+      pure false
+    catch _ => pure true
+    r.check "Phase2 #54: expandResponseFiles fails closed on cyclic response file" cycFailed
+  finally
+    removeRecursive tmpRspDir
+
+  -- 6. #53: isDylinkWasmModule detects dylink.0 side modules
+  let sideMod : Wasm.WasmModule := {
+    customSections := #[{ name := "dylink.0", payload := ByteArray.mk #[1, 2] }]
+  }
+  r.check "Phase2 #53: isDylinkWasmModule identifies dylink.0 side module"
+    (isDylinkWasmModule (Wasm.encodeModule sideMod))
+  r.check "Phase2 #53: isDylinkWasmModule returns false on regular Wasm module"
+    (!isDylinkWasmModule (Wasm.encodeModule {}))
+
 def main : IO UInt32 := do
   let r : TestRunner := { passed := ← IO.mkRef 0, failed := ← IO.mkRef 0 }
   testEncodings r
@@ -2924,6 +3024,7 @@ def main : IO UInt32 := do
   testElasticScalingAndParityFixes r
   testTrackBPlusPhase0Security r
   testTrackBPlusPhase1WasmSpec r
+  testTrackBPlusPhase2DriverAndAbi r
   let p ← r.passed.get
   let f ← r.failed.get
   IO.println s!"LeanEmscripten tests: {p} passed, {f} failed"

@@ -45,16 +45,34 @@ def simdIntelFeatureTower : Array String := #[
 
 def simdNeonFlags : Array String := #["-mfpu=neon"]
 
+/-- Argument arity of a CLI flag (single source of truth for `Cmdline` and `Driver.Emcc`). -/
+inductive FlagArity where
+  | zero
+  | one
+  | optEq
+  deriving BEq, DecidableEq, Repr, Inhabited
+
+/-- Complete canonical list of 2-argument Clang / LLVM flags whose next token is always a flag value, never a positional file. -/
+def clangTwoArgFlags : List String := [
+  "-MT", "-MF", "-MJ", "-MQ", "-D", "-U", "-o", "-x",
+  "-Xpreprocessor", "-include", "-imacros", "-idirafter",
+  "-iprefix", "-iwithprefix", "-iwithprefixbefore",
+  "-isysroot", "-imultilib", "-A", "-isystem", "-iquote",
+  "-install_name", "-compatibility_version", "-mllvm",
+  "-current_version", "-I", "-L", "-include-pch", "-u",
+  "-undefined", "-target", "-Xlinker", "-Xclang", "-z",
+  "--param", "-arch", "-F", "-framework", "-iframework",
+  "-isystem-after", "-fmodule-file", "-serialize-diagnostics",
+  "-dependency-file", "-dependency-dot", "-working-directory",
+  "-b", "-B", "-iquote", "-ivfsoverlay"
+]
+
+/-- Pure constructive lookup of a Clang/driver flag's argument arity. -/
+def lookupFlagArity (flag : String) : FlagArity :=
+  if clangTwoArgFlags.contains flag then .one else .zero
+
 def clangFlagsWithArgs : Std.HashSet String :=
-  Std.HashSet.ofList [
-    "-MT", "-MF", "-MJ", "-MQ", "-D", "-U", "-o", "-x",
-    "-Xpreprocessor", "-include", "-imacros", "-idirafter",
-    "-iprefix", "-iwithprefix", "-iwithprefixbefore",
-    "-isysroot", "-imultilib", "-A", "-isystem", "-iquote",
-    "-install_name", "-compatibility_version", "-mllvm",
-    "-current_version", "-I", "-L", "-include-pch", "-u",
-    "-undefined", "-target", "-Xlinker", "-Xclang", "-z"
-  ]
+  Std.HashSet.ofList clangTwoArgFlags
 
 def legacyCliFlags : Std.HashSet String :=
   Std.HashSet.ofList [
@@ -130,6 +148,7 @@ structure EmccOptions where
   usePreloadCache        : Bool := false
   usePreloadPlugins      : Bool := false
   validAbspaths          : Array String := #[]
+  jsEvalMode             : String := "lean"
   deriving Inhabited
 
 /-- Check whether `s` is a valid uppercase identifier for `-sOPT[=VAL]`. -/
@@ -145,12 +164,12 @@ def isDashSForEmcc (arg : String) (nextArg : Option String) : Bool :=
   if arg == "-s" then
     match nextArg with
     | some nxt =>
-      let key := (nxt.splitOn "=").head!
+      let key := (nxt.splitOn "=").headD ""
       isUpperIdent key
     | none => false
   else if arg.startsWith "-s" && arg.length > 2 then
     let rest := strDrop arg 2
-    let key := (rest.splitOn "=").head!
+    let key := (rest.splitOn "=").headD ""
     isUpperIdent key
   else
     false
@@ -160,18 +179,23 @@ def normalizeArgs (args : Array String) : Array String := Id.run do
   let joinConcat : Std.HashSet String := Std.HashSet.ofList ["-l", "-L", "-I", "-z", "-o", "-x", "-u"]
   let mut out : Array String := Array.mkEmpty args.size
   let mut i := 0
-  while i < args.size do
-    let arg := args[i]!
-    if (arg == "-Xlinker" || arg == "-Xclang" || arg == "-Xpreprocessor" || arg == "-mllvm") && i + 1 < args.size then
-      out := out.push arg
-      out := out.push args[i + 1]!
-      i := i + 2
-    else if joinConcat.contains arg && i + 1 < args.size then
-      out := out.push (arg ++ args[i + 1]!)
-      i := i + 2
-    else if arg == "--js-library" && i + 1 < args.size then
-      out := out.push ("--js-library=" ++ args[i + 1]!)
-      i := i + 2
+  while h : i < args.size do
+    let arg := args[i]
+    if h2 : i + 1 < args.size then
+      let nxt := args[i + 1]
+      if arg == "-Xlinker" || arg == "-Xclang" || arg == "-Xpreprocessor" || arg == "-mllvm" then
+        out := out.push arg
+        out := out.push nxt
+        i := i + 2
+      else if joinConcat.contains arg then
+        out := out.push (arg ++ nxt)
+        i := i + 2
+      else if arg == "--js-library" then
+        out := out.push ("--js-library=" ++ nxt)
+        i := i + 2
+      else
+        out := out.push arg
+        i := i + 1
     else
       out := out.push arg
       i := i + 1
@@ -197,13 +221,17 @@ def parseStringList (text : String) : Except String (Array String) := Id.run do
   let mut cur : Array Char := #[]
   let mut quote : Option Char := none
   let mut i := 0
-  while i < cs.size do
-    let c := cs[i]!
+  while h : i < cs.size do
+    let c := cs[i]
     match quote with
     | some q =>
-      if c == '\\' && i + 1 < cs.size then
-        cur := cur.push cs[i + 1]!
-        i := i + 2
+      if c == '\\' then
+        if h2 : i + 1 < cs.size then
+          cur := cur.push cs[i + 1]
+          i := i + 2
+        else
+          cur := cur.push c
+          i := i + 1
       else if c == q then
         quote := none
         i := i + 1
@@ -274,11 +302,11 @@ def normalizeBooleanSetting (name value : String) : String × String :=
 def parseSArgs (sArgs : Array String) : Array (String × String) := Id.run do
   let mut out : Array (String × String) := Array.mkEmpty sArgs.size
   for sArg in sArgs do
-    let parts := sArg.splitOn "="
-    let rawKey := strTrim parts.head!
-    let rawVal :=
-      if parts.length >= 2 then "=".intercalate parts.tail!
-      else "1"
+    let (rawKey, rawVal) :=
+      match sArg.splitOn "=" with
+      | [] => ("", "1")
+      | [k] => (strTrim k, "1")
+      | k :: rest => (strTrim k, "=".intercalate rest)
     -- MIN_*_VERSION < 0 -> 0x7FFFFFFF
     let val1 :=
       if rawKey.startsWith "MIN_" && rawKey.endsWith "_VERSION" then
@@ -354,7 +382,12 @@ def applyUserSettings (s : SettingsManager) (diag : DiagnosticsState) (pairs : A
     st ← st.set diag userKey parsedVal (fromUser := true)
 
     -- Special side effects matching tools/cmdline.py:apply_user_settings
-    if lookupKey == "EXPORTED_FUNCTIONS" then
+    if userKey == "USE_PTHREADS" then
+      if parsedVal.asBool then
+        st := st.setRaw "PTHREADS" (.int 1) |>.setRaw "SHARED_MEMORY" (.int 1)
+      else
+        st := st.setRaw "PTHREADS" (.int 0)
+    else if lookupKey == "EXPORTED_FUNCTIONS" then
       st := st.setRaw "USER_EXPORTS" (st.get "EXPORTED_FUNCTIONS")
     else if lookupKey == "JSPI" then
       if st.getBool "JSPI" then
@@ -367,6 +400,19 @@ def applyUserSettings (s : SettingsManager) (diag : DiagnosticsState) (pairs : A
       st := st.setRaw "ASYNCIFY_EXPORTS" (st.get "JSPI_EXPORTS")
 
   return st
+
+/-- Pure helper applying a `--target` / `-target` triple to `SettingsManager` (`wasm64*` -> `MEMORY64=1`, `wasm32*` -> `MEMORY64=0`). -/
+def applyTargetTripleSetting (st : SettingsManager) (target : String) : SettingsManager :=
+  if target.startsWith "wasm64" then
+    st.setRaw "MEMORY64" (.int 1)
+  else if target.startsWith "wasm32" then
+    st.setRaw "MEMORY64" (.int 0)
+  else
+    st
+
+/-- Pure helper applying `-shared` to `SettingsManager` (defaults `SIDE_MODULE=1` unless user overrode it). -/
+def applySharedFlagSetting (st : SettingsManager) : SettingsManager :=
+  st.defaultSetting "SIDE_MODULE" (.int 1)
 
 /-- Output of `parseArguments`: updated config, diagnostics, feature matrix, settings, options, and remaining clang/linker args. -/
 structure ParsedCmdline where
@@ -397,14 +443,15 @@ def parseArguments (cfg : Config) (diag : DiagnosticsState) (fm : FeatureMatrix)
   let mut jsDefs : Array (String × String) := #[]
 
   let mut i := 0
-  while i < normArgs.size do
-    let arg := normArgs[i]!
+  while h : i < normArgs.size do
+    let arg := normArgs[i]
     let nextArg : Option String := normArgs[i + 1]?
 
     let consumeNext (flagName : String) : IO String := do
-      if i + 1 >= normArgs.size then
+      match normArgs[i + 1]? with
+      | some v => return v
+      | none =>
         exitWithError s!"option '{flagName}' requires an argument" diag1.toolName diag1.colorEnabled
-      return normArgs[i + 1]!
 
     -- Check -s Emscripten settings first
     if isDashSForEmcc arg nextArg then
@@ -420,9 +467,11 @@ def parseArguments (cfg : Config) (diag : DiagnosticsState) (fm : FeatureMatrix)
     -- Check -jsD custom JS compiler definitions
     if arg.startsWith "-jsD" && arg.length > 4 then
       let body := strDrop arg 4
-      let parts := body.splitOn "="
-      let k := parts.head!
-      let v := if parts.length >= 2 then "=".intercalate parts.tail! else "1"
+      let (k, v) :=
+        match body.splitOn "=" with
+        | [] => ("", "1")
+        | [k] => (k, "1")
+        | k :: rest => (k, "=".intercalate rest)
       jsDefs := jsDefs.push (k, v)
       i := i + 1
       continue
@@ -769,6 +818,12 @@ def parseArguments (cfg : Config) (diag : DiagnosticsState) (fm : FeatureMatrix)
     if let some (v, step) ← matchOptVal "--em-config" then
       curCfg ← Config.load (some v)
       i := i + step; continue
+    if let some (v, step) ← matchOptVal "--js-eval" then
+      if v == "lean" || v == "node" then
+        opts := { opts with jsEvalMode := v }
+      else
+        exitWithError s!"Invalid --js-eval value: '{v}' (expected 'lean' or 'node')" diag1.toolName diag1.colorEnabled
+      i := i + step; continue
 
     -- LTO flags
     if arg == "-flto" || arg == "-flto=full" then
@@ -808,12 +863,17 @@ def parseArguments (cfg : Config) (diag : DiagnosticsState) (fm : FeatureMatrix)
     if arg == "-target" || arg == "--target" then
       let v ← consumeNext arg
       opts := { opts with target := v }
+      st := applyTargetTripleSetting st v
       i := i + 2; continue
     if arg.startsWith "--target=" then
-      opts := { opts with target := strDrop arg 9 }
+      let v := strDrop arg 9
+      opts := { opts with target := v }
+      st := applyTargetTripleSetting st v
       i := i + 1; continue
     if arg.startsWith "-target=" then
-      opts := { opts with target := strDrop arg 8 }
+      let v := strDrop arg 8
+      opts := { opts with target := v }
+      st := applyTargetTripleSetting st v
       i := i + 1; continue
 
     -- Exceptions & RTTI & math & extended-const
@@ -903,8 +963,8 @@ def parseArguments (cfg : Config) (diag : DiagnosticsState) (fm : FeatureMatrix)
       diag1.warn "deprecated" s!"ignoring legacy flag '{arg}'"
       i := i + 2; continue
 
-    -- Clang flags that take a separate next argument (pass both through untouched)
-    if clangFlagsWithArgs.contains arg then
+    -- Clang flags that take a separate next argument (pass both through untouched via canonical FlagArity table)
+    if lookupFlagArity arg == .one then
       let v ← consumeNext arg
       newArgs := newArgs.push arg |>.push v
       i := i + 2; continue
@@ -922,6 +982,10 @@ def parseArguments (cfg : Config) (diag : DiagnosticsState) (fm : FeatureMatrix)
   -- Apply -s user settings
   let sPairs := parseSArgs opts.sArgs
   st ← applyUserSettings st diag1 sPairs warnDeprecated
+
+  -- `-shared` defaults `SIDE_MODULE=1` unless user explicitly configured `SIDE_MODULE`
+  if opts.shared then
+    st := applySharedFlagSetting st
 
   -- Apply -jsD custom settings
   for (k, rawVal) in jsDefs do

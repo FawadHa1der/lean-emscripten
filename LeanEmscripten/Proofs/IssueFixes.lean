@@ -992,7 +992,7 @@ private def getCflagsStaticFlagsNoVis : List String := [
   "-D__EMSCRIPTEN_TRACING__=1", "-D__EMSCRIPTEN_SHARED_MEMORY__=1",
   "-D__EMSCRIPTEN_WASM_WORKERS__=1", "-msimd128",
   "-D__SSE__=1", "-D__SSE2__=1", "-D__SSE3__=1", "-D__SSSE3__=1",
-  "-D__SSE4_1__=1", "-D__SSE4_2__=1", "-D__AVX__=1", "-D__AVX2__=1",
+  "-D__SSE4_1__=1", "-D__SSE4_2__=1", "-D__AVX__=1", "-D__AVX2__=1", "-D__FMA__=1",
   "-D__ARM_NEON__=1", "-Xclang", "-iwithsysroot/include/fakesdl",
   "-iwithsysroot/include/compat", "-Oz", "-Os", "-g", "-g1",
   "-flto=thin", "-flto=full", "-fno-omit-frame-pointer"
@@ -1115,8 +1115,11 @@ theorem getCflags_no_mthread_model_and_no_default_vis_without_pic
       · rw [mem_flatten_iff] at hx
         rcases hx with ⟨sseg, hsseg, hsx⟩
         simp only [List.mem_cons, List.not_mem_nil, or_false] at hsseg
-        rcases hsseg with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+        rcases hsseg with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
         · exact hNe _ (by simpa using hsx) (by simp [getCflagsStaticFlagsNoVis])
+        · split at hsx
+          · exact hNe _ (by simpa using hsx) (by simp [getCflagsStaticFlagsNoVis])
+          · simp at hsx
         · split at hsx
           · exact hNe _ (by simpa using hsx) (by simp [getCflagsStaticFlagsNoVis])
           · simp at hsx

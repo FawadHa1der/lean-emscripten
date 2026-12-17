@@ -1,9 +1,11 @@
 import LeanEmscripten.Utils
+import LeanEmscripten.SysIO
 import LeanEmscripten.Version
 import LeanEmscripten.Config
 import LeanEmscripten.FileLock
 import LeanEmscripten.Settings
 import LeanEmscripten.Cmdline
+import LeanEmscripten.AbiFingerprint
 
 namespace LeanEmscripten
 
@@ -30,21 +32,9 @@ def Cache.getSysroot (c : Cache) : System.FilePath :=
 def Cache.getIncludeDir (c : Cache) : System.FilePath :=
   c.getSysroot / "include"
 
-/-- Compute target-specific relative library directory (e.g. `sysroot/lib/wasm32-emscripten/lto-pic`). -/
-def Cache.getLibDirRelative (s : SettingsManager) (opts : EmccOptions) : String := Id.run do
-  let arch := if s.getBool "MEMORY64" then "wasm64-emscripten" else "wasm32-emscripten"
-  let mut subParts : Array String := #[]
-  match opts.lto with
-  | some "thin" => subParts := subParts.push "thinlto"
-  | some _ => subParts := subParts.push "lto"
-  | none => pure ()
-  if s.getBool "MAIN_MODULE" || s.getBool "SIDE_MODULE" then
-    subParts := subParts.push "pic"
-  if subParts.isEmpty then
-    s!"sysroot/lib/{arch}"
-  else
-    let sub := "-".intercalate subParts.toList
-    s!"sysroot/lib/{arch}/{sub}"
+/-- Compute target-specific relative library directory (e.g. `sysroot/lib/wasm32-emscripten/lto-pic`) via `AbiFingerprint`. -/
+def Cache.getLibDirRelative (s : SettingsManager) (opts : EmccOptions) : String :=
+  (AbiFingerprint.fromSettings s opts).toLibDirRelative
 
 def Cache.getLibDir (c : Cache) (s : SettingsManager) (opts : EmccOptions) : System.FilePath :=
   c.rootDir / Cache.getLibDirRelative s opts
@@ -62,8 +52,8 @@ def Cache.erase (c : Cache) : IO Unit := do
           removeRecursive e.path
 
 /--
-Retrieve or build a cached artifact under exclusive `cache.lock`
-(mirrors `tools/cache.py:Cache.get`).
+Retrieve or build a cached artifact under exclusive `cache.lock` with atomic temp-stage + rename publish
+(mirrors `tools/cache.py:Cache.get`, preventing concurrent readers from ever observing partial files — `#51`).
 -/
 def Cache.get (c : Cache) (shortname : String) (creator : System.FilePath → IO Unit)
     (what : String := "") (force : Bool := false) (quiet : Bool := false) : IO System.FilePath := do
@@ -79,13 +69,20 @@ def Cache.get (c : Cache) (shortname : String) (creator : System.FilePath → IO
       safeEnsureDirs parent
     if !quiet && !what.isEmpty then
       IO.eprintln s!"cache:INFO: generating {what}: {shortname}"
-    creator target
-    if !(← isRegularFile target) then
-      throw (IO.userError s!"cache creator did not produce expected file: {target}")
+    let pid ← IO.Process.getPID
+    let stagePath := System.FilePath.mk (target.toString ++ s!".tmp.{pid}")
+    try
+      creator stagePath
+      if !(← isRegularFile stagePath) then
+        throw (IO.userError s!"cache creator did not produce expected file: {target}")
+      IO.FS.rename stagePath target
+    catch e =>
+      try IO.FS.removeFile stagePath catch _ => pure ()
+      throw e
     return target
 
 /--
-Per-file locked content cache with bounded entry count (mirrors `emscripten.py:get_cached_file`).
+Per-file locked content cache with atomic publish and bounded entry count (mirrors `emscripten.py:get_cached_file`).
 -/
 def Cache.getCachedFile (c : Cache) (filetype filename : String)
     (generator : IO String) (cacheLimit : Nat := 500)
@@ -105,16 +102,16 @@ def Cache.getCachedFile (c : Cache) (filetype filename : String)
     else
       let generated ← generator
       if shouldCache generated then
-        IO.FS.writeFile filePath generated
+        writeFileAtomic filePath generated.toUTF8
       return generated
   -- Prune oldest entries if directory exceeds `cacheLimit`
   let entries ← dir.readDir
-  let dataEntries := entries.filter fun e => !e.fileName.endsWith ".lock"
+  let dataEntries := entries.filter fun e => !e.fileName.endsWith ".lock" && !strContainsSubstr e.fileName ".tmp."
   if dataEntries.size > cacheLimit then
     let dirLock := c.rootDir / (filetype ++ ".lock")
     withFileLock dirLock do
       let freshEntries ← dir.readDir
-      let dataOnly := freshEntries.filter fun e => !e.fileName.endsWith ".lock"
+      let dataOnly := freshEntries.filter fun e => !e.fileName.endsWith ".lock" && !strContainsSubstr e.fileName ".tmp."
       if dataOnly.size > cacheLimit then
         let mut withMtime : Array (Int × System.FilePath) := #[]
         for e in dataOnly do
@@ -124,7 +121,8 @@ def Cache.getCachedFile (c : Cache) (filetype filename : String)
         let sorted := withMtime.qsort fun a b => a.1 < b.1
         let dropCount := sorted.size - cacheLimit
         for i in [:dropCount] do
-          try IO.FS.removeFile sorted[i]!.2 catch _ => pure ()
+          if let some entry := sorted[i]? then
+            try IO.FS.removeFile entry.2 catch _ => pure ()
   return content
 
 /-- Verify `cache/sanity.txt` matches current Emscripten version & LLVM root. -/
@@ -144,6 +142,6 @@ def Cache.checkSanity (c : Cache) (cfg : Config) (force : Bool := false) : IO Un
     throw (IO.userError s!"LLVM wasm-ld not found at '{cfg.llvmTool "wasm-ld"}'")
   if !c.frozenCache then
     safeEnsureDirs c.rootDir
-    try IO.FS.writeFile sanityFile (expected ++ "\n") catch _ => pure ()
+    try writeFileAtomic sanityFile (expected ++ "\n").toUTF8 catch _ => pure ()
 
 end LeanEmscripten

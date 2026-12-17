@@ -15,6 +15,7 @@ import LeanEmscripten.Process
 import LeanEmscripten.Settings
 import LeanEmscripten.FeatureMatrix
 import LeanEmscripten.Cmdline
+import LeanEmscripten.AbiFingerprint
 import LeanEmscripten.Wasm.Types
 import LeanEmscripten.Wasm.Spec.Semantics
 import LeanEmscripten.Wasm.Spec.Validate
@@ -75,4 +76,5 @@ import LeanEmscripten.Proofs.Tier1Generic
 import LeanEmscripten.Proofs.ConfigAndPorts
 import LeanEmscripten.Proofs.JsAndCompiler
 import LeanEmscripten.Proofs.Security
+import LeanEmscripten.Proofs.DriverAndAbi
 import LeanEmscripten.Proofs.IssueFixes
