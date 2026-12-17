@@ -41,6 +41,10 @@ jobs:
         run: |
           bash scripts/verify_proof_axioms.sh --adversarial
 
+      - name: Enforce Track B+ hygiene ratchet (0 partial defs, panic bounds)
+        run: |
+          python3 scripts/check_proof_hygiene.py
+
       - name: Run Lean unit test suite
         run: |
           .lake/build/bin/lean-emscripten-test
@@ -106,6 +110,17 @@ jobs:
           EM_CACHE: /home/runner/emsdk/upstream/emscripten/cache
         run: |
           bash scripts/verify_e2e.sh
+
+      - name: Run Elastic Stack, Tier-1 generic & Node JS-eval differential oracle
+        env:
+          EMSDK: /home/runner/emsdk
+          EMSCRIPTEN_ROOT: /home/runner/emsdk/upstream/emscripten
+          EM_LLVM_ROOT: /home/runner/emsdk/upstream/bin
+          EM_CACHE: /home/runner/emsdk/upstream/emscripten/cache
+        run: |
+          EMSDK_NODE="$(command -v node)" bash scripts/verify_elastic_stack.sh
+          EMSDK_NODE="$(command -v node)" bash scripts/verify_tier1_generic.sh
+          EMSDK_NODE="$(command -v node)" python3 scripts/verify_js_eval_vs_node.py
 
       - name: Run upstream Emscripten core compatibility suite
         env:

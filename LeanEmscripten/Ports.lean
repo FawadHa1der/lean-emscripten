@@ -693,6 +693,20 @@ private def resolvePortSourceDir (baseDir : System.FilePath) (spec : PortSpec) :
     if ← sub.isDir then return sub
   return baseDir
 
+/-- Verify an unpacked port directory actually contains its expected header/source subtrees (self-heals corrupt legacy caches). -/
+private def isPortTreeIntact (portDir : System.FilePath) (spec : PortSpec) : IO Bool := do
+  if !(← portDir.isDir) then return false
+  let srcDir ← resolvePortSourceDir portDir spec
+  if !spec.headerSrcSubdir.isEmpty && !(← (srcDir / spec.headerSrcSubdir).isDir) then
+    return false
+  if !spec.srcSubdir.isEmpty && !(← (srcDir / spec.srcSubdir).isDir) then
+    return false
+  if let some (firstSrc : String) := spec.explicitSrcs[0]? then
+    let srcRoot := if spec.srcSubdir.isEmpty then srcDir else srcDir / spec.srcSubdir
+    if !(← isRegularFile (srcRoot / System.FilePath.mk firstSrc)) then
+      return false
+  return true
+
 /--
 Fetch, SHA-512 verify, and atomically unpack a port archive into `<cache>/ports/<name>` under `cache.lock`
 (enforcing `FROZEN_CACHE` and temp-dir extract-and-rename so concurrent readers never observe partial trees — `#51`).
@@ -702,14 +716,14 @@ def retrievePort (cfg : Config) (cache : Cache) (spec : PortSpec) : IO System.Fi
   if let some lp := localPorts.get? spec.name then
     return ← resolvePortSourceDir lp spec
   let portDir := cache.rootDir / "ports" / spec.name
-  if ← portDir.isDir then
+  if ← isPortTreeIntact portDir spec then
     return ← resolvePortSourceDir portDir spec
   if cache.frozenCache then
     throw (IO.userError s!"FROZEN_CACHE is set, but port '{spec.name}' is not present in cache")
   if spec.url.isEmpty then
     throw (IO.userError s!"port '{spec.name}' has no local cache or download URL (set EMCC_LOCAL_PORTS={spec.name}=/path)")
   cache.lock.withLock do
-    if ← portDir.isDir then
+    if ← isPortTreeIntact portDir spec then
       return ← resolvePortSourceDir portDir spec
     let portsRoot := cache.rootDir / "ports"
     safeEnsureDirs portsRoot
@@ -747,6 +761,8 @@ def retrievePort (cfg : Config) (cache : Cache) (spec : PortSpec) : IO System.Fi
         checkCall cfg "unzip" #["-q", "-o", archivePath.toString, "-d", stageDir.toString]
       else
         checkCall cfg "tar" #["-xf", archivePath.toString, "-C", stageDir.toString]
+      if ← portDir.pathExists then
+        removeRecursive portDir
       IO.FS.rename stageDir portDir
     catch e =>
       removeRecursive stageDir
@@ -858,7 +874,8 @@ def buildPort (cfg : Config) (cache : Cache) (s : SettingsManager) (opts : EmccO
     (spec : PortSpec) (force : Bool := false) (reqOpt : Option PortRequest := none) : IO (Option System.FilePath) := do
   let effLib := portEffectiveLibName s spec reqOpt
   let libPath := cache.getLibName s opts effLib
-  if !force && !spec.headerOnly && !spec.libName.isEmpty && (← isRegularFile libPath) then
+  let hdrDir := cache.getIncludeDir / (if !spec.headerInstallTarget.isEmpty then spec.headerInstallTarget else spec.name)
+  if !force && !spec.headerOnly && !spec.libName.isEmpty && (← isRegularFile libPath) && (cache.frozenCache || (← hdrDir.isDir)) then
     return some libPath
 
   let sourceDir ← retrievePort cfg cache spec
@@ -1011,7 +1028,7 @@ def portsPrepareHeaders (cfg : Config) (cache : Cache) (s : SettingsManager) (us
       pDirOpt := some (← resolvePortSourceDir lp p)
     else
       let cachedDir := cache.rootDir / "ports" / p.name
-      if ← cachedDir.isDir then
+      if ← isPortTreeIntact cachedDir p then
         pDirOpt := some (← resolvePortSourceDir cachedDir p)
       else if !cfg.skipSubprocs && !p.url.isEmpty then
         pDirOpt := some (← retrievePort cfg cache p)
