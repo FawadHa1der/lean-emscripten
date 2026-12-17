@@ -309,14 +309,7 @@ def foldImmutableGlobalsAndGc (m : WasmModule) : WasmModule := Id.run do
     curCodes := curCodes.map fun b => { b with instrs := b.instrs.map substInstr }
     curGlobals := curGlobals.map fun g => { g with init := g.init.map substInstr }
     curDatas := curDatas.map fun d => { d with offsetExpr := d.offsetExpr.map (·.map substInstr) }
-    curElems := curElems.map fun el =>
-      match el with
-      | .activeFuncs off fidxs => .activeFuncs (off.map substInstr) fidxs
-      | other => other
-
-  -- Dead-global GC (conservatively skip compaction if raw element segments might reference globals)
-  if curElems.any (fun el => match el with | .raw _ _ => true | _ => false) then
-    return { m with codes := curCodes, globals := curGlobals, datas := curDatas, elements := curElems }
+    curElems := curElems.map fun el => el.mapAll substInstr id
 
   let mut live : Std.HashSet Nat := {}
   for ex in m.exports do
@@ -331,9 +324,8 @@ def foldImmutableGlobalsAndGc (m : WasmModule) : WasmModule := Id.run do
       for ins in off do
         if let .globalGet g := ins then live := live.insert g
   for el in curElems do
-    if let .activeFuncs off _ := el then
-      for ins in off do
-        if let .globalGet g := ins then live := live.insert g
+    for ins in el.collectAllInstrs do
+      if let .globalGet g := ins then live := live.insert g
   -- Transitive closure through surviving global initializers
   let mut work : Array Nat := live.toList.toArray
   while !work.isEmpty do
@@ -371,10 +363,7 @@ def foldImmutableGlobalsAndGc (m : WasmModule) : WasmModule := Id.run do
   let finalGlobals := newGlobals.map fun g => { g with init := g.init.map remapGInstr }
   let finalExports := m.exports.map fun ex => if ex.kind == .global then { ex with index := mapG ex.index } else ex
   let finalDatas := curDatas.map fun d => { d with offsetExpr := d.offsetExpr.map (·.map remapGInstr) }
-  let finalElems := curElems.map fun el =>
-    match el with
-    | .activeFuncs off fidxs => .activeFuncs (off.map remapGInstr) fidxs
-    | other => other
+  let finalElems := curElems.map fun el => el.mapAll remapGInstr id
   let finalCustom := remapNameSectionFull m none (some mapGOpt)
 
   return {
@@ -837,8 +826,6 @@ Tier 2 (`128..16383`, 2-byte ULEB128) and Tier 3 (`>= 16384`, 3-byte ULEB128).
 def reorderFunctionsByFrequency (m : WasmModule) : WasmModule := Id.run do
   let nDef := m.codes.size
   if nDef <= 128 then return m
-  if m.elements.any (fun el => match el with | .raw _ _ => true | _ => false) then
-    return m
   let nImp := m.numImportedFuncs
 
   let mut counts : Array Nat := Array.replicate nDef 0
@@ -851,11 +838,10 @@ def reorderFunctionsByFrequency (m : WasmModule) : WasmModule := Id.run do
           if ci < nDef then counts := counts.set! ci (counts[ci]! + 1)
       | _ => pure ()
   for el in m.elements do
-    if let .activeFuncs _ fidxs := el then
-      for f in fidxs do
-        if f >= nImp then
-          let ci := f - nImp
-          if ci < nDef then counts := counts.set! ci (counts[ci]! + 1)
+    for f in el.collectFuncIndices do
+      if f >= nImp then
+        let ci := f - nImp
+        if ci < nDef then counts := counts.set! ci (counts[ci]! + 1)
 
   -- 3-tier ULEB128 locality-preserving permutation:
   --   Tier 1 (`0 <= nImp + newCi < 128`, 1-byte ULEB128): top `k1` hottest functions descending by count.
@@ -914,10 +900,7 @@ def reorderFunctionsByFrequency (m : WasmModule) : WasmModule := Id.run do
   let newExports := m.exports.map fun ex => if ex.kind == .func then { ex with index := mapF ex.index } else ex
   let newStart := m.start.map mapF
   let newGlobals := m.globals.map fun g => { g with init := g.init.map mapInstr }
-  let newElems := m.elements.map fun el =>
-    match el with
-    | .activeFuncs off fidxs => .activeFuncs (off.map mapInstr) (fidxs.map mapF)
-    | other => other
+  let newElems := m.elements.map fun el => el.mapAll mapInstr mapF
   let newCustom := remapNameSectionFull m (some mapFOpt) none
 
   return {

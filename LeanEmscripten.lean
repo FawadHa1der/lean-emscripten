@@ -16,6 +16,9 @@ import LeanEmscripten.Settings
 import LeanEmscripten.FeatureMatrix
 import LeanEmscripten.Cmdline
 import LeanEmscripten.Wasm.Types
+import LeanEmscripten.Wasm.Spec.Semantics
+import LeanEmscripten.Wasm.Spec.Validate
+import LeanEmscripten.Wasm.Spec.Cfg
 import LeanEmscripten.Wasm.Parser
 import LeanEmscripten.Wasm.Encoder
 import LeanEmscripten.Wasm.Metadata
@@ -63,6 +66,7 @@ import LeanEmscripten.Driver.Emcc
 import LeanEmscripten.Proofs
 import LeanEmscripten.Proofs.Encodings
 import LeanEmscripten.Proofs.WasmBinary
+import LeanEmscripten.Proofs.WasmSpec
 import LeanEmscripten.Proofs.WasmPasses
 import LeanEmscripten.Proofs.LocalColoring
 import LeanEmscripten.Proofs.TailCallOpt

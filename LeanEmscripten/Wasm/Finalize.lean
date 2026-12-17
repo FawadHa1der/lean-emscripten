@@ -167,10 +167,7 @@ def legalizeJsInterface (m : WasmModule) (exportOriginals : Bool := false) : Was
     for ci in [:origCodeCount] do
       let b := newCodes[ci]!
       newCodes := newCodes.set! ci { b with instrs := b.instrs.map remapInstr }
-    let newElems := mod.elements.map fun el =>
-      match el with
-      | .activeFuncs off fidxs => .activeFuncs off (fidxs.map remapCall)
-      | raw => raw
+    let newElems := mod.elements.map fun el => el.mapAll remapInstr remapCall
     mod := { mod with codes := newCodes, elements := newElems }
 
   -- 2. Legalize i64 exports: create wrapper with legalized signature & re-point export

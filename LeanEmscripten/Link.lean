@@ -18,6 +18,7 @@ import LeanEmscripten.Building
 import LeanEmscripten.Emscript
 import LeanEmscripten.Html
 import LeanEmscripten.Wasm.Types
+import LeanEmscripten.Wasm.Spec.Validate
 import LeanEmscripten.Wasm.Parser
 import LeanEmscripten.Wasm.Encoder
 import LeanEmscripten.Wasm.Metadata
@@ -618,6 +619,13 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
   -- Now strip `name` section if `-g0` and `--profiling-funcs` (`EMIT_NAME_SECTION`) was not requested
   if debugLevel == 0 && !hasSourceMap && !hasSepDwarf && !s.getBool "EMIT_NAME_SECTION" && opts.emitSymbolMap then
     wasmMod := Wasm.stripOptSections wasmMod { stripDebug := true }
+
+  -- Mandatory Track B+ certified Wasm 3.0 validation gate before emitting binary (#9)
+  if s.getBool "WASM" then
+    match Wasm.Spec.validateWasmModule wasmMod with
+    | .ok () => pure ()
+    | .error err =>
+      throw (IO.userError s!"internal compiler error: post-link Wasm validation failed: {err}")
 
   -- 5. Separate DWARF (`-gseparate-dwarf[=file]`)
   if hasSepDwarf then

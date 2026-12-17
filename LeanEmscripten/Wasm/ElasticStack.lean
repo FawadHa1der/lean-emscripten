@@ -158,14 +158,7 @@ def applyElasticStackPass (m : WasmModule) (cfg : ElasticStackConfig := {}) : El
         error? := some s!"ELASTIC_STACK=1 cannot be combined with Emscripten JS exceptions/longjmp (found import `env.{imp.field}`); use -fwasm-exceptions and/or -sSUPPORT_LONGJMP=wasm"
       }
 
-  -- B11 fail-closed check: reject `.raw` element segments and `.callRef`/`.returnCallRef`
-  for el in m.elements do
-    if let .raw flags _ := el then
-      return {
-        wasmModule := m, instrumentedCount := 0, totalFuncs := m.codes.size,
-        targetSet := initTargets, spillMemIdx := 0, validated := false,
-        error? := some s!"ELASTIC_STACK=1 does not yet support non-standard element segment (flags={flags}); refusing unsafe silent skip"
-      }
+  -- B11 fail-closed check: reject `.callRef`/`.returnCallRef` (all 8 ElemSegment forms 0..7 are now structured & remapped!)
   for body in m.codes do
     for ins in body.instrs do
       match ins with
@@ -700,13 +693,10 @@ def applyElasticStackPass (m : WasmModule) (cfg : ElasticStackConfig := {}) : El
   let newStart := b.mod.start.map fun s => exportWrapOf.getD s s
 
   let newElems := b.mod.elements.map fun el =>
-    match el with
-    | .activeFuncs offExpr fidxs =>
-      .activeFuncs offExpr (fidxs.map fun f =>
-        match tableWrapOf.get? f with
-        | some w => w
-        | none => if forceRootTableWrap then f else depthIsoWrapOf.getD f f)
-    | other => other
+    el.mapFuncs fun f =>
+      match tableWrapOf.get? f with
+      | some w => w
+      | none => if forceRootTableWrap then f else depthIsoWrapOf.getD f f
 
   let newGlobals := b.mod.globals.map fun g =>
     { g with init := g.init.map fun ins =>

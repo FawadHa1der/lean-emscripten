@@ -234,8 +234,8 @@ def encodeModule (m : WasmModule) : ByteArray := Id.run do
       if grp.explicitRec || grp.subtypes.size != 1 then
         p := pushUleb (p.push 0x4e) grp.subtypes.size
         for st in grp.subtypes do p := pushSubType p st
-      else
-        p := pushSubType p grp.subtypes[0]!
+      else if let some st0 := grp.subtypes[0]? then
+        p := pushSubType p st0
     out := out ++ encodeSection .type p
   else if !m.types.isEmpty then
     let mut p := pushUleb ByteArray.empty m.types.size
@@ -277,12 +277,21 @@ def encodeModule (m : WasmModule) : ByteArray := Id.run do
       p := pushUleb p tidx
     out := out ++ encodeSection .function p
 
-  -- 4. Table section
+  -- 4. Table section (including Wasm 3.0 `0x40 0x00` initializer expressions, #36)
   if !m.tables.isEmpty then
     let mut p := pushUleb ByteArray.empty m.tables.size
-    for tt in m.tables do
-      p := pushValType p tt.elemType
-      p := pushLimits p tt.limits
+    for idx in [:m.tables.size] do
+      if let some tt := m.tables[idx]? then
+        match (m.tableInitExprs[idx]?).join with
+        | some initExpr =>
+          p := p.push 0x40
+          p := p.push 0x00
+          p := pushValType p tt.elemType
+          p := pushLimits p tt.limits
+          p := encodeInstrs p initExpr
+        | none =>
+          p := pushValType p tt.elemType
+          p := pushLimits p tt.limits
     out := out ++ encodeSection .table p
 
   -- 5. Memory section
@@ -322,7 +331,7 @@ def encodeModule (m : WasmModule) : ByteArray := Id.run do
   if let some startIdx := m.start then
     out := out ++ encodeSection .start (pushUleb ByteArray.empty startIdx)
 
-  -- 9. Element section
+  -- 9. Element section (ALL 8 structured Wasm 3.0 flags 0..7, #29)
   if !m.elements.isEmpty then
     let mut p := pushUleb ByteArray.empty m.elements.size
     for el in m.elements do
@@ -331,11 +340,46 @@ def encodeModule (m : WasmModule) : ByteArray := Id.run do
         p := pushUleb p 0
         p := encodeInstrs p offExpr
         p := pushUleb p fidxs.size
-        for fidx in fidxs do
-          p := pushUleb p fidx
-      | .raw flags payload =>
-        p := pushUleb p flags
-        p := p ++ payload
+        for fidx in fidxs do p := pushUleb p fidx
+      | .passiveFuncs ek fidxs =>
+        p := pushUleb p 1
+        p := p.push ek
+        p := pushUleb p fidxs.size
+        for fidx in fidxs do p := pushUleb p fidx
+      | .activeTableFuncs tidx offExpr ek fidxs =>
+        p := pushUleb p 2
+        p := pushUleb p tidx
+        p := encodeInstrs p offExpr
+        p := p.push ek
+        p := pushUleb p fidxs.size
+        for fidx in fidxs do p := pushUleb p fidx
+      | .declarativeFuncs ek fidxs =>
+        p := pushUleb p 3
+        p := p.push ek
+        p := pushUleb p fidxs.size
+        for fidx in fidxs do p := pushUleb p fidx
+      | .activeExprs offExpr exprs =>
+        p := pushUleb p 4
+        p := encodeInstrs p offExpr
+        p := pushUleb p exprs.size
+        for e in exprs do p := encodeInstrs p e
+      | .passiveExprs rt exprs =>
+        p := pushUleb p 5
+        p := pushValType p rt
+        p := pushUleb p exprs.size
+        for e in exprs do p := encodeInstrs p e
+      | .activeTableExprs tidx offExpr rt exprs =>
+        p := pushUleb p 6
+        p := pushUleb p tidx
+        p := encodeInstrs p offExpr
+        p := pushValType p rt
+        p := pushUleb p exprs.size
+        for e in exprs do p := encodeInstrs p e
+      | .declarativeExprs rt exprs =>
+        p := pushUleb p 7
+        p := pushValType p rt
+        p := pushUleb p exprs.size
+        for e in exprs do p := encodeInstrs p e
     out := out ++ encodeSection .elem p
 
   -- 12. DataCount section (spec requires DataCount between Elem and Code whenever present or passive segments exist!)
@@ -382,9 +426,9 @@ def stripCustomSectionsRaw (bytes : ByteArray) (shouldStrip : String → Bool) :
     return .error "file too short to be a WebAssembly module"
   let mut out := bytes.extract 0 wasmHeaderSize
   let mut pos := wasmHeaderSize
-  while pos < bytes.size do
+  while h : pos < bytes.size do
     let secStart := pos
-    let secId := bytes[pos]!
+    let secId := bytes[pos]'h
     pos := pos + 1
     match Encoding.decodeUleb bytes pos with
     | none => return .error s!"invalid section size uleb at {pos}"

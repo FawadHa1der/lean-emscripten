@@ -1932,10 +1932,11 @@ def testLocalColoringTailCallAndElasticStack (r : TestRunner) : IO Unit := do
   r.check "ElasticStack (B11): call_ref fails closed with error?" b11CallRefRes.error?.isSome
   let b11ElemMod : Wasm.WasmModule := {
     esMod0 with
-    elements := #[.raw 1 (ByteArray.mk #[0x00, 0x00])]
+    elements := #[.passiveFuncs 0x00 #[0]]
   }
   let b11ElemRes := Wasm.applyElasticStackPass b11ElemMod esCfg
-  r.check "ElasticStack (B11): non-activeFuncs element segment fails closed with error?" b11ElemRes.error?.isSome
+  r.check "ElasticStack (Phase1 #29): structured passiveFuncs element segment succeeds & validates"
+    (b11ElemRes.error?.isNone && b11ElemRes.validated)
 
   -- Bug R2-5 regression: throw-only Legacy-EH module (imported tag + `.throw 0`, NO `tryLegacy`)
   -- MUST NOT emit `exnref` globals or `try_table` and MUST pass Legacy-EH `wasm-validate`!
@@ -2817,6 +2818,95 @@ def testTrackBPlusPhase0Security (r : TestRunner) : IO Unit := do
   r.check "Phase0 #55: escapeJsonForScript strips raw < > &"
     (!strContainsSubstr (Js.Spec.escapeJsonForScript "{\"x\":\"</script>&\"}") "<")
 
+def testTrackBPlusPhase1WasmSpec (r : TestRunner) : IO Unit := do
+  -- 1. #36: internFuncType NEVER aliases GC struct/array type at index 0
+  let gcMod : Wasm.WasmModule := {
+    types := #[{ params := #[], results := #[] }] -- placeholder for GC struct type 0
+    gcTypeGroups := #[{ explicitRec := false, subtypes := #[{ comp := .«struct» #[] }] }]
+  }
+  let (gcMod', tidx) := gcMod.internFuncType { params := #[], results := #[] }
+  r.check "Phase1 #36: internFuncType appends new func type (idx 1) instead of aliasing GC struct type 0"
+    (tidx == 1 && gcMod'.isFuncTypeAt 1 && !gcMod'.isFuncTypeAt 0 && gcMod'.gcTypeGroups.size == 2)
+
+  -- 2. #36: Wasm 3.0 table with initializer expression (0x40 0x00) round-trips losslessly
+  let tblInitMod : Wasm.WasmModule := {
+    types := #[{ params := #[], results := #[] }]
+    funcTypes := #[0]
+    tables := #[{ elemType := .funcref, limits := { flags := 0, initial := 2 } }]
+    tableInitExprs := #[some #[.refFunc 0, .simple 0x0b]]
+    codes := #[{ locals := #[], instrs := #[.simple 0x0b] }]
+  }
+  let tblBytes := Wasm.encodeModule tblInitMod
+  match Wasm.parseModule tblBytes with
+  | .ok parsed =>
+    r.check "Phase1 #36: Wasm 3.0 table init expr round-trips through encodeModule -> parseModule"
+      (parsed.tables.size == 1 && parsed.tableInitExprs.size == 1 && parsed.tableInitExprs[0]?.join.isSome)
+  | .error e =>
+    r.check s!"Phase1 #36: Wasm 3.0 table init expr parse failed: {e}" false
+
+  -- 3. #29: Structured ElemSegment flags 0..7 round-trip & remapFuncIndices
+  let elemMod : Wasm.WasmModule := {
+    types := #[{ params := #[], results := #[] }]
+    funcTypes := #[0, 0]
+    tables := #[{ elemType := .funcref, limits := { flags := 0, initial := 4 } }]
+    elements := #[
+      .activeFuncs #[.i32Const 0, .simple 0x0b] #[0],
+      .passiveFuncs 0x00 #[1],
+      .declarativeFuncs 0x00 #[0, 1],
+      .passiveExprs .funcref #[#[.refFunc 1, .simple 0x0b]]
+    ]
+    codes := #[
+      { locals := #[], instrs := #[.simple 0x0b] },
+      { locals := #[], instrs := #[.simple 0x0b] }
+    ]
+  }
+  let elemBytes := Wasm.encodeModule elemMod
+  match Wasm.parseModule elemBytes with
+  | .ok parsed =>
+    r.checkEq "Phase1 #29: all structured ElemSegment forms (0,1,3,5) round-trip count"
+      parsed.elements.size 4
+    let remapped := parsed.elements.map (·.mapFuncs (· + 10))
+    r.check "Phase1 #29: ElemSegment.mapFuncs remaps passiveFuncs (flags=1) and passiveExprs ref.func (flags=5)"
+      (remapped[1]?.map (·.collectFuncIndices) == some #[11] &&
+       remapped[3]?.map (·.collectFuncIndices) == some #[11])
+  | .error e =>
+    r.check s!"Phase1 #29: structured ElemSegment parse failed: {e}" false
+  r.check "Phase1 #29: structured ElemSegment module passes validateWasmModule"
+    (Wasm.Spec.validateWasmModule elemMod).isOk
+  r.check "Phase1 #29: structured ElemSegment module passes /usr/bin/wasm-validate"
+    (← validateWasmBytesWith elemBytes #[])
+
+  -- 4. #9, #28, #31, #38: Certified validateWasmModule rejects invalid modules
+  let badMemMod : Wasm.WasmModule := {
+    memories := #[{ flags := 1, initial := 1, maximum := some 70000 }] -- 32-bit > 65536 (#28)
+  }
+  r.check "Phase1 #28: validateWasmModule rejects 32-bit memory max > 65536"
+    (!(Wasm.Spec.validateWasmModule badMemMod).isOk)
+
+  let badRethrowMod : Wasm.WasmModule := {
+    types := #[{ params := #[], results := #[] }]
+    funcTypes := #[0]
+    codes := #[{ locals := #[], instrs := #[.rethrow 0, .simple 0x0b] }] -- rethrow outside catch (#9)
+  }
+  r.check "Phase1 #9: validateWasmModule rejects invalid rethrow depth outside catch"
+    (!(Wasm.Spec.validateWasmModule badRethrowMod).isOk)
+
+  let badRefNullMod : Wasm.WasmModule := {
+    types := #[{ params := #[], results := #[] }]
+    funcTypes := #[0]
+    codes := #[{ locals := #[], instrs := #[.refNull 99, .simple 0x1a, .simple 0x0b] }] -- dangling type 99 (#31)
+  }
+  r.check "Phase1 #31: validateWasmModule rejects out-of-bounds ref.null $t"
+    (!(Wasm.Spec.validateWasmModule badRefNullMod).isOk)
+
+  let badIfNoElseMod : Wasm.WasmModule := {
+    types := #[{ params := #[], results := #[.i32] }]
+    funcTypes := #[0]
+    codes := #[{ locals := #[], instrs := #[.i32Const 1, .«if» (.valType .i32), .i32Const 7, .simple 0x0b, .simple 0x0b] }]
+  }
+  r.check "Phase1 #38: validateWasmModule rejects parametrized/result-bearing if without else"
+    (!(Wasm.Spec.validateWasmModule badIfNoElseMod).isOk)
+
 def main : IO UInt32 := do
   let r : TestRunner := { passed := ← IO.mkRef 0, failed := ← IO.mkRef 0 }
   testEncodings r
@@ -2833,6 +2923,7 @@ def main : IO UInt32 := do
   testTier1GenericFeatures r
   testElasticScalingAndParityFixes r
   testTrackBPlusPhase0Security r
+  testTrackBPlusPhase1WasmSpec r
   let p ← r.passed.get
   let f ← r.failed.get
   IO.println s!"LeanEmscripten tests: {p} passed, {f} failed"

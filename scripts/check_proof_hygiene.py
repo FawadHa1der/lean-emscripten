@@ -24,7 +24,7 @@ BASE = os.path.join(ROOT, "LeanEmscripten")
 
 # Global ratchets — lowered monotonically at every Track B+ phase!
 MAX_GLOBAL_PARTIALS = 89
-MAX_GLOBAL_BANGS = 998
+MAX_GLOBAL_BANGS = 995
 
 # Files required to have ZERO `partial def` (strictly enforced).
 ZERO_PARTIAL_FILES = {
@@ -93,6 +93,8 @@ ZERO_PANIC_FILES = {
     "TempFiles.lean",
     "Tools/Emrun.lean",
     "Version.lean",
+    "Wasm/Encoder.lean",
+    "Wasm/Types.lean",
 }
 
 # Prefixes where EVERY new module must have ZERO `partial` AND ZERO `!`.

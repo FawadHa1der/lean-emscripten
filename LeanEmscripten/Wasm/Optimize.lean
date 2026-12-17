@@ -1005,19 +1005,15 @@ private def remapNameSection (m : WasmModule) (mapFunc : Nat → Option Nat) : A
   return m.customSections.map fun cs =>
     if cs.name == "name" then { cs with payload := newPayload } else cs
 
-/-- Reachable defined-function garbage collector (safe when all element segments are structured). -/
+/-- Reachable defined-function garbage collector (structured across ALL 8 ElemSegment forms, #29). -/
 def gcDeadFunctions (m : WasmModule) : WasmModule := Id.run do
-  -- Conservatively skip if raw element segments exist (may embed opaque func indices)
-  if m.elements.any (fun el => match el with | .raw _ _ => true | _ => false) then
-    return m
   let nImp := m.numImportedFuncs
   let mut roots : Std.HashSet Nat := {}
   for ex in m.exports do
     if ex.kind == .func then roots := roots.insert ex.index
   if let some s := m.start then roots := roots.insert s
   for el in m.elements do
-    if let .activeFuncs _ fidxs := el then
-      for f in fidxs do roots := roots.insert f
+    for f in el.collectFuncIndices do roots := roots.insert f
   for g in m.globals do
     for ins in g.init do
       if let .refFunc f := ins then roots := roots.insert f
@@ -1065,10 +1061,7 @@ def gcDeadFunctions (m : WasmModule) : WasmModule := Id.run do
   let newExports := m.exports.map fun ex => if ex.kind == .func then { ex with index := mapF ex.index } else ex
   let newStart := m.start.map mapF
   let newGlobals := m.globals.map fun g => { g with init := g.init.map mapInstr }
-  let newElems := m.elements.map fun el =>
-    match el with
-    | .activeFuncs off fidxs => .activeFuncs (off.map mapInstr) (fidxs.map mapF)
-    | other => other
+  let newElems := m.elements.map fun el => el.mapAll mapInstr mapF
   let newCustom := remapNameSection m mapFOpt
 
   return {
@@ -1092,8 +1085,6 @@ two distinct slots pointing to the same canonical function preserve pointer ineq
 `call_indirect` type checks. Exported functions, `start`, and direct `ref.func` remain pinned.
 -/
 private def mergeDuplicateFunctionsOnce (m : WasmModule) (extraPinned : Std.HashSet Nat := {}) : WasmModule × Bool := Id.run do
-  if m.elements.any (fun el => match el with | .raw _ _ => true | _ => false) then
-    return (m, false)
   let nImp := m.numImportedFuncs
 
   -- Pin exports, start, direct `ref.func` (funcref equality), and caller-specified pinned functions; `elem` slots preserve C ptr identity!
@@ -1185,10 +1176,7 @@ private def mergeDuplicateFunctionsOnce (m : WasmModule) (extraPinned : Std.Hash
   let newExports := m.exports.map fun ex => if ex.kind == .func then { ex with index := mapF ex.index } else ex
   let newStart := m.start.map mapF
   let newGlobals := m.globals.map fun g => { g with init := g.init.map mapInstr }
-  let newElems := m.elements.map fun el =>
-    match el with
-    | .activeFuncs off fidxs => .activeFuncs (off.map mapInstr) (fidxs.map mapF)
-    | other => other
+  let newElems := m.elements.map fun el => el.mapAll mapInstr mapF
   let newCustom := remapNameSection m mapFOpt
 
   return ({
@@ -1325,10 +1313,7 @@ private def shiftFuncIndices (m : WasmModule) (threshold delta : Nat) : WasmModu
     if ex.kind == .func then { ex with index := shift ex.index } else ex
   let newStart := m.start.map shift
   let newGlobals := m.globals.map fun g => { g with init := g.init.map shiftInstr }
-  let newElements := m.elements.map fun el =>
-    match el with
-    | .activeFuncs off fns => .activeFuncs (off.map shiftInstr) (fns.map shift)
-    | other => other
+  let newElements := m.elements.map fun el => el.mapAll shiftInstr shift
   let newCodes := m.codes.map fun body => { body with instrs := body.instrs.map shiftInstr }
   let newCustom := remapNameSection m (fun idx => some (shift idx))
   { m with exports := newExports, start := newStart, globals := newGlobals, elements := newElements, codes := newCodes, customSections := newCustom }
@@ -1499,20 +1484,19 @@ def applyFpCastEmuPass (m : WasmModule) : WasmModule := Id.run do
   let mut maxArity : Nat := 0
   let mut tableFuncs : Std.HashSet Nat := {}
   for el in m.elements do
-    match el with
-    | .activeFuncs _ fidxs =>
-      for fi in fidxs do
-        if let some ft := m.getFunctionType? fi then
-          if isNumericFuncType ft then
-            tableFuncs := tableFuncs.insert fi
-            if ft.params.size > maxArity then maxArity := ft.params.size
-    | .raw _ _ => pure ()
+    for fi in el.collectFuncIndices do
+      if let some ft := m.getFunctionType? fi then
+        if isNumericFuncType ft then
+          tableFuncs := tableFuncs.insert fi
+          if ft.params.size > maxArity then maxArity := ft.params.size
   for body in m.codes do
     for ins in body.instrs do
-      if let .callIndirect tidx _ := ins then
+      match ins with
+      | .callIndirect tidx _ | .returnCallIndirect tidx _ =>
         if let some ft := m.types[tidx]? then
           if isNumericFuncType ft && ft.params.size > maxArity then
             maxArity := ft.params.size
+      | _ => pure ()
 
   if tableFuncs.isEmpty then return m
 
@@ -1554,11 +1538,8 @@ def applyFpCastEmuPass (m : WasmModule) : WasmModule := Id.run do
       }
       thunkMap := thunkMap.insert fi thunkIdx
 
-  -- Rewrite element segments to point to the uniform thunks
-  let newElems := mod.elements.map fun el =>
-    match el with
-    | .activeFuncs off fidxs => .activeFuncs off (fidxs.map fun f => thunkMap.getD f f)
-    | other => other
+  -- Rewrite element segments to point to the uniform thunks (ALL 8 structured forms!)
+  let newElems := mod.elements.map fun el => el.mapFuncs (fun f => thunkMap.getD f f)
 
   -- Rewrite every numeric `call_indirect` site in original functions to call through a typed adapter helper
   let mut adapterMap : Std.HashMap (Nat × Nat) Nat := {} -- (origTypeIdx, tableIdx) -> adapterFnIdx
