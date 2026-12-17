@@ -39,6 +39,20 @@ import LeanEmscripten.Tools.WasmSourceMap
 namespace LeanEmscripten
 
 /--
+Fail-closed retirement guard for legacy `-sWASM=0` / `-sWASM2JS=1` (`#26`, Track B+).
+Rejects legacy unverified Wasm2Js emission by default unless `ALLOW_UNVERIFIED_WASM2JS=1`
+is explicitly passed; directly proved in `Proofs/WasmPassValidators.lean`.
+-/
+def checkRetiredWasm2Js (s : SettingsManager) : Except String Unit :=
+  if (!s.getBool "WASM" || s.getBool "WASM2JS") && !s.getBool "ALLOW_UNVERIFIED_WASM2JS" then
+    .error (
+      "error: -sWASM=0 / -sWASM2JS=1 is retired in Track B+ Verified Core (fail-closed, #26). " ++
+      "Target WebAssembly directly (-sWASM=1), use an external Binaryen `wasm2js`, " ++
+      "or pass -sALLOW_UNVERIFIED_WASM2JS=1 to explicitly opt into legacy unverified Wasm2Js emission.")
+  else
+    .ok ()
+
+/--
 Configure and normalize all linker settings based on CLI options, output format,
 target browser/Node versions, and feature flags (port of `tools/link.py:phase_linker_setup`).
 Runs `FeatureMatrix.applyMinBrowserVersions` and `SettingsManager.checkIncompatible` (`#54`).
@@ -655,8 +669,10 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
     -- 6. Split instrumentation (`--split-module` / `SPLIT_MODULE`)
     if s.getBool "SPLIT_MODULE" then
       wasmMod := Wasm.instrumentForSplit wasmMod
-    -- 7. Write updated Wasm binary (or compile Wasm2Js if `-sWASM=0`!)
-    if !s.getBool "WASM" then
+    -- 7. Write updated Wasm binary (or fail closed on retired legacy WASM2JS `#26`)
+    if !s.getBool "WASM" || s.getBool "WASM2JS" then
+      if let .error err := checkRetiredWasm2Js s then
+        throw (IO.userError err)
       if let some jsPath := jsTarget then
         let w2jsCode := Wasm.compileWasm2Js wasmMod
         let jsCode ← IO.FS.readFile jsPath

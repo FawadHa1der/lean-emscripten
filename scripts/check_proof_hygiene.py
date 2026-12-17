@@ -23,8 +23,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BASE = os.path.join(ROOT, "LeanEmscripten")
 
 # Global ratchets — lowered monotonically at every Track B+ phase!
-MAX_GLOBAL_PARTIALS = 84
-MAX_GLOBAL_BANGS = 967
+MAX_GLOBAL_PARTIALS = 72
+MAX_GLOBAL_BANGS = 962
 
 # Files required to have ZERO `partial def` (strictly enforced).
 ZERO_PARTIAL_FILES = {
@@ -66,18 +66,24 @@ ZERO_PARTIAL_FILES = {
     "Tools/WasmSourceMap.lean",
     "Tools/WebIdlBinder.lean",
     "Version.lean",
+    "Wasm/Asyncify.lean",
+    "Wasm/CtorEval.lean",
     "Wasm/ElasticStack.lean",
+    "Wasm/ElasticStack/Codegen.lean",
     "Wasm/ElasticStack/Target.lean",
     "Wasm/ElasticStack/Validate.lean",
     "Wasm/Encoder.lean",
     "Wasm/Finalize.lean",
     "Wasm/LocalColoring.lean",
     "Wasm/MetaDce.lean",
+    "Wasm/Metadata.lean",
     "Wasm/Optimize.lean",
     "Wasm/Parser.lean",
+    "Wasm/SizePasses.lean",
     "Wasm/Split.lean",
     "Wasm/TailCallOpt.lean",
     "Wasm/Types.lean",
+    "Wasm/Wasm2Js.lean",
 }
 
 # Files required to have ZERO panicking ops (`!`, `fromUTF8!`, `panic!`).

@@ -1203,47 +1203,85 @@ def mergeDuplicateFunctions (m : WasmModule) (pinnedNames : Array String := #[])
     if !changed then break
   return cur
 
-/-- Trim leading and trailing zero bytes from active data segments (`--zero-filled-memory`). -/
+/-- Pure check: is linear byte address `addr` covered by any earlier active data segment range `[lo, hi)`? (`#42`) -/
+def addrCoveredByEarlierRanges (earlierRanges : List (Nat × Nat)) (addr : Nat) : Bool :=
+  earlierRanges.any fun (lo, hi) => lo ≤ addr && addr < hi
+
+/-- Pure check: can a zero byte at `addr` safely be trimmed under `--zero-filled-memory` without changing memory? (`#42`) -/
+def canTrimActiveZeroByte (earlierRanges : List (Nat × Nat)) (addr : Nat) (byte : UInt8) : Bool :=
+  byte == 0 && !addrCoveredByEarlierRanges earlierRanges addr
+
+/-- Trim leading/trailing zero bytes from an active data segment at `baseAddr`, preserving any zero byte
+that overlaps an earlier active segment on the same memory (`#42`). -/
+def trimActiveSegmentBounds (earlierRanges : List (Nat × Nat)) (baseAddr : Nat) (data : ByteArray) : Nat × Nat := Id.run do
+  let mut start := 0
+  while start < data.size do
+    match data[start]? with
+    | some b =>
+      if canTrimActiveZeroByte earlierRanges (baseAddr + start) b then
+        start := start + 1
+      else break
+    | none => break
+  let mut stop := data.size
+  while stop > start do
+    match data[stop - 1]? with
+    | some b =>
+      if canTrimActiveZeroByte earlierRanges (baseAddr + (stop - 1)) b then
+        stop := stop - 1
+      else break
+    | none => break
+  return (start, stop)
+
+/-- Trim leading and trailing zero bytes from active data segments (`--zero-filled-memory`),
+while preserving any zero byte that overwrites an earlier active data segment on the same memory (`#42`). -/
 def trimZeroDataSegments (m : WasmModule) : WasmModule := Id.run do
+  let hasPassive := m.datas.any DataSegment.isPassive
   let mut newDatas : Array DataSegment := #[]
+  -- Per-memory list of earlier active segment intervals `[lo, hi)` and whether an unknown-offset active segment occurred earlier
+  let mut earlierByMem : Std.HashMap Nat (List (Nat × Nat)) := {}
+  let mut unknownEarlierByMem : Std.HashSet Nat := {}
   for seg in m.datas do
     if seg.isPassive then
       newDatas := newDatas.push seg
     else
+      let memIdx := seg.memIdx
+      let hasUnknown := unknownEarlierByMem.contains memIdx
+      let earlier := earlierByMem.getD memIdx []
       match seg.offsetExpr with
       | some #[.i32Const baseOff, .simple 0x0b] =>
-        let mut start := 0
-        while start < seg.data.size && seg.data[start]! == 0 do
-          start := start + 1
-        let mut stop := seg.data.size
-        while stop > start && seg.data[stop - 1]! == 0 do
-          stop := stop - 1
-        if start < stop then
-          let trimmed := seg.data.extract start stop
-          newDatas := newDatas.push {
-            seg with
-            offsetExpr := some #[.i32Const (baseOff + start), .simple 0x0b]
-            data := trimmed
-          }
-        else if m.datas.any DataSegment.isPassive then
-          newDatas := newDatas.push { seg with data := ByteArray.empty }
+        let baseNat := if baseOff >= 0 then baseOff.toNat else (Int32.ofInt baseOff).toUInt32.toNat
+        if hasUnknown then
+          newDatas := newDatas.push seg
+        else
+          let (start, stop) := trimActiveSegmentBounds earlier baseNat seg.data
+          if start < stop then
+            let trimmed := seg.data.extract start stop
+            newDatas := newDatas.push {
+              seg with
+              offsetExpr := some #[.i32Const (baseOff + start), .simple 0x0b]
+              data := trimmed
+            }
+          else if hasPassive then
+            newDatas := newDatas.push { seg with data := ByteArray.empty }
+        earlierByMem := earlierByMem.insert memIdx ((baseNat, baseNat + seg.data.size) :: earlier)
       | some #[.i64Const baseOff, .simple 0x0b] =>
-        let mut start := 0
-        while start < seg.data.size && seg.data[start]! == 0 do
-          start := start + 1
-        let mut stop := seg.data.size
-        while stop > start && seg.data[stop - 1]! == 0 do
-          stop := stop - 1
-        if start < stop then
-          let trimmed := seg.data.extract start stop
-          newDatas := newDatas.push {
-            seg with
-            offsetExpr := some #[.i64Const (baseOff + start), .simple 0x0b]
-            data := trimmed
-          }
-        else if m.datas.any DataSegment.isPassive then
-          newDatas := newDatas.push { seg with data := ByteArray.empty }
+        let baseNat := if baseOff >= 0 then baseOff.toNat else (Int64.ofInt baseOff).toUInt64.toNat
+        if hasUnknown then
+          newDatas := newDatas.push seg
+        else
+          let (start, stop) := trimActiveSegmentBounds earlier baseNat seg.data
+          if start < stop then
+            let trimmed := seg.data.extract start stop
+            newDatas := newDatas.push {
+              seg with
+              offsetExpr := some #[.i64Const (baseOff + start), .simple 0x0b]
+              data := trimmed
+            }
+          else if hasPassive then
+            newDatas := newDatas.push { seg with data := ByteArray.empty }
+        earlierByMem := earlierByMem.insert memIdx ((baseNat, baseNat + seg.data.size) :: earlier)
       | _ =>
+        unknownEarlierByMem := unknownEarlierByMem.insert memIdx
         newDatas := newDatas.push seg
   return { m with datas := newDatas }
 
@@ -1542,25 +1580,39 @@ def applyFpCastEmuPass (m : WasmModule) : WasmModule := Id.run do
   let newElems := mod.elements.map fun el => el.mapFuncs (fun f => thunkMap.getD f f)
 
   -- Rewrite every numeric `call_indirect` site in original functions to call through a typed adapter helper
+  let isTbl64Fp (tblIdx : Nat) : Bool := Id.run do
+    let mut k := 0
+    for imp in mod.imports do
+      if let .table tt := imp.desc then
+        if k == tblIdx then return tt.limits.is64
+        k := k + 1
+    if tblIdx >= k then
+      if let some tt := mod.tables[tblIdx - k]? then
+        return tt.limits.is64
+    return false
+
   let mut adapterMap : Std.HashMap (Nat × Nat) Nat := {} -- (origTypeIdx, tableIdx) -> adapterFnIdx
   let nOrigCodes := m.codes.size
   let mut newCodes := mod.codes
   for ci in [:nOrigCodes] do
     let body := newCodes[ci]!
-    let hasCI := body.instrs.any fun ins => match ins with | .callIndirect .. => true | _ => false
+    let hasCI := body.instrs.any fun ins =>
+      match ins with | .callIndirect .. | .returnCallIndirect .. => true | _ => false
     if hasCI then
       let mut out : Array Instr := Array.mkEmpty body.instrs.size
       for ins in body.instrs do
         match ins with
-        | .callIndirect tidx tblIdx =>
+        | .callIndirect tidx tblIdx | .returnCallIndirect tidx tblIdx =>
+          let isTail := match ins with | .returnCallIndirect .. => true | _ => false
           if let some ft := mod.types[tidx]? then
             if isNumericFuncType ft then
               let mut adapterIdx : Nat := 0
               match adapterMap.get? (tidx, tblIdx) with
               | some idx => adapterIdx := idx
               | none =>
-                -- Create adapter `(ft.params ++ [i32]) -> ft.results`
-                let adType : FuncType := { params := ft.params.push .i32, results := ft.results }
+                -- Create adapter `(ft.params ++ [tblIdxTy]) -> ft.results` respecting table64 (#30)
+                let tblIdxTy : ValType := if isTbl64Fp tblIdx then .i64 else .i32
+                let adType : FuncType := { params := ft.params.push tblIdxTy, results := ft.results }
                 let (mod', adTidx) := mod.internFuncType adType
                 let adFnIdx := mod'.numImportedFuncs + mod'.funcTypes.size
                 let mut adInstrs : Array Instr := #[]
@@ -1592,7 +1644,7 @@ def applyFpCastEmuPass (m : WasmModule) : WasmModule := Id.run do
                 newCodes := newCodes.push { locals := #[], instrs := adInstrs }
                 adapterMap := adapterMap.insert (tidx, tblIdx) adFnIdx
                 adapterIdx := adFnIdx
-              out := out.push (.call adapterIdx)
+              out := out.push (if isTail then .returnCall adapterIdx else .call adapterIdx)
             else
               out := out.push ins
           else
@@ -1611,33 +1663,50 @@ def applyAsyncifyPass (m : WasmModule) (opts : WasmOptOptions) : WasmModule :=
     opts.asyncifyImports opts.asyncifyAddList opts.asyncifyRemoveList opts.asyncifyOnlyList
     opts.asyncifyIgnoreIndirect opts.asyncifyExportGlobals
 
+/-- Pure 32-bit memory limits lowering: clears `limitsIs64` and clamps `initial` & `maximum` to `≤ 65536` pages (`#28`). -/
+def lowerMemory64Limits (l : Limits) : Limits :=
+  { flags := l.flags &&& (~~~limitsIs64)
+    initial := min l.initial 65536
+    maximum := l.maximum.map (fun mx => min mx 65536) }
+
+/-- Pure 32-bit table limits lowering: clears `limitsIs64` and clamps bounds to `u32` range (`#28`). -/
+def lowerTable64Limits (l : Limits) : Limits :=
+  { flags := l.flags &&& (~~~limitsIs64)
+    initial := min l.initial 0xffffffff
+    maximum := l.maximum.map (fun mx => min mx 0xffffffff) }
+
 /--
 Full Pure Lean `--memory64-lowering` + `--table64-lowering` pass (`MEMORY64=2`):
 Lowers a `wasm64` binary so it executes on any standard 32-bit WebAssembly engine!
-1. Clears `limitsIs64` on all imported/defined memories and tables.
-2. Converts `i64.const` offsets in active data and element segments to `i32.const`.
+1. Clears `limitsIs64` on all imported/defined memories (clamping to `≤ 65536` pages, `#28`) and tables.
+2. Converts `i64.const` offsets in active data and ALL 4 active element segment forms (`#28`, `#29`) to `i32.const`.
 3. Injects a `>4GB` bounds-checking wrap helper (`addr >>> 32 != 0 -> unreachable`) and lowers:
    - `memory.size`, `memory.grow` (returning `-1` on `>= 65536` pages), all loads/stores (`0x28..0x3e`)
    - Bulk memory (`memory.copy`, `memory.fill`, `memory.init`)
    - ALL SIMD128 (`0xfd` `simdMem`, `simdMemLane`) and Atomic (`0xfe` `atomicMem`: `notify`/`wait`/`load`/`store`/`rmw`/`cmpxchg`) 64-bit memory ops
-   - ALL 64-bit table ops (`call_indirect`, `return_call_indirect`, `table.get`, `table.set`, `table.size`, `table.grow`, `table.fill`, `table.copy`, `table.init`)!
+   - ALL 64-bit table ops (`call_indirect`, `return_call_indirect`, `table.get`, `table.set`, `table.size`, `table.grow`, `table.fill`, `table.copy`, `table.init`) with per-table 64-bit checks, OOB `>= 2^32` traps, and `funcref`/`externref` scratch locals!
 -/
 def applyMemory64Lowering (m : WasmModule) : WasmModule := Id.run do
   let isMem64 (idx : Nat) : Bool := (m.getMemoryLimits? idx).map (·.is64) |>.getD false
+  let mut tblTypes : Array TableType := #[]
+  for imp in m.imports do
+    if let .table tt := imp.desc then tblTypes := tblTypes.push tt
+  for tt in m.tables do tblTypes := tblTypes.push tt
+  let isTbl64 (idx : Nat) : Bool := (tblTypes[idx]?.map (·.limits.is64)).getD false
+  let tblElemTy (idx : Nat) : ValType := (tblTypes[idx]?.map (·.elemType)).getD .funcref
+
   let wasMem64 := m.memories.any (·.is64) ||
     m.imports.any fun imp => match imp.desc with | .memory l => l.is64 | _ => false
-  let wasTbl64 := m.tables.any (·.limits.is64) ||
-    m.imports.any fun imp => match imp.desc with | .table t => t.limits.is64 | _ => false
+  let wasTbl64 := tblTypes.any (·.limits.is64)
   if !wasMem64 && !wasTbl64 then return m
 
-  let lowerLim (l : Limits) : Limits := { l with flags := l.flags &&& (~~~limitsIs64) }
   let newImports := m.imports.map fun imp =>
     match imp.desc with
-    | .memory lim => { imp with desc := .memory (lowerLim lim) }
-    | .table tt => { imp with desc := .table { tt with limits := lowerLim tt.limits } }
+    | .memory lim => { imp with desc := .memory (lowerMemory64Limits lim) }
+    | .table tt => { imp with desc := .table { tt with limits := lowerTable64Limits tt.limits } }
     | _ => imp
-  let newMems := m.memories.map lowerLim
-  let newTbls := m.tables.map fun tt => { tt with limits := lowerLim tt.limits }
+  let newMems := m.memories.map lowerMemory64Limits
+  let newTbls := m.tables.map fun tt => { tt with limits := lowerTable64Limits tt.limits }
 
   let lowerOffsetExpr (expr : Array Instr) : Array Instr :=
     expr.map fun ins => match ins with | .i64Const v => .i32Const v | other => other
@@ -1645,7 +1714,14 @@ def applyMemory64Lowering (m : WasmModule) : WasmModule := Id.run do
     if isMem64 seg.memIdx then { seg with offsetExpr := seg.offsetExpr.map lowerOffsetExpr } else seg
   let newElems := m.elements.map fun el =>
     match el with
-    | .activeFuncs off fidxs => .activeFuncs (if wasTbl64 then lowerOffsetExpr off else off) fidxs
+    | .activeFuncs off fidxs =>
+      .activeFuncs (if isTbl64 0 then lowerOffsetExpr off else off) fidxs
+    | .activeTableFuncs tidx off ek fidxs =>
+      .activeTableFuncs tidx (if isTbl64 tidx then lowerOffsetExpr off else off) ek fidxs
+    | .activeExprs off exprs =>
+      .activeExprs (if isTbl64 0 then lowerOffsetExpr off else off) exprs
+    | .activeTableExprs tidx off et exprs =>
+      .activeTableExprs tidx (if isTbl64 tidx then lowerOffsetExpr off else off) et exprs
     | other => other
 
   -- Inject compact `mem64_wrap(addr : i64) -> i32` helper that traps if upper 32 bits != 0 (`>= 4GB`)!
@@ -1671,7 +1747,7 @@ def applyMemory64Lowering (m : WasmModule) : WasmModule := Id.run do
     let body := mod1.codes[ci]!
     let ft := mod1.getFunctionType? (nImp + ci) |>.getD { params := #[], results := #[] }
     let baseScr := totalLocalCount ft body
-    -- Scratch layout: [0..1]=i32, [2..4]=i64, [5]=f32, [6]=f64, optional [7]=v128, optional [8]=funcref
+    -- Scratch layout: [0..1]=i32, [2..4]=i64, [5]=f32, [6]=f64, optional v128, optional funcref, optional externref
     let scrI32a := baseScr
     let scrI32b := baseScr + 1
     let scrI64a := baseScr + 2
@@ -1680,9 +1756,14 @@ def applyMemory64Lowering (m : WasmModule) : WasmModule := Id.run do
     let scrF32a := baseScr + 5
     let scrF64a := baseScr + 6
     let hasSimd := body.instrs.any fun ins => match ins with | .simdMem .. | .simdMemLane .. => true | _ => false
-    let hasTblRef := wasTbl64 && body.instrs.any fun ins => match ins with | .tableSet _ | .tableFill _ => true | _ => false
+    let hasTblFuncRef := wasTbl64 && body.instrs.any fun ins =>
+      match ins with | .tableSet t | .tableFill t => isTbl64 t && tblElemTy t == .funcref | _ => false
+    let hasTblExtRef := wasTbl64 && body.instrs.any fun ins =>
+      match ins with | .tableSet t | .tableFill t => isTbl64 t && tblElemTy t == .externref | _ => false
     let scrV128 := baseScr + 7
-    let scrRef := baseScr + (if hasSimd then 8 else 7)
+    let scrFuncRef := baseScr + 7 + (if hasSimd then 1 else 0)
+    let scrExtRef := scrFuncRef + (if hasTblFuncRef then 1 else 0)
+    let scrRefFor (t : Nat) : Nat := if tblElemTy t == .externref then scrExtRef else scrFuncRef
     let mut needsScratch := false
     let mut out : Array Instr := Array.mkEmpty body.instrs.size
 
@@ -1816,46 +1897,68 @@ def applyMemory64Lowering (m : WasmModule) : WasmModule := Id.run do
             |>.push (.memoryInit dIdx mIdx)
         else out := out.push ins
       | .callIndirect tidx tblIdx =>
-        if wasTbl64 then out := out.push (.simple 0xa7) |>.push (.callIndirect tidx tblIdx)
+        if isTbl64 tblIdx then
+          usedWrapHelper := true
+          out := emitCheckedWrap out |>.push (.callIndirect tidx tblIdx)
         else out := out.push ins
       | .returnCallIndirect tidx tblIdx =>
-        if wasTbl64 then out := out.push (.simple 0xa7) |>.push (.returnCallIndirect tidx tblIdx)
+        if isTbl64 tblIdx then
+          usedWrapHelper := true
+          out := emitCheckedWrap out |>.push (.returnCallIndirect tidx tblIdx)
         else out := out.push ins
       | .tableGet tblIdx =>
-        if wasTbl64 then out := out.push (.simple 0xa7) |>.push (.tableGet tblIdx)
+        if isTbl64 tblIdx then
+          usedWrapHelper := true
+          out := emitCheckedWrap out |>.push (.tableGet tblIdx)
         else out := out.push ins
       | .tableSet tblIdx =>
-        if wasTbl64 then
-          needsScratch := true
-          out := out.push (.localSet scrRef) |>.push (.simple 0xa7) |>.push (.localGet scrRef) |>.push (.tableSet tblIdx)
+        if isTbl64 tblIdx then
+          needsScratch := true; usedWrapHelper := true
+          let scrRef := scrRefFor tblIdx
+          out := out.push (.localSet scrRef)
+          out := emitCheckedWrap out |>.push (.localGet scrRef) |>.push (.tableSet tblIdx)
         else out := out.push ins
       | .tableSize tblIdx =>
-        if wasTbl64 then out := out.push (.tableSize tblIdx) |>.push (.simple 0xad)
+        if isTbl64 tblIdx then out := out.push (.tableSize tblIdx) |>.push (.simple 0xad)
         else out := out.push ins
       | .tableGrow tblIdx =>
-        if wasTbl64 then out := out.push (.simple 0xa7) |>.push (.tableGrow tblIdx) |>.push (.simple 0xac)
+        if isTbl64 tblIdx then
+          usedWrapHelper := true
+          out := emitCheckedWrap out |>.push (.tableGrow tblIdx) |>.push (.simple 0xac)
         else out := out.push ins
       | .tableFill tblIdx =>
-        if wasTbl64 then
-          needsScratch := true
-          out := out.push (.localSet scrI64b) |>.push (.localSet scrRef) |>.push (.simple 0xa7)
-            |>.push (.localGet scrRef) |>.push (.localGet scrI64b) |>.push (.simple 0xa7)
-            |>.push (.tableFill tblIdx)
+        if isTbl64 tblIdx then
+          needsScratch := true; usedWrapHelper := true
+          let scrRef := scrRefFor tblIdx
+          out := out.push (.localSet scrI64b) |>.push (.localSet scrRef)
+          out := emitCheckedWrap out |>.push (.localGet scrRef) |>.push (.localGet scrI64b)
+          out := emitCheckedWrap out |>.push (.tableFill tblIdx)
         else out := out.push ins
       | .tableCopy d s =>
-        if wasTbl64 then
-          needsScratch := true
+        let d64 := isTbl64 d
+        let s64 := isTbl64 s
+        if d64 && s64 then
+          needsScratch := true; usedWrapHelper := true
           out := out.push (.localSet scrI64c) |>.push (.localSet scrI64b) |>.push (.localSet scrI64a)
-            |>.push (.localGet scrI64a) |>.push (.simple 0xa7)
-            |>.push (.localGet scrI64b) |>.push (.simple 0xa7)
-            |>.push (.localGet scrI64c) |>.push (.simple 0xa7)
+            |>.push (.localGet scrI64a)
+          out := emitCheckedWrap out |>.push (.localGet scrI64b)
+          out := emitCheckedWrap out |>.push (.localGet scrI64c)
+          out := emitCheckedWrap out |>.push (.tableCopy d s)
+        else if d64 && !s64 then
+          needsScratch := true; usedWrapHelper := true
+          out := out.push (.localSet scrI32b) |>.push (.localSet scrI32a)
+          out := emitCheckedWrap out |>.push (.localGet scrI32a) |>.push (.localGet scrI32b)
             |>.push (.tableCopy d s)
+        else if !d64 && s64 then
+          needsScratch := true; usedWrapHelper := true
+          out := out.push (.localSet scrI32a)
+          out := emitCheckedWrap out |>.push (.localGet scrI32a) |>.push (.tableCopy d s)
         else out := out.push ins
       | .tableInit eIdx tIdx =>
-        if wasTbl64 then
-          needsScratch := true
-          out := out.push (.localSet scrI32b) |>.push (.localSet scrI32a) |>.push (.simple 0xa7)
-            |>.push (.localGet scrI32a) |>.push (.localGet scrI32b)
+        if isTbl64 tIdx then
+          needsScratch := true; usedWrapHelper := true
+          out := out.push (.localSet scrI32b) |>.push (.localSet scrI32a)
+          out := emitCheckedWrap out |>.push (.localGet scrI32a) |>.push (.localGet scrI32b)
             |>.push (.tableInit eIdx tIdx)
         else out := out.push ins
       | _ => out := out.push ins
@@ -1866,7 +1969,8 @@ def applyMemory64Lowering (m : WasmModule) : WasmModule := Id.run do
         { count := 1, valType := .f32 }, { count := 1, valType := .f64 }
       ]
       if hasSimd then extraLocals := extraLocals.push { count := 1, valType := .v128 }
-      if hasTblRef then extraLocals := extraLocals.push { count := 1, valType := .funcref }
+      if hasTblFuncRef then extraLocals := extraLocals.push { count := 1, valType := .funcref }
+      if hasTblExtRef then extraLocals := extraLocals.push { count := 1, valType := .externref }
     newCodes := newCodes.push { body with locals := body.locals ++ extraLocals, instrs := out }
 
   let finalFuncTypes := if usedWrapHelper then mod1.funcTypes.push wrapTidx else mod1.funcTypes
@@ -1899,7 +2003,12 @@ private def optimizeWasmModuleAux (m : WasmModule) (opts : WasmOptOptions)
   if opts.safeHeap then
     mod := applySafeHeapPass mod
   if opts.asyncify then
-    mod := applyAsyncifyPass mod opts
+    match applyFullAsyncifyPassChecked mod
+        opts.asyncifyImports opts.asyncifyAddList opts.asyncifyRemoveList opts.asyncifyOnlyList
+        opts.asyncifyIgnoreIndirect opts.asyncifyExportGlobals with
+    | .ok mAsync => mod := mAsync
+    | .error err =>
+      return (mod, {}, some err, none)
   if opts.memory64Lowering then
     mod := applyMemory64Lowering mod
   if opts.optLevel >= 1 || opts.shrinkLevel >= 1 then

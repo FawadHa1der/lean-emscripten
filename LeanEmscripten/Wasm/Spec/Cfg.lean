@@ -79,7 +79,7 @@ def verifyWasmCfgNode (instrs : Array Instr) (succs : Array (Array Nat))
         let falseTarget := match top.elsePc with | some ep => ep + 1 | none => top.endPc
         hasFall && cfgHasEdge succs pc falseTarget
       | [] => false
-    | .simple 0x05 => -- else: jumps to endPc
+    | .simple 0x05 | .catchLegacy _ | .simple 0x19 => -- else / catch / catch_all: normal fall-off jumps to endPc
       match stack with
       | top :: _ => cfgHasEdge succs pc top.endPc
       | [] => false

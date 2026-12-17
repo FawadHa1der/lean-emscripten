@@ -176,11 +176,11 @@ Fixes `#38`: Relaxed SIMD `273` (`i32x4.relaxed_dot_i8x16_i7x16_add_s`) pops **3
 or exact spec arity!
 -/
 def simdSimpleArity (sub : Nat) : Nat × Nat :=
-  if sub == 273 || sub == 261 || sub == 262 || sub == 263 || sub == 264 ||
+  if sub == 275 || sub == 261 || sub == 262 || sub == 263 || sub == 264 ||
      sub == 265 || sub == 266 || sub == 267 || sub == 268 then
     -- Ternary Relaxed SIMD ops:
     -- 261/262 (f32x4.relaxed_madd/nmadd), 263/264 (f64x2.relaxed_madd/nmadd),
-    -- 265..268 (relaxed_laneselect), 273 (i32x4.relaxed_dot_i8x16_i7x16_add_s)
+    -- 265..268 (relaxed_laneselect), 275 (0x113 i32x4.relaxed_dot_i8x16_i7x16_add_s)
     (3, 1)
   else if sub == 82 then
     -- v128.bitselect (3 -> 1)
@@ -201,7 +201,7 @@ def simdSimpleArity (sub : Nat) : Nat × Nat :=
     -- Unary SIMD & Relaxed SIMD ops (splats, conversions, abs, neg, sqrt, trunc, extend, bitmask, all_true, any_true)
     (1, 1)
   else
-    -- Binary SIMD & Relaxed SIMD ops (272 i16x8.relaxed_dot_i8x16_i7x16_s, 275? wait: check standard!)
+    -- Binary SIMD & Relaxed SIMD ops (incl. 273 = 0x111 i16x8.relaxed_q15mulr_s, 274 = 0x112 i16x8.relaxed_dot_i8x16_i7x16_s)
     (2, 1)
 
 end LeanEmscripten.Wasm.Spec

@@ -46,10 +46,19 @@ private def findOrEnsureTempRetHelpers (m : WasmModule) : WasmModule × Nat × N
 
   let mut mod := m
   let mut setIdx : Nat := 0
+  let mut tempRetGlobalOpt : Option Nat := none
   match findFuncByName mod #["_emscripten_tempret_set", "setTempRet0", "__set_temp_ret"] with
-  | some idx => setIdx := idx
+  | some idx =>
+    setIdx := idx
+    -- If the existing setter is a trivial defined `[local.get 0, global.set g, end]`, recover its exact global `g`
+    if idx >= mod.numImportedFuncs then
+      if let some b := mod.codes[idx - mod.numImportedFuncs]? then
+        match b.instrs.toList with
+        | [.localGet 0, .globalSet g, .simple 0x0b] => tempRetGlobalOpt := some g
+        | _ => pure ()
   | none =>
     let gIdx := mod.numImportedGlobals + mod.globals.size
+    tempRetGlobalOpt := some gIdx
     mod := { mod with globals := mod.globals.push { valType := .i32, mutable := true, init := #[.i32Const 0, .simple 0x0b] } }
     let (mod1, tidx) := mod.internFuncType { params := #[.i32], results := #[] }
     let fIdx := mod1.numImportedFuncs + mod1.funcTypes.size
@@ -65,7 +74,14 @@ private def findOrEnsureTempRetHelpers (m : WasmModule) : WasmModule × Nat × N
   match findFuncByName mod #["_emscripten_tempret_get", "getTempRet0", "__get_temp_ret"] with
   | some idx => getIdx := idx
   | none =>
-    let gIdx := if mod.globals.size > 0 then mod.numImportedGlobals + mod.globals.size - 1 else 0
+    -- Never blindly bind to an unrelated existing global (`#32`); reuse only the verified tempRet global or allocate a fresh i32 global
+    let mut gIdx : Nat := 0
+    match tempRetGlobalOpt with
+    | some g => gIdx := g
+    | none =>
+      let g := mod.numImportedGlobals + mod.globals.size
+      mod := { mod with globals := mod.globals.push { valType := .i32, mutable := true, init := #[.i32Const 0, .simple 0x0b] } }
+      gIdx := g
     let (mod1, tidx) := mod.internFuncType { params := #[], results := #[.i32] }
     let fIdx := mod1.numImportedFuncs + mod1.funcTypes.size
     mod := {
@@ -227,23 +243,30 @@ Used when `DYNCALLS=1` (`dyncallsAll`) or `WASM_BIGINT=0` (`dyncallsI64`).
 -/
 def generateDynCalls (m : WasmModule) (allSigs : Bool) (i64Only : Bool) (bigint : Bool) : WasmModule := Id.run do
   if !allSigs && !i64Only then return m
-  -- Ensure table 0 exists
-  let hasTable := m.numImportedTables > 0 || !m.tables.isEmpty
-  if !hasTable then return m
+  -- Ensure table 0 exists and detect table64 index width (#32)
+  let tbl0Opt : Option TableType :=
+    match m.imports.findSome? (fun imp => match imp.desc with | .table tt => some tt | _ => none) with
+    | some tt => some tt
+    | none => m.tables[0]?
+  let some tbl0 := tbl0Opt | return m
+  let isTbl64 := tbl0.limits.is64
+  let tblIdxTy : ValType := if isTbl64 then .i64 else .i32
 
-  -- Collect function types referenced in element segments
+  -- Collect function types referenced in all table-0 element segments (#29)
   let mut tableSigs : Std.HashMap String (Nat × FuncType) := {}
   for el in m.elements do
-    match el with
-    | .activeFuncs _ fidxs =>
-      for fi in fidxs do
+    let targetsTable0 := match el with
+      | .activeFuncs _ _ | .activeExprs _ _ => true
+      | .activeTableFuncs t _ _ _ | .activeTableExprs t _ _ _ => t == 0
+      | _ => false
+    if targetsTable0 then
+      for fi in el.collectFuncIndices do
         if let some tidx := m.getFunctionTypeIdx? fi then
           if let some ft := m.types[tidx]? then
             if allSigs || (i64Only && ft.hasI64) then
               let sig := ft.toEmscriptenSig
               if !tableSigs.contains sig then
                 tableSigs := tableSigs.insert sig (tidx, ft)
-    | _ => pure ()
 
   if tableSigs.isEmpty then return m
 
@@ -254,9 +277,9 @@ def generateDynCalls (m : WasmModule) (allSigs : Bool) (i64Only : Bool) (bigint 
   for (sig, (origTidx, ft)) in tableSigs.toList do
     let expName := "dynCall_" ++ sig
     if (mod.getExport? expName).isSome then continue
-    -- Signature of dynCall_<sig>: (fptr: i32, params...) -> result
-    if bigint || !ft.hasI64 then
-      let dynFt : FuncType := { params := #[.i32] ++ ft.params, results := ft.results }
+    -- Signature of dynCall_<sig>: (fptr: tblIdxTy, params...) -> result
+    if bigint || (!ft.hasI64 && !isTbl64) then
+      let dynFt : FuncType := { params := #[tblIdxTy] ++ ft.params, results := ft.results }
       let (mod1, dynTidx) := mod.internFuncType dynFt
       let fIdx := mod1.numImportedFuncs + mod1.funcTypes.size
       let mut instrs : Array Instr := #[]
@@ -272,13 +295,14 @@ def generateDynCalls (m : WasmModule) (allSigs : Bool) (i64Only : Bool) (bigint 
         exports := mod1.exports.push { name := expName, kind := .func, index := fIdx }
       }
     else
-      -- Legalized dynCall for i64 without BigInt
+      -- Legalized dynCall for i64 / table64 without BigInt
       let legFt := legalizeFuncType ft
-      let dynFt : FuncType := { params := #[.i32] ++ legFt.params, results := legFt.results }
+      let fptrParams : Array ValType := if isTbl64 then #[.i32, .i32] else #[.i32]
+      let dynFt : FuncType := { params := fptrParams ++ legFt.params, results := legFt.results }
       let (mod1, dynTidx) := mod.internFuncType dynFt
       let fIdx := mod1.numImportedFuncs + mod1.funcTypes.size
       let mut instrs : Array Instr := #[]
-      let mut argPos : Nat := 1
+      let mut argPos : Nat := fptrParams.size
       for pt in ft.params do
         if pt == .i64 then
           instrs := instrs.push (.localGet argPos) |>.push (.simple 0xad)
@@ -288,7 +312,12 @@ def generateDynCalls (m : WasmModule) (allSigs : Bool) (i64Only : Bool) (bigint 
         else
           instrs := instrs.push (.localGet argPos)
           argPos := argPos + 1
-      instrs := instrs.push (.localGet 0)
+      if isTbl64 then
+        instrs := instrs.push (.localGet 0) |>.push (.simple 0xad)
+          |>.push (.localGet 1) |>.push (.simple 0xad)
+          |>.push (.i64Const 32) |>.push (.simple 0x86) |>.push (.simple 0x84)
+      else
+        instrs := instrs.push (.localGet 0)
       instrs := instrs.push (.callIndirect origTidx 0)
       let mut extraLocals : Array LocalDecl := #[]
       if ft.results[0]? == some .i64 then

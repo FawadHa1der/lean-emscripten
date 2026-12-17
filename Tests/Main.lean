@@ -3007,6 +3007,182 @@ def testTrackBPlusPhase2DriverAndAbi (r : TestRunner) : IO Unit := do
   r.check "Phase2 #53: isDylinkWasmModule returns false on regular Wasm module"
     (!isDylinkWasmModule (Wasm.encodeModule {}))
 
+def testTrackBPlusPhase3WasmPasses (r : TestRunner) : IO Unit := do
+  -- 1. #9: shiftEscapingBranchesDown1 shifts .rethrow and convertBlocksToIf skips EH setup
+  let shOut := Wasm.shiftEscapingBranchesDown1 #[.rethrow 2, .br 1] 0 2
+  r.check "Phase3 #9: shiftEscapingBranchesDown1 decrements escaping .rethrow 2 -> 1"
+    (match shOut.toList with | [.rethrow 1, .br 0] => true | _ => false)
+
+  -- 2. #26: checkRetiredWasm2Js fails closed on WASM=0 / WASM2JS=1 by default, allows explicit opt-in
+  let sm0 := (default : SettingsManager).setRaw "WASM" (.int 0)
+  let sm1 := (default : SettingsManager).setRaw "WASM" (.int 1) |>.setRaw "WASM2JS" (.int 1)
+  let smOpt := sm0.setRaw "ALLOW_UNVERIFIED_WASM2JS" (.int 1)
+  r.check "Phase3 #26: checkRetiredWasm2Js fails closed on WASM=0"
+    (match checkRetiredWasm2Js sm0 with | .error _ => true | .ok _ => false)
+  r.check "Phase3 #26: checkRetiredWasm2Js fails closed on WASM2JS=1"
+    (match checkRetiredWasm2Js sm1 with | .error _ => true | .ok _ => false)
+  r.check "Phase3 #26: checkRetiredWasm2Js permits explicit ALLOW_UNVERIFIED_WASM2JS=1"
+    (match checkRetiredWasm2Js smOpt with | .ok _ => true | .error _ => false)
+
+  -- 3. #27: CtorEval preserves f64 globals bit-exact, persists memory.grow pages, and bails on start
+  let f64Bits : UInt64 := 0x400921fb54442d18 -- pi
+  let ctorMod27 : Wasm.WasmModule := {
+    types := #[{ params := #[], results := #[] }]
+    funcTypes := #[0]
+    memories := #[{ flags := 1, initial := 1, maximum := some 4 }]
+    globals := #[
+      { valType := .f64, mutable := true, init := #[.f64Const 0, .simple 0x0b] },
+      { valType := .f64, mutable := false, init := #[.f64Const f64Bits, .simple 0x0b] }
+    ]
+    exports := #[{ name := "__wasm_call_ctors", kind := .func, index := 0 }]
+    codes := #[{
+      locals := #[]
+      instrs := #[
+        .globalGet 1, .globalSet 0,
+        .i32Const 1, .memoryGrow 0, .simple 0x1a,
+        .simple 0x0b
+      ]
+    }]
+  }
+  let res27 := Wasm.evalCtors ctorMod27 #["__wasm_call_ctors"]
+  r.checkEq "Phase3 #27: CtorEval succeeds on f64 + memory.grow ctor" res27.succeededCtors #["__wasm_call_ctors"]
+  r.check "Phase3 #27: CtorEval bakes f64 global bit-exact"
+    (match res27.wasmModule.globals[0]!.init.toList with | [.f64Const b, .simple 0x0b] => b == f64Bits | _ => false)
+  r.checkEq "Phase3 #27: CtorEval persists memory.grow initial page count (1 -> 2)"
+    res27.wasmModule.memories[0]!.initial 2
+  let startMod27 := { ctorMod27 with start := some 0 }
+  r.check "Phase3 #27: CtorEval bails out safely when start section is present"
+    (Wasm.evalCtors startMod27 #["__wasm_call_ctors"]).succeededCtors.isEmpty
+
+  -- 4. #28: Memory64 lowering clamps >65536 limits to <=65536 and lowers activeTableFuncs
+  let mem64Mod : Wasm.WasmModule := {
+    types := #[{ params := #[], results := #[] }]
+    funcTypes := #[0]
+    memories := #[{ flags := Wasm.limitsIs64 ||| Wasm.limitsHasMax, initial := 70000, maximum := some 100000 }]
+    tables := #[{ elemType := .funcref, limits := { flags := Wasm.limitsIs64, initial := 2 } }]
+    elements := #[.activeTableFuncs 0 #[.i64Const 0, .simple 0x0b] 0x00 #[0]]
+    codes := #[{ locals := #[], instrs := #[.simple 0x0b] }]
+  }
+  let lowered28 := Wasm.applyMemory64Lowering mem64Mod
+  r.check "Phase3 #28: Memory64 lowering clamps initial & max to <= 65536 and clears is64"
+    (!lowered28.memories[0]!.is64 && lowered28.memories[0]!.initial == 65536 &&
+     lowered28.memories[0]!.maximum == some 65536)
+  r.check "Phase3 #28: lowered activeTableFuncs passes Spec.validateWasmModule"
+    (match Wasm.Spec.validateWasmModule lowered28 with | .ok () => true | .error _ => false)
+
+  -- 5. #30: applyFpCastEmuPass handles return_call_indirect and table64 index type
+  let fpMod : Wasm.WasmModule := {
+    types := #[{ params := #[.i32], results := #[.i32] }]
+    funcTypes := #[0, 0]
+    tables := #[{ elemType := .funcref, limits := { flags := Wasm.limitsIs64, initial := 1 } }]
+    elements := #[.activeFuncs #[.i64Const 0, .simple 0x0b] #[0]]
+    codes := #[
+      { locals := #[], instrs := #[.localGet 0, .simple 0x0b] },
+      { locals := #[], instrs := #[.localGet 0, .i64Const 0, .returnCallIndirect 0 0, .simple 0x0b] }
+    ]
+  }
+  let fpOut := Wasm.applyFpCastEmuPass fpMod
+  let hasReturnCallAdapter := fpOut.codes[1]!.instrs.any fun i => match i with | .returnCall _ => true | _ => false
+  r.check "Phase3 #30: applyFpCastEmuPass rewrites return_call_indirect to return_call adapter" hasReturnCallAdapter
+  r.check "Phase3 #30: applyFpCastEmuPass on table64 passes Spec.validateWasmModule"
+    (match Wasm.Spec.validateWasmModule fpOut with | .ok () => true | .error _ => false)
+
+  -- 6. #31: dedupTypes keeps & remaps ValType.ref and Instr.refNull type indices
+  let refMod : Wasm.WasmModule := {
+    types := #[
+      { params := #[.i32], results := #[.i32] },
+      { params := #[.i32], results := #[.i32] }, -- duplicate of 0
+      { params := #[], results := #[.ref true 1] }
+    ]
+    funcTypes := #[2]
+    codes := #[{ locals := #[], instrs := #[.refNull 1, .simple 0x0b] }]
+  }
+  let ddRef := Wasm.dedupTypes refMod true
+  r.checkEq "Phase3 #31: dedupTypes preserves referenced type 0/1 merged + type 2 (3 -> 2)" ddRef.types.size 2
+  r.check "Phase3 #31: dedupTypes remaps Instr.refNull 1 -> 0"
+    (match ddRef.codes[0]!.instrs[0]! with | .refNull 0 => true | _ => false)
+
+  -- 7. #32: Finalize never binds __get_temp_ret to unrelated global when setter already exists, and handles table64 dynCall
+  let finMod : Wasm.WasmModule := {
+    types := #[
+      { params := #[.i32], results := #[] },
+      { params := #[.i64], results := #[.i64] }
+    ]
+    imports := #[{ module := "env", field := "setTempRet0", desc := .func 0 }]
+    funcTypes := #[1]
+    globals := #[{ valType := .i64, mutable := true, init := #[.i64Const 99, .simple 0x0b] }] -- unrelated i64 global!
+    tables := #[{ elemType := .funcref, limits := { flags := Wasm.limitsIs64, initial := 1 } }]
+    elements := #[.activeFuncs #[.i64Const 0, .simple 0x0b] #[1]]
+    exports := #[{ name := "id64", kind := .func, index := 1 }]
+    codes := #[{ locals := #[], instrs := #[.localGet 0, .simple 0x0b] }]
+  }
+  let finOut := Wasm.finalizeWasmModule finMod { bigint := false, dyncallsI64 := true }
+  r.check "Phase3 #32: Finalize allocates fresh i32 global instead of binding __get_temp_ret to unrelated i64 global"
+    (finOut.globals.size >= 2 && finOut.globals[1]!.valType == .i32)
+  r.check "Phase3 #32: Finalize on table64 + !bigint passes Spec.validateWasmModule"
+    (match Wasm.Spec.validateWasmModule finOut with | .ok () => true | .error _ => false)
+
+  -- 8. #34: Split.instrumentForSplit uses i64 on Memory64 & multiSplitModule skips memory.init funcs
+  let splitM64 : Wasm.WasmModule := {
+    types := #[{ params := #[], results := #[] }]
+    funcTypes := #[0, 0]
+    memories := #[{ flags := Wasm.limitsIs64, initial := 1 }]
+    datas := #[{ flags := 1, memIdx := 0, offsetExpr := none, data := ByteArray.mk #[1, 2] }]
+    exports := #[
+      { name := "pure_fn", kind := .func, index := 0 },
+      { name := "passive_fn", kind := .func, index := 1 }
+    ]
+    codes := #[
+      { locals := #[], instrs := #[.simple 0x0b] },
+      { locals := #[], instrs := #[.i64Const 0, .i32Const 0, .i32Const 2, .memoryInit 0 0, .simple 0x0b] }
+    ]
+  }
+  let profM64 := Wasm.instrumentForSplit splitM64
+  let profFt? := (profM64.getExport? "__write_profile").bind fun e => profM64.getFunctionType? e.index
+  r.check "Phase3 #34: Split.instrumentForSplit emits (i64,i64)->i64 on Memory64"
+    (profFt? == some { params := #[.i64, .i64], results := #[.i64] })
+  let splitRes := Wasm.multiSplitModule splitM64 #[("sec.wasm", #["pure_fn", "passive_fn"])]
+  r.checkEq "Phase3 #34: Split.multiSplitModule skips passive memory.init function"
+    (splitRes.secondaries[0]!.2.exports.map (·.name)) #["pure_fn"]
+
+  -- 9. #38 & #40: Asyncify fail-closed on return_call inside try, and Relaxed SIMD 275 arity
+  let badAsyncMod : Wasm.WasmModule := {
+    types := #[{ params := #[], results := #[] }]
+    imports := #[{ module := "env", field := "sleep", desc := .func 0 }]
+    funcTypes := #[0]
+    exports := #[{ name := "caller", kind := .func, index := 1 }]
+    codes := #[{
+      locals := #[]
+      instrs := #[.tryLegacy .empty, .returnCall 0, .simple 0x19, .simple 0x0b, .simple 0x0b]
+    }]
+  }
+  r.check "Phase3 #38/#40: applyFullAsyncifyPassChecked fails closed on return_call inside active try"
+    (match Wasm.applyFullAsyncifyPassChecked badAsyncMod #["sleep"] #[] #[] #[] true false with
+     | .error _ => true | .ok _ => false)
+  r.checkEq "Phase3 #38: simdSimpleArity 275 is ternary (3,1) and 273 is binary (2,1)"
+    (Wasm.Spec.simdSimpleArity 275, Wasm.Spec.simdSimpleArity 273) ((3, 1), (2, 1))
+
+  -- 10. #42: trimZeroDataSegments preserves zero bytes overwriting an earlier active data segment
+  let ovMod : Wasm.WasmModule := {
+    memories := #[{ flags := 0, initial := 1 }]
+    datas := #[
+      { flags := 0, memIdx := 0, offsetExpr := some #[.i32Const 16, .simple 0x0b], data := ByteArray.mk #[7, 8, 9, 10] },
+      { flags := 0, memIdx := 0, offsetExpr := some #[.i32Const 16, .simple 0x0b], data := ByteArray.mk #[0, 0, 5, 0] }
+    ]
+  }
+  let ovTrim := Wasm.trimZeroDataSegments ovMod
+  r.checkEq "Phase3 #42: trimZeroDataSegments preserves overlapping zero bytes at [16,20)"
+    ovTrim.datas[1]!.data (ByteArray.mk #[0, 0, 5, 0])
+
+  -- 11. LC-8: LocalColoring.buildWasmCfgWithWitness passes certified Spec.verifyWasmCfg
+  let cfgInstrs : Array Wasm.Instr := #[
+    .block .empty, .localGet 0, .brIf 0, .i32Const 1, .localSet 1, .simple 0x0b, .localGet 1, .simple 0x0b
+  ]
+  let cfgVerified := match Wasm.buildWasmCfgWithWitness cfgInstrs with
+    | some (succs, blocksAt) => Wasm.Spec.verifyWasmCfg cfgInstrs succs blocksAt
+    | none => false
+  r.check "Phase3 LC-8: LocalColoring.buildWasmCfgWithWitness passes certified Spec.verifyWasmCfg" cfgVerified
+
 def main : IO UInt32 := do
   let r : TestRunner := { passed := ← IO.mkRef 0, failed := ← IO.mkRef 0 }
   testEncodings r
@@ -3025,6 +3201,7 @@ def main : IO UInt32 := do
   testTrackBPlusPhase0Security r
   testTrackBPlusPhase1WasmSpec r
   testTrackBPlusPhase2DriverAndAbi r
+  testTrackBPlusPhase3WasmPasses r
   let p ← r.passed.get
   let f ← r.failed.get
   IO.println s!"LeanEmscripten tests: {p} passed, {f} failed"
