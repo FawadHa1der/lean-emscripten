@@ -16,6 +16,8 @@ def instrumentForSplit (m : WasmModule) : WasmModule := Id.run do
   let mut mod := m
   let nDefined := mod.codes.size
   let baseGlob := mod.numImportedGlobals + mod.globals.size
+  let isMem64 := (m.getMemoryLimits? 0 |>.map (·.is64)).getD false
+  let ptrTy : ValType := if isMem64 then .i64 else .i32
 
   -- Add one mutable i32 counter global per defined function
   let mut newGlobs := mod.globals
@@ -25,18 +27,20 @@ def instrumentForSplit (m : WasmModule) : WasmModule := Id.run do
   -- Prepend counter increment (`g = g + 1`) to each defined function
   let mut newCodes := mod.codes
   for ci in [:nDefined] do
-    let b := newCodes[ci]!
-    let gIdx := baseGlob + ci
-    let inc : Array Instr := #[.globalGet gIdx, .i32Const 1, .simple 0x6a, .globalSet gIdx]
-    newCodes := newCodes.set! ci { b with instrs := inc ++ b.instrs }
+    if let some b := newCodes[ci]? then
+      let gIdx := baseGlob + ci
+      let inc : Array Instr := #[.globalGet gIdx, .i32Const 1, .simple 0x6a, .globalSet gIdx]
+      newCodes := newCodes.set! ci { b with instrs := inc ++ b.instrs }
 
-  -- Export `__write_profile(buf: i32, size: i32) -> i32` writing 4-byte counts
+  -- Export `__write_profile(buf: ptrTy, size: ptrTy) -> ptrTy` writing 4-byte counts (#34)
   let (mod1, profTidx) := { mod with globals := newGlobs, codes := newCodes }.internFuncType
-    { params := #[.i32, .i32], results := #[.i32] }
+    { params := #[ptrTy, ptrTy], results := #[ptrTy] }
   let profFnIdx := mod1.numImportedFuncs + mod1.funcTypes.size
   let byteLen := nDefined * 4
+  let lenConst : Instr := if isMem64 then .i64Const (byteLen : Int) else .i32Const (byteLen : Int)
+  let geUOp : Instr := .simple (if isMem64 then 0x5a else 0x4f) -- i64.ge_u / i32.ge_u
   let mut profInstrs : Array Instr := #[
-    .localGet 1, .i32Const (byteLen : Int), .simple 0x4f, -- i32.ge_u
+    .localGet 1, lenConst, geUOp,
     .«if» .empty
   ]
   for ci in [:nDefined] do
@@ -44,7 +48,7 @@ def instrumentForSplit (m : WasmModule) : WasmModule := Id.run do
       |>.push (.globalGet (baseGlob + ci))
       |>.push (.memOp 0x36 { align := 2, offset := ci * 4 })
   profInstrs := profInstrs.push (.simple 0x0b)
-    |>.push (.i32Const (byteLen : Int))
+    |>.push lenConst
     |>.push (.simple 0x0b)
 
   return {
@@ -86,6 +90,15 @@ private def collectReferencedGlobals (body : FuncBody) : Array Nat := Id.run do
     | _ => pure ()
   return out
 
+/-- Check whether a function body uses module-local passive segments, non-0 tables, or EH tags that cannot be split without cross-module imports (#34). -/
+private def bodyHasUnsplittableOps (body : FuncBody) : Bool :=
+  body.instrs.any fun ins =>
+    match ins with
+    | .memoryInit _ _ | .dataDrop _ | .tableInit _ _ | .elemDrop _
+    | .throw _ | .catchLegacy _ | .tryTable _ _ => true
+    | .callIndirect _ tblIdx | .returnCallIndirect _ tblIdx => tblIdx != 0
+    | _ => false
+
 /-- Remap function and global indices inside a `FuncBody`. -/
 private def remapBodyIndices (body : FuncBody) (fnMap : Std.HashMap Nat Nat)
     (globMap : Std.HashMap Nat Nat) : FuncBody :=
@@ -122,7 +135,7 @@ def multiSplitModule (m : WasmModule) (manifestGroups : Array (String × Array S
     if exp.kind == .func then
       nameToIdx := nameToIdx.insert exp.name exp.index
 
-  -- Resolve groups to unique defined function indices (skipping functions using passive data/memory.init)
+  -- Resolve groups to unique defined function indices (skipping functions using passive data/memory.init/tags, #34)
   let mut movedSet : Std.HashSet Nat := {}
   let mut resolvedGroups : Array (String × Array (String × Nat)) := #[]
   for (outFile, fnNames) in manifestGroups do
@@ -132,8 +145,10 @@ def multiSplitModule (m : WasmModule) (manifestGroups : Array (String × Array S
         if fIdx >= nImp && !movedSet.contains fIdx then
           let ci := fIdx - nImp
           if ci < m.codes.size && ci < m.funcTypes.size then
-            movedSet := movedSet.insert fIdx
-            groupFns := groupFns.push (fn, fIdx)
+            if let some body := m.codes[ci]? then
+              if !bodyHasUnsplittableOps body then
+                movedSet := movedSet.insert fIdx
+                groupFns := groupFns.push (fn, fIdx)
     resolvedGroups := resolvedGroups.push (outFile, groupFns)
 
   if movedSet.isEmpty then
@@ -187,6 +202,10 @@ def multiSplitModule (m : WasmModule) (manifestGroups : Array (String × Array S
     else
       primary.tables[0]!
 
+  let isTbl0_64 := primaryTblType.limits.is64
+  let slotConst (slot : Nat) : Instr :=
+    if isTbl0_64 then .i64Const (slot : Int) else .i32Const (slot : Int)
+
   -- Assign each moved function a dedicated table slot and replace its primary body with a `call_indirect` trampoline!
   let mut slotMap : Std.HashMap Nat Nat := {}
   let mut nextSlot := baseSlot
@@ -202,7 +221,7 @@ def multiSplitModule (m : WasmModule) (manifestGroups : Array (String × Array S
       let mut tramp : Array Instr := #[]
       for pi in [:ft.params.size] do
         tramp := tramp.push (.localGet pi)
-      tramp := tramp.push (.i32Const (slot : Int))
+      tramp := tramp.push (slotConst slot)
         |>.push (.callIndirect tidx 0)
         |>.push (.simple 0x0b)
       primaryCodes := primaryCodes.set! ci { locals := #[], instrs := tramp }
@@ -321,7 +340,7 @@ def multiSplitModule (m : WasmModule) (manifestGroups : Array (String × Array S
       secCodes := secCodes.push (remapBodyIndices m.codes[ci]! fnMap globMap)
       secExports := secExports.push { name := fnName, kind := .func, index := newFIdx }
       if let some slot := slotMap.get? origFIdx then
-        secElems := secElems.push (.activeFuncs #[.i32Const (slot : Int), .simple 0x0b] #[newFIdx])
+        secElems := secElems.push (.activeFuncs #[slotConst slot, .simple 0x0b] #[newFIdx])
 
     let secMod : WasmModule := {
       types := primary.types

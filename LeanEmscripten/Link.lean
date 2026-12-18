@@ -18,13 +18,13 @@ import LeanEmscripten.Building
 import LeanEmscripten.Emscript
 import LeanEmscripten.Html
 import LeanEmscripten.Wasm.Types
+import LeanEmscripten.Wasm.Spec.Validate
 import LeanEmscripten.Wasm.Parser
 import LeanEmscripten.Wasm.Encoder
 import LeanEmscripten.Wasm.Metadata
 import LeanEmscripten.Wasm.Optimize
 import LeanEmscripten.Wasm.MetaDce
 import LeanEmscripten.Wasm.CtorEval
-import LeanEmscripten.Wasm.Wasm2Js
 import LeanEmscripten.Wasm.Split
 import LeanEmscripten.Js.Manipulation
 import LeanEmscripten.Js.Eval
@@ -38,11 +38,40 @@ import LeanEmscripten.Tools.WasmSourceMap
 namespace LeanEmscripten
 
 /--
+Fail-closed retirement guard for legacy `-sWASM=0` / `-sWASM2JS=1` (`#26`, Track B+).
+`Wasm2Js` has been removed from Track B+ Verified Core; always fails closed with
+actionable guidance. Directly proved in `Proofs/WasmPassValidators.lean`.
+-/
+def checkRetiredWasm2Js (s : SettingsManager) : Except String Unit :=
+  if !s.getBool "WASM" || s.getBool "WASM2JS" then
+    .error (
+      "error: -sWASM=0 / -sWASM2JS=1 has been removed in Track B+ Verified Core (fail-closed, #26). " ++
+      "Target WebAssembly directly (-sWASM=1) or post-process the .wasm output with an external Binaryen `wasm2js`.")
+  else
+    .ok ()
+
+/--
+Fail-closed retirement guard for custom pure-Lean `--closure 2` property mangling (`#48`, Track B+).
+`--closure 1` warns and runs verified safe AST minification + JSDCE for drop-in build parity;
+`--closure 2` has been removed and unconditionally fails closed.
+Directly proved in `Proofs/JsCoreAndTools.lean`.
+-/
+def checkRetiredClosure (s : SettingsManager) : Except String Unit :=
+  if s.getInt "USE_CLOSURE_COMPILER" >= 2 then
+    .error (
+      "error: --closure 2 custom pure-Lean property mangler has been removed in Track B+ Verified Core (fail-closed, #48). " ++
+      "Use --closure 1 / -O2 / -O3 verified AST minification, or pass an external Closure Compiler via --js-transform.")
+  else
+    .ok ()
+
+/--
 Configure and normalize all linker settings based on CLI options, output format,
 target browser/Node versions, and feature flags (port of `tools/link.py:phase_linker_setup`).
+Runs `FeatureMatrix.applyMinBrowserVersions` and `SettingsManager.checkIncompatible` (`#54`).
 -/
 def phaseLinkerSetup (s : SettingsManager) (fm : FeatureMatrix) (opts : EmccOptions)
     (target : System.FilePath) (oformat : OFormat) (userRequestedExports : Std.HashSet String)
+    (diag : DiagnosticsState := default)
     : IO SettingsManager := do
   let mut cur := s
   let optLevel := cur.getInt "OPT_LEVEL"
@@ -217,8 +246,9 @@ def phaseLinkerSetup (s : SettingsManager) (fm : FeatureMatrix) (opts : EmccOpti
     if cur.getBool "USE_ASAN" && (cur.getList "ASYNCIFY_ONLY").isEmpty then
       cur := cur.setRaw "ASYNCIFY_REMOVE" (.list (dedupPreserveOrder (cur.getList "ASYNCIFY_REMOVE" |>.push "__asan_*")))
 
-  -- Auto-enable features from browser/Node minimum version matrix
-  cur := fm.autoEnableFeatures cur
+  -- Apply minimum browser/Node version requirements for enabled features (`#54`), then auto-enable compatible features
+  let (fm', curAfterMin) ← fm.applyMinBrowserVersions cur diag
+  cur := fm'.autoEnableFeatures curAfterMin
 
   -- WASM=0 (Wasm2Js) sets WASM2JS=1 and disables WASM_BIGINT (except MEMORY64=1 which requires BigInt pointers)
   if !cur.getBool "WASM" then
@@ -367,6 +397,8 @@ def phaseLinkerSetup (s : SettingsManager) (fm : FeatureMatrix) (opts : EmccOpti
     if cur.getStr "SUPPORT_LONGJMP" == "emscripten" && cur.userSettings.contains "SUPPORT_LONGJMP" then
       throw (IO.userError "ELASTIC_STACK=1 cannot be combined with JS longjmp (-sSUPPORT_LONGJMP=emscripten); use -sSUPPORT_LONGJMP=wasm instead")
 
+  -- Enforce all 36 upstream `INCOMPATIBLE_SETTINGS` rules (`#54`)
+  cur.checkIncompatible diag
   return cur
 
 /--
@@ -564,40 +596,23 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
 
     let closureLevel := s.getInt "USE_CLOSURE_COMPILER"
     if closureLevel >= 1 then
-      -- Collect built-in Emscripten externs + user `--closure-args=--externs=<file>` / `--closure-externs <file>`
-      let mut externPaths : Array System.FilePath := #[]
-      let builtinExterns := cfg.pathFromRoot "src/closure-externs/closure-externs.js"
-      if ← isRegularFile builtinExterns then
-        externPaths := externPaths.push builtinExterns
-      let mut ci := 0
-      while ci < opts.closureArgs.size do
-        let ca := opts.closureArgs[ci]!
-        if ca.startsWith "--externs=" then
-          externPaths := externPaths.push (System.FilePath.mk (strDrop ca 10))
-          ci := ci + 1
-        else if ca == "--externs" && ci + 1 < opts.closureArgs.size then
-          externPaths := externPaths.push (System.FilePath.mk opts.closureArgs[ci + 1]!)
-          ci := ci + 2
-        else
-          ci := ci + 1
-      let mut externSources : Array String := #[]
-      for ep in externPaths do
-        if ← isRegularFile ep then
-          externSources := externSources.push (← IO.FS.readFile ep)
-        else
-          throw (IO.userError s!"Closure externs file not found: {ep}")
-      let externNames := Js.parseClosureExterns externSources
-      jsCode ← unwrapJsPass (Js.runClosureOptimizeChecked jsCode (closureLevel >= 2) externNames)
-      jsCode := Js.minifyJsWhitespace jsCode
+      match checkRetiredClosure s with
+      | .ok () => pure ()
+      | .error msg => throw (IO.userError msg)
+      -- Drop-in parity (#48): warn and run verified safe AST minification + JSDCE (zero unsafe custom mangling!)
+      IO.eprintln "emcc: warning: --closure 1 uses verified AST minification + JSDCE instead of Google Closure Compiler; use --js-transform to run an external Closure Compiler"
+      jsCode ← unwrapJsPass (Js.runJsDceChecked jsCode true)
+      jsCode ← unwrapJsPass (Js.minifyJsAstChecked jsCode)
     else if (optLevel >= 2 || shrinkLevel >= 1) && debugLevel == 0 && !opts.noMinify then
-      -- Match upstream Emscripten 7.0.x: compress/simplify AST and strip whitespace without mangling local names unless --closure 1
-      jsCode ← unwrapJsPass (Js.simplifyJsAstChecked jsCode false)
-      jsCode := Js.minifyJsWhitespace jsCode
+      -- Track B+ (#47/#48): AST-based simplification + compact AST printer with round-trip verification
+      jsCode ← unwrapJsPass (Js.minifyJsAstChecked jsCode)
     IO.FS.writeFile jsPath jsCode
 
     -- 3c. Run user `--js-transform <cmd>` in place on `jsPath` if requested
     if let some transformCmd := opts.jsTransform then
-      let parts := (transformCmd.splitOn " ").filter (!·.isEmpty) |>.toArray
+      let parts := match shlexSplit transformCmd with
+        | .ok toks => toks
+        | .error _ => (transformCmd.splitOn " ").filter (fun (s : String) => !s.isEmpty) |>.toArray
       if h : parts.size > 0 then
         let prog := parts[0]
         let tArgs := (parts.extract 1 parts.size).push jsPath.toString
@@ -621,6 +636,11 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
 
   -- 5. Separate DWARF (`-gseparate-dwarf[=file]`)
   if hasSepDwarf then
+    if s.getBool "WASM" && s.getBool "VALIDATE_WASM" then
+      match Wasm.Spec.validateWasmModule wasmMod with
+      | .ok () => pure ()
+      | .error err =>
+        throw (IO.userError s!"internal compiler error: post-link Wasm validation failed: {err}")
     let dwarfPath :=
       if sepDwarfRaw == "1" || sepDwarfRaw == "true" then System.FilePath.mk (wasmTarget.toString ++ ".debug.wasm")
       else System.FilePath.mk sepDwarfRaw
@@ -636,29 +656,34 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
     -- 6. Split instrumentation (`--split-module` / `SPLIT_MODULE`)
     if s.getBool "SPLIT_MODULE" then
       wasmMod := Wasm.instrumentForSplit wasmMod
-    -- 7. Write updated Wasm binary (or compile Wasm2Js if `-sWASM=0`!)
-    if !s.getBool "WASM" then
-      if let some jsPath := jsTarget then
-        let w2jsCode := Wasm.compileWasm2Js wasmMod
-        let jsCode ← IO.FS.readFile jsPath
-        let injected :=
-          w2jsCode ++ "\n" ++
-          "if (typeof Module === 'undefined') var Module = {};\n" ++
-          "Module['instantiateWasm'] = (imports, cb) => {\n" ++
-          "  var exp = __wasm2jsInstantiate__(imports);\n" ++
-          "  cb({ exports: exp }, {});\n" ++
-          "  return exp;\n" ++
-          "};\n" ++ jsCode
-        IO.FS.writeFile jsPath injected
-        removeRecursive wasmTarget
+    -- 7. Write updated Wasm binary (fail closed on removed legacy WASM2JS `#26`)
+    if !s.getBool "WASM" || s.getBool "WASM2JS" then
+      match checkRetiredWasm2Js s with
+      | .error err => throw (IO.userError err)
+      | .ok () => throw (IO.userError "error: -sWASM=0 / -sWASM2JS=1 has been removed in Track B+ Verified Core")
     else
-      let mut outBytes := Wasm.encodeModule wasmMod
+      let mut finalMod := wasmMod
       if s.getBool "WASM_ESM_INTEGRATION" then
         if let some jp := jsTarget then
           let jsName := "./" ++ pathBasename jp.toString
-          let rewritten := Wasm.rewriteImportModules wasmMod (fun m => if m == "env" || m == "wasi_snapshot_preview1" then jsName else m)
-          outBytes := Wasm.encodeModule rewritten
+          finalMod := Wasm.rewriteImportModules wasmMod (fun m => if m == "env" || m == "wasi_snapshot_preview1" then jsName else m)
+      -- Opt-in certified Wasm 3.0 validation gate (`-sVALIDATE_WASM=1`), after ALL Wasm passes (`#9`)
+      if s.getBool "VALIDATE_WASM" then
+        match Wasm.Spec.validateWasmModule finalMod with
+        | .ok () => pure ()
+        | .error err =>
+          throw (IO.userError s!"internal compiler error: post-link Wasm validation failed: {err}")
+      let outBytes := Wasm.encodeModule finalMod
       IO.FS.writeBinFile wasmTarget outBytes
+      -- 7b. Post-optimization DWARF Source Map v3 extraction (`-gsource-map`, `#53`):
+      -- Runs AFTER Phase 8 Wasm passes rewrite code offsets and BEFORE stripping DWARF!
+      if hasSourceMap && (← isRegularFile wasmTarget) then
+        let (srcs, ents) ← Tools.extractDwarfMappings cfg wasmTarget
+        let mapJson ← Tools.buildSourceMapV3Json srcs ents (s.getInt "GENERATE_SOURCE_MAP" >= 2)
+        IO.FS.writeFile (wasmTarget.toString ++ ".map") mapJson
+        if debugLevel < 3 then
+          let strippedMod := Wasm.stripOptSections wasmMod { stripDwarf := true }
+          IO.FS.writeBinFile wasmTarget (Wasm.encodeModule strippedMod)
 
   -- 8. SINGLE_FILE=1: substitute upstream `<<< WASM_BINARY_DATA >>>` placeholder directly inside JS!
   if s.getBool "SINGLE_FILE" && s.getBool "WASM" then
@@ -720,15 +745,21 @@ def phaseFinalEmitting (cfg : Config) (s : SettingsManager) (opts : EmccOptions)
       else
         generateTraditionalHtml cfg.emscriptenRoot s opts.shellHtml jp target
 
+/-- Pure predicate checking whether raw bytes represent a Wasm `dylink.0` side module (`#53`). -/
+def isDylinkWasmModule (bytes : ByteArray) : Bool :=
+  match Wasm.parseModule bytes with
+  | .ok m => m.customSections.any fun cs => cs.name == "dylink.0"
+  | .error _ => false
+
 /--
 Execute the full 10-phase Emscripten link pipeline (100% Pure Lean 4 + LLVM `wasm-ld` ONLY!).
 -/
 def runLink (cfg : Config) (cache : Cache) (tf : TempFiles) (s0 : SettingsManager)
     (fm : FeatureMatrix) (opts : EmccOptions) (linkerInputs : Array String)
     (extraLinkerFlags : Array String) (target : System.FilePath) (oformat : OFormat)
-    (userRequestedExports : Std.HashSet String) : IO Unit := do
-  -- Phase 1: Linker setup & settings normalization
-  let mut s ← phaseLinkerSetup s0 fm opts target oformat userRequestedExports
+    (userRequestedExports : Std.HashSet String) (diag : DiagnosticsState := default) : IO Unit := do
+  -- Phase 1: Linker setup, browser min-version matrix & incompatible-settings validation (`#54`)
+  let mut s ← phaseLinkerSetup s0 fm opts target oformat userRequestedExports diag
 
   -- Determine target output filenames (`.wasm`, `.js`/`.mjs`, `.html`)
   let baseStem := unsuffixed target.toString
@@ -740,8 +771,28 @@ def runLink (cfg : Config) (cache : Cache) (tf : TempFiles) (s0 : SettingsManage
     | .js | .bare => (System.FilePath.mk (baseStem ++ ".wasm"), some target)
     | .object => (target, none)
 
+  -- Phase 1b: For `MAIN_MODULE`, detect Wasm `dylink.0` side modules passed on the command line (`#53`)
+  -- and record them in `RUNTIME_LINKED_LIBS` instead of passing shared modules to `wasm-ld` as static objects.
+  let mut allLinkerInputs : Array String := #[]
+  if s.getBool "MAIN_MODULE" then
+    let mut rtLibs := s.getList "RUNTIME_LINKED_LIBS"
+    for inp in linkerInputs do
+      if !inp.startsWith "-" && (← isRegularFile inp) then
+        let bytes ← IO.FS.readBinFile inp
+        if isDylinkWasmModule bytes then
+          let libName := pathBasename inp
+          if !rtLibs.contains libName then
+            rtLibs := rtLibs.push libName
+        else
+          allLinkerInputs := allLinkerInputs.push inp
+      else
+        allLinkerInputs := allLinkerInputs.push inp
+    if !rtLibs.isEmpty then
+      s := s.setRaw "RUNTIME_LINKED_LIBS" (.list rtLibs)
+  else
+    allLinkerInputs := linkerInputs
+
   -- Phase 2: Package `--preload-file` and `--embed-file` in-process via Pure Lean FilePackager!
-  let mut allLinkerInputs := linkerInputs
   if !opts.preloadFiles.isEmpty || !opts.embedFiles.isEmpty then
     let dataTarget := baseStem ++ ".data"
     let pkgJsPath ← tf.get ".js" "file_packager"
@@ -825,14 +876,8 @@ def runLink (cfg : Config) (cache : Cache) (tf : TempFiles) (s0 : SettingsManage
     if s.getBool "GENERATE_SOURCE_MAP" then
       some (opts.sourceMapBase ++ pathBasename wasmTarget.toString ++ ".map")
     else none
-  let (sAfter, md, fwd) ← runEmscript cfg cache s tempWasm wasmTarget jsTarget userRequestedExports true sourceMapUrl symInfo.deps
+  let (sAfter, md, fwd) ← runEmscript cfg cache s tempWasm wasmTarget jsTarget userRequestedExports true sourceMapUrl symInfo.deps opts.jsEvalMode
   s := sAfter
-
-  -- Phase 6b: Pure Lean Source Map v3 generation when `-gsource-map` is enabled!
-  if s.getBool "GENERATE_SOURCE_MAP" && (← isRegularFile wasmTarget) then
-    let (srcs, ents) ← Tools.extractDwarfMappings cfg wasmTarget
-    let mapJson ← Tools.buildSourceMapV3Json srcs ents (s.getInt "GENERATE_SOURCE_MAP" >= 2)
-    IO.FS.writeFile (wasmTarget.toString ++ ".map") mapJson
 
   -- Phase 7: Emit TypeScript `.d.ts` if requested (`--emit-tsd` / `--embind-emit-tsd`)
   if !opts.emitTsd.isEmpty then
@@ -843,7 +888,7 @@ def runLink (cfg : Config) (cache : Cache) (tf : TempFiles) (s0 : SettingsManage
       else pure none
     IO.FS.writeFile opts.emitTsd (createTsd s md wasmModOpt)
 
-  -- Phase 8: Pure Lean Wasm/JS post-link optimizations (replaces Binaryen + Acorn!)
+  -- Phase 8: Pure Lean Wasm/JS post-link optimizations + post-opt `-gsource-map` extraction (`#53`)!
   let allAsyncFuncs := dedupPreserveOrder (symInfo.asyncFuncs ++ fwd.asyncFuncs)
   let _ ← phasePostLinkOptimize cfg s opts wasmTarget jsTarget md allAsyncFuncs
 

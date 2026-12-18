@@ -169,8 +169,19 @@ def remapNameSectionFull (m : WasmModule)
 -- Pass 1: Type Section Deduplication & Unused-Type GC (`dedupTypes`)
 -- ============================================================================
 
+def remapHeapType (mapT : Nat → Nat) (ht : Int) : Int :=
+  if ht >= 0 then (mapT ht.toNat : Int) else ht
+
+def remapValType (mapT : Nat → Nat) : ValType → ValType
+  | .ref nullable ht => .ref nullable (remapHeapType mapT ht)
+  | other => other
+
+def remapFuncType (mapT : Nat → Nat) (ft : FuncType) : FuncType :=
+  { params := ft.params.map (remapValType mapT), results := ft.results.map (remapValType mapT) }
+
 def remapBlockType (mapT : Nat → Nat) : BlockType → BlockType
   | .typeIdx idx => .typeIdx (mapT idx)
+  | .valType vt => .valType (remapValType mapT vt)
   | other => other
 
 def remapInstrTypes (mapT : Nat → Nat) : Instr → Instr
@@ -183,34 +194,104 @@ def remapInstrTypes (mapT : Nat → Nat) : Instr → Instr
   | .returnCallIndirect tidx tbl => .returnCallIndirect (mapT tidx) tbl
   | .callRef tidx => .callRef (mapT tidx)
   | .returnCallRef tidx => .returnCallRef (mapT tidx)
+  | .refNull ht => .refNull (remapHeapType mapT ht)
+  | .selectT ts => .selectT (ts.map (remapValType mapT))
+  | .gcTypeImm sub t => .gcTypeImm sub (mapT t)
+  | .gcTypeFieldImm sub t f =>
+    -- sub == 17 is `array.copy dstType srcType`, where both immediates are type indices
+    if sub == 17 then .gcTypeFieldImm sub (mapT t) (mapT f)
+    else .gcTypeFieldImm sub (mapT t) f
+  | .gcTypeSegImm sub t s => .gcTypeSegImm sub (mapT t) s
+  | .gcHeapTypeImm sub ht => .gcHeapTypeImm sub (remapHeapType mapT ht)
+  | .gcBrOnCast sub fl l h1 h2 => .gcBrOnCast sub fl l (remapHeapType mapT h1) (remapHeapType mapT h2)
+  | other => other
+
+private def collectValTypeIdx (vt : ValType) (s : Std.HashSet Nat) : Std.HashSet Nat :=
+  match vt with
+  | .ref _ ht => if ht >= 0 then s.insert ht.toNat else s
+  | _ => s
+
+private def collectBlockTypeIdx (bt : BlockType) (s : Std.HashSet Nat) : Std.HashSet Nat :=
+  match bt with
+  | .typeIdx t => s.insert t
+  | .valType vt => collectValTypeIdx vt s
+  | .empty => s
+
+private def collectInstrTypeIdx (ins : Instr) (s : Std.HashSet Nat) : Std.HashSet Nat :=
+  match ins with
+  | .block bt | .loop bt | .«if» bt | .tryLegacy bt | .tryTable bt _ => collectBlockTypeIdx bt s
+  | .callIndirect t _ | .returnCallIndirect t _ | .callRef t | .returnCallRef t => s.insert t
+  | .refNull ht => if ht >= 0 then s.insert ht.toNat else s
+  | .selectT ts => ts.foldl (init := s) fun acc vt => collectValTypeIdx vt acc
+  | .gcTypeImm _ t | .gcTypeSegImm _ t _ => s.insert t
+  | .gcTypeFieldImm sub t f => if sub == 17 then (s.insert t).insert f else s.insert t
+  | .gcHeapTypeImm _ ht => if ht >= 0 then s.insert ht.toNat else s
+  | .gcBrOnCast _ _ _ h1 h2 =>
+    let s1 := if h1 >= 0 then s.insert h1.toNat else s
+    if h2 >= 0 then s1.insert h2.toNat else s1
+  | _ => s
+
+private def remapElemSegmentTypes (mapT : Nat → Nat) (el : ElemSegment) : ElemSegment :=
+  let el1 := el.mapAll (remapInstrTypes mapT) id
+  match el1 with
+  | .passiveExprs et exprs => .passiveExprs (remapValType mapT et) exprs
+  | .activeTableExprs tidx off et exprs => .activeTableExprs tidx off (remapValType mapT et) exprs
+  | .declarativeExprs et exprs => .declarativeExprs (remapValType mapT et) exprs
   | other => other
 
 /--
 Deduplicate structurally identical `FuncType` entries and drop unused types.
 Skipped conservatively when explicit WasmGC `gcTypeGroups` are present so nominal
 `rec` / `sub` type hierarchies are never altered.
+Collects and remaps ALL type indices including `ValType.ref`, `Instr.refNull`, `selectT`,
+tables, globals, element segments, and function locals (`#31`).
 -/
 def dedupTypes (m : WasmModule) (gcUnused : Bool := false) : WasmModule := Id.run do
   if !m.gcTypeGroups.isEmpty || m.types.size <= 1 then return m
 
-  -- Optionally gather actually-referenced type indices first
+  -- If any FuncType itself references another type index via typed funcref (`ValType.ref _ ht`),
+  -- compute transitive closure when GC'ing unused types so we never orphan a referenced type (#31).
   let mut usedOld : Std.HashSet Nat := {}
   if gcUnused then
     for imp in m.imports do
       match imp.desc with
       | .func tidx => usedOld := usedOld.insert tidx
       | .tag tt => usedOld := usedOld.insert tt.typeIdx
+      | .table tt => usedOld := collectValTypeIdx tt.elemType usedOld
+      | .global vt _ => usedOld := collectValTypeIdx vt usedOld
       | _ => pure ()
     for tidx in m.funcTypes do usedOld := usedOld.insert tidx
     for tag in m.tags do usedOld := usedOld.insert tag.typeIdx
+    for tt in m.tables do usedOld := collectValTypeIdx tt.elemType usedOld
+    for tiOpt in m.tableInitExprs do
+      if let some expr := tiOpt then
+        for ins in expr do usedOld := collectInstrTypeIdx ins usedOld
+    for g in m.globals do
+      usedOld := collectValTypeIdx g.valType usedOld
+      for ins in g.init do usedOld := collectInstrTypeIdx ins usedOld
+    for el in m.elements do
+      match el with
+      | .passiveExprs et _ | .activeTableExprs _ _ et _ | .declarativeExprs et _ =>
+        usedOld := collectValTypeIdx et usedOld
+      | _ => pure ()
+      for ins in el.collectAllInstrs do usedOld := collectInstrTypeIdx ins usedOld
+    for seg in m.datas do
+      if let some off := seg.offsetExpr then
+        for ins in off do usedOld := collectInstrTypeIdx ins usedOld
     for body in m.codes do
-      for ins in body.instrs do
-        match ins with
-        | .block (.typeIdx t) | .loop (.typeIdx t) | .«if» (.typeIdx t)
-        | .tryLegacy (.typeIdx t) | .tryTable (.typeIdx t) _
-        | .callIndirect t _ | .returnCallIndirect t _
-        | .callRef t | .returnCallRef t => usedOld := usedOld.insert t
-        | _ => pure ()
+      for ld in body.locals do usedOld := collectValTypeIdx ld.valType usedOld
+      for ins in body.instrs do usedOld := collectInstrTypeIdx ins usedOld
+    -- Fixed-point closure over FuncType param/result typed references
+    let mut changedUsed := true
+    while changedUsed do
+      changedUsed := false
+      for ti in [:m.types.size] do
+        if usedOld.contains ti then
+          if let some ft := m.types[ti]? then
+            let before := usedOld.size
+            for pt in ft.params do usedOld := collectValTypeIdx pt usedOld
+            for rt in ft.results do usedOld := collectValTypeIdx rt usedOld
+            if usedOld.size > before then changedUsed := true
 
   let mut seen : Std.HashMap FuncType Nat := {}
   let mut newTypes : Array FuncType := Array.mkEmpty m.types.size
@@ -235,21 +316,41 @@ def dedupTypes (m : WasmModule) (gcUnused : Bool := false) : WasmModule := Id.ru
   if !changed then return m
   let mapT (t : Nat) : Nat := remap[t]?.getD t
 
+  let finalTypes := newTypes.map (remapFuncType mapT)
   let newImports := m.imports.map fun imp =>
     match imp.desc with
     | .func tidx => { imp with desc := .func (mapT tidx) }
     | .tag tt => { imp with desc := .tag { tt with typeIdx := mapT tt.typeIdx } }
+    | .table tt => { imp with desc := .table { tt with elemType := remapValType mapT tt.elemType } }
+    | .global vt isMut => { imp with desc := .global (remapValType mapT vt) isMut }
     | _ => imp
   let newFuncTypes := m.funcTypes.map mapT
   let newTags := m.tags.map fun tg => { tg with typeIdx := mapT tg.typeIdx }
-  let newCodes := m.codes.map fun b => { b with instrs := b.instrs.map (remapInstrTypes mapT) }
+  let newTables := m.tables.map fun tt => { tt with elemType := remapValType mapT tt.elemType }
+  let newTableInitExprs := m.tableInitExprs.map fun exprOpt =>
+    exprOpt.map (·.map (remapInstrTypes mapT))
+  let newGlobals := m.globals.map fun g =>
+    { g with valType := remapValType mapT g.valType, init := g.init.map (remapInstrTypes mapT) }
+  let newElements := m.elements.map (remapElemSegmentTypes mapT)
+  let newDatas := m.datas.map fun seg =>
+    { seg with offsetExpr := seg.offsetExpr.map (·.map (remapInstrTypes mapT)) }
+  let newCodes := m.codes.map fun b => {
+    b with
+    locals := b.locals.map fun ld => { ld with valType := remapValType mapT ld.valType }
+    instrs := b.instrs.map (remapInstrTypes mapT)
+  }
 
   return {
     m with
-    types := newTypes
+    types := finalTypes
     imports := newImports
     funcTypes := newFuncTypes
+    tables := newTables
+    tableInitExprs := newTableInitExprs
+    globals := newGlobals
     tags := newTags
+    elements := newElements
+    datas := newDatas
     codes := newCodes
   }
 
@@ -309,14 +410,7 @@ def foldImmutableGlobalsAndGc (m : WasmModule) : WasmModule := Id.run do
     curCodes := curCodes.map fun b => { b with instrs := b.instrs.map substInstr }
     curGlobals := curGlobals.map fun g => { g with init := g.init.map substInstr }
     curDatas := curDatas.map fun d => { d with offsetExpr := d.offsetExpr.map (·.map substInstr) }
-    curElems := curElems.map fun el =>
-      match el with
-      | .activeFuncs off fidxs => .activeFuncs (off.map substInstr) fidxs
-      | other => other
-
-  -- Dead-global GC (conservatively skip compaction if raw element segments might reference globals)
-  if curElems.any (fun el => match el with | .raw _ _ => true | _ => false) then
-    return { m with codes := curCodes, globals := curGlobals, datas := curDatas, elements := curElems }
+    curElems := curElems.map fun el => el.mapAll substInstr id
 
   let mut live : Std.HashSet Nat := {}
   for ex in m.exports do
@@ -331,9 +425,8 @@ def foldImmutableGlobalsAndGc (m : WasmModule) : WasmModule := Id.run do
       for ins in off do
         if let .globalGet g := ins then live := live.insert g
   for el in curElems do
-    if let .activeFuncs off _ := el then
-      for ins in off do
-        if let .globalGet g := ins then live := live.insert g
+    for ins in el.collectAllInstrs do
+      if let .globalGet g := ins then live := live.insert g
   -- Transitive closure through surviving global initializers
   let mut work : Array Nat := live.toList.toArray
   while !work.isEmpty do
@@ -371,10 +464,7 @@ def foldImmutableGlobalsAndGc (m : WasmModule) : WasmModule := Id.run do
   let finalGlobals := newGlobals.map fun g => { g with init := g.init.map remapGInstr }
   let finalExports := m.exports.map fun ex => if ex.kind == .global then { ex with index := mapG ex.index } else ex
   let finalDatas := curDatas.map fun d => { d with offsetExpr := d.offsetExpr.map (·.map remapGInstr) }
-  let finalElems := curElems.map fun el =>
-    match el with
-    | .activeFuncs off fidxs => .activeFuncs (off.map remapGInstr) fidxs
-    | other => other
+  let finalElems := curElems.map fun el => el.mapAll remapGInstr id
   let finalCustom := remapNameSectionFull m none (some mapGOpt)
 
   return {
@@ -459,38 +549,41 @@ private def sliceHasBranchTo (instrs : Array Instr) (lo hi targetRel : Nat) : Bo
     | _ => pure ()
   return false
 
-/-- Check if slice `[lo, hi)` contains any EH block (`tryLegacy`, `tryTable`, `delegate`). -/
+/-- Check if slice `[lo, hi)` contains any EH block or `.rethrow` (`#9`). -/
 private def sliceHasEhBlock (instrs : Array Instr) (lo hi : Nat) : Bool := Id.run do
   for k in [lo:hi] do
-    match instrs[k]! with
-    | .tryLegacy _ | .tryTable _ _ | .delegate _ => return true
-    | _ => pure ()
+    if let some ins := instrs[k]? then
+      match ins with
+      | .tryLegacy _ | .tryTable _ _ | .catchLegacy _ | .simple 0x19 | .delegate _ | .rethrow _ =>
+        return true
+      | _ => pure ()
   return false
 
-/-- Decrement all branch targets escaping slice `[lo, hi)` (i.e. `target > relD`) by 1. -/
-private def shiftEscapingBranchesDown1 (instrs : Array Instr) (lo hi : Nat) : Array Instr := Id.run do
+/-- Decrement all branch & rethrow targets escaping slice `[lo, hi)` (i.e. `target > relD`) by 1 (`#9`). -/
+def shiftEscapingBranchesDown1 (instrs : Array Instr) (lo hi : Nat) : Array Instr := Id.run do
   let mut out : Array Instr := Array.mkEmpty (hi - lo)
   let mut relD : Nat := 0
   for k in [lo:hi] do
-    let ins := instrs[k]!
-    match ins with
-    | .block _ | .loop _ | .«if» _ =>
-      relD := relD + 1
-      out := out.push ins
-    | .simple 0x0b =>
-      if relD > 0 then relD := relD - 1
-      out := out.push ins
-    | .br l => out := out.push (.br (if l > relD then l - 1 else l))
-    | .brIf l => out := out.push (.brIf (if l > relD then l - 1 else l))
-    | .brOnNull l => out := out.push (.brOnNull (if l > relD then l - 1 else l))
-    | .brOnNonNull l => out := out.push (.brOnNonNull (if l > relD then l - 1 else l))
-    | .gcBrOnCast sub fl l h1 h2 =>
-      out := out.push (.gcBrOnCast sub fl (if l > relD then l - 1 else l) h1 h2)
-    | .brTable tgts defT =>
-      let tgts' := tgts.map fun t => if t > relD then t - 1 else t
-      let defT' := if defT > relD then defT - 1 else defT
-      out := out.push (.brTable tgts' defT')
-    | other => out := out.push other
+    if let some ins := instrs[k]? then
+      match ins with
+      | .block _ | .loop _ | .«if» _ | .tryLegacy _ | .tryTable _ _ =>
+        relD := relD + 1
+        out := out.push ins
+      | .simple 0x0b | .delegate _ =>
+        if relD > 0 then relD := relD - 1
+        out := out.push ins
+      | .br l => out := out.push (.br (if l > relD then l - 1 else l))
+      | .brIf l => out := out.push (.brIf (if l > relD then l - 1 else l))
+      | .rethrow l => out := out.push (.rethrow (if l > relD then l - 1 else l))
+      | .brOnNull l => out := out.push (.brOnNull (if l > relD then l - 1 else l))
+      | .brOnNonNull l => out := out.push (.brOnNonNull (if l > relD then l - 1 else l))
+      | .gcBrOnCast sub fl l h1 h2 =>
+        out := out.push (.gcBrOnCast sub fl (if l > relD then l - 1 else l) h1 h2)
+      | .brTable tgts defT =>
+        let tgts' := tgts.map fun t => if t > relD then t - 1 else t
+        let defT' := if defT > relD then defT - 1 else defT
+        out := out.push (.brTable tgts' defT')
+      | other => out := out.push other
   return out
 
 /--
@@ -544,78 +637,88 @@ Convert LLVM's `block .empty; <setup>; <cond>; br_if 0; <body>; end` into struct
 `<setup>; <negated_cond>; if .empty; <body>; end` (saving 2–3 bytes per block),
 and `block .empty { block .empty { <setup>; <cond>; br_if 0; <then>; br 1; } <else>; }`
 into `<setup>; <negated_cond>; if .empty { <then'> } else { <else> }` (saving 6–7 bytes!).
-Strictly O(N) via precomputed `matchEnd` table and recursively handles nested blocks.
+Strictly total via explicit structural fuel (`hi - lo + 1`) and guards all EH / `.rethrow`
+depth invariants (`#9`).
 -/
-partial def convertBlocksToIfRange (ar : ModuleArities) (instrs : Array Instr)
-    (matchEnd : Array Nat) (lo hi : Nat) : Array Instr := Id.run do
-  let mut out : Array Instr := Array.mkEmpty (hi - lo)
-  let mut i := lo
-  while i < hi do
-    let ins := instrs[i]!
-    match ins with
-    | .block .empty =>
-      let ep := matchEnd[i]!
-      if ep > i && ep < hi then
-        -- Pattern 2: `block .empty { block .empty { <setup>; br_if 0; <then>; br 1 } <else> }`
-        let mut matchedIfElse := false
-        if i + 1 < ep then
-          if let .block .empty := instrs[i + 1]! then
-            let innerEp := matchEnd[i + 1]!
-            if innerEp > i + 2 && innerEp + 1 < ep then
-              if let .br 1 := instrs[innerEp - 1]! then
-                if let some brPos := findGuardBrIf0 ar instrs (i + 2) (innerEp - 1) then
-                  let thenLo := brPos + 1
-                  let thenHi := innerEp - 1
-                  let elseLo := innerEp + 1
-                  let elseHi := ep
-                  if thenLo < thenHi && elseLo < elseHi &&
-                     !sliceHasEhBlock instrs thenLo thenHi &&
-                     !sliceHasBranchTo instrs thenLo thenHi 0 &&
-                     isVoidStackBalanced ar instrs matchEnd thenLo thenHi then
-                    -- Emit `<setup>` + negated condition
-                    for s in [i + 2 : brPos] do
-                      out := out.push instrs[s]!
-                    out := emitNegatedCond out
-                    out := out.push (.«if» .empty)
-                    let shiftedThen := shiftEscapingBranchesDown1 instrs thenLo thenHi
-                    let thenMatch := buildMatchEnd shiftedThen
-                    let optThen := convertBlocksToIfRange ar shiftedThen thenMatch 0 shiftedThen.size
-                    out := out ++ optThen
-                    out := out.push (.simple 0x05) -- else
-                    let optElse := convertBlocksToIfRange ar instrs matchEnd elseLo elseHi
-                    out := out ++ optElse
-                    out := out.push (.simple 0x0b) -- end
-                    i := ep + 1
-                    matchedIfElse := true
-        if matchedIfElse then continue
+def convertBlocksToIfRangeFuel (ar : ModuleArities) (instrs : Array Instr)
+    (matchEnd : Array Nat) (lo hi : Nat) : Nat → Array Instr
+  | 0 => instrs.extract lo hi
+  | fuel + 1 => Id.run do
+    let mut out : Array Instr := Array.mkEmpty (hi - lo)
+    let mut i := lo
+    while i < hi do
+      let ins := instrs[i]!
+      match ins with
+      | .block .empty =>
+        let ep := matchEnd[i]!
+        if ep > i && ep < hi then
+          -- Pattern 2: `block .empty { block .empty { <setup>; br_if 0; <then>; br 1 } <else> }`
+          let mut matchedIfElse := false
+          if i + 1 < ep then
+            if let .block .empty := instrs[i + 1]! then
+              let innerEp := matchEnd[i + 1]!
+              if innerEp > i + 2 && innerEp + 1 < ep then
+                if let .br 1 := instrs[innerEp - 1]! then
+                  if let some brPos := findGuardBrIf0 ar instrs (i + 2) (innerEp - 1) then
+                    let thenLo := brPos + 1
+                    let thenHi := innerEp - 1
+                    let elseLo := innerEp + 1
+                    let elseHi := ep
+                    if thenLo < thenHi && elseLo < elseHi &&
+                       !sliceHasEhBlock instrs (i + 2) brPos &&
+                       !sliceHasEhBlock instrs thenLo thenHi &&
+                       !sliceHasBranchTo instrs thenLo thenHi 0 &&
+                       isVoidStackBalanced ar instrs matchEnd thenLo thenHi then
+                      -- Emit `<setup>` + negated condition
+                      for s in [i + 2 : brPos] do
+                        out := out.push instrs[s]!
+                      out := emitNegatedCond out
+                      out := out.push (.«if» .empty)
+                      let shiftedThen := shiftEscapingBranchesDown1 instrs thenLo thenHi
+                      let thenMatch := buildMatchEnd shiftedThen
+                      let optThen := convertBlocksToIfRangeFuel ar shiftedThen thenMatch 0 shiftedThen.size fuel
+                      out := out ++ optThen
+                      out := out.push (.simple 0x05) -- else
+                      let optElse := convertBlocksToIfRangeFuel ar instrs matchEnd elseLo elseHi fuel
+                      out := out ++ optElse
+                      out := out.push (.simple 0x0b) -- end
+                      i := ep + 1
+                      matchedIfElse := true
+          if matchedIfElse then continue
 
-        -- Pattern 1: `block .empty { <setup>; br_if 0; <body> }` -> `<setup>; <neg>; if .empty { <body> }`
-        if let some brPos := findGuardBrIf0 ar instrs (i + 1) ep then
-          let bodyLo := brPos + 1
-          if bodyLo < ep && !sliceHasBranchTo instrs bodyLo ep 0 then
-            for s in [i + 1 : brPos] do
-              out := out.push instrs[s]!
-            out := emitNegatedCond out
-            out := out.push (.«if» .empty)
-            let optBody := convertBlocksToIfRange ar instrs matchEnd bodyLo ep
-            out := out ++ optBody
-            out := out.push (.simple 0x0b)
-            i := ep + 1
-            continue
+          -- Pattern 1: `block .empty { <setup>; br_if 0; <body> }` -> `<setup>; <neg>; if .empty { <body> }`
+          if let some brPos := findGuardBrIf0 ar instrs (i + 1) ep then
+            let bodyLo := brPos + 1
+            if bodyLo < ep &&
+               !sliceHasEhBlock instrs (i + 1) brPos &&
+               !sliceHasBranchTo instrs bodyLo ep 0 then
+              for s in [i + 1 : brPos] do
+                out := out.push instrs[s]!
+              out := emitNegatedCond out
+              out := out.push (.«if» .empty)
+              let optBody := convertBlocksToIfRangeFuel ar instrs matchEnd bodyLo ep fuel
+              out := out ++ optBody
+              out := out.push (.simple 0x0b)
+              i := ep + 1
+              continue
 
-        -- Otherwise keep block but recurse inside its body
-        out := out.push ins
-        let inner := convertBlocksToIfRange ar instrs matchEnd (i + 1) ep
-        out := out ++ inner
-        out := out.push instrs[ep]!
-        i := ep + 1
-      else
+          -- Otherwise keep block but recurse inside its body
+          out := out.push ins
+          let inner := convertBlocksToIfRangeFuel ar instrs matchEnd (i + 1) ep fuel
+          out := out ++ inner
+          out := out.push instrs[ep]!
+          i := ep + 1
+        else
+          out := out.push ins
+          i := i + 1
+      | _ =>
         out := out.push ins
         i := i + 1
-    | _ =>
-      out := out.push ins
-      i := i + 1
-  return out
+    return out
+
+def convertBlocksToIfRange (ar : ModuleArities) (instrs : Array Instr)
+    (matchEnd : Array Nat) (lo hi : Nat) : Array Instr :=
+  convertBlocksToIfRangeFuel ar instrs matchEnd lo hi (hi - lo + 1)
 
 def convertBlocksToIf (ar : ModuleArities) (body : FuncBody) : FuncBody :=
   let instrs := body.instrs
@@ -837,8 +940,6 @@ Tier 2 (`128..16383`, 2-byte ULEB128) and Tier 3 (`>= 16384`, 3-byte ULEB128).
 def reorderFunctionsByFrequency (m : WasmModule) : WasmModule := Id.run do
   let nDef := m.codes.size
   if nDef <= 128 then return m
-  if m.elements.any (fun el => match el with | .raw _ _ => true | _ => false) then
-    return m
   let nImp := m.numImportedFuncs
 
   let mut counts : Array Nat := Array.replicate nDef 0
@@ -851,11 +952,10 @@ def reorderFunctionsByFrequency (m : WasmModule) : WasmModule := Id.run do
           if ci < nDef then counts := counts.set! ci (counts[ci]! + 1)
       | _ => pure ()
   for el in m.elements do
-    if let .activeFuncs _ fidxs := el then
-      for f in fidxs do
-        if f >= nImp then
-          let ci := f - nImp
-          if ci < nDef then counts := counts.set! ci (counts[ci]! + 1)
+    for f in el.collectFuncIndices do
+      if f >= nImp then
+        let ci := f - nImp
+        if ci < nDef then counts := counts.set! ci (counts[ci]! + 1)
 
   -- 3-tier ULEB128 locality-preserving permutation:
   --   Tier 1 (`0 <= nImp + newCi < 128`, 1-byte ULEB128): top `k1` hottest functions descending by count.
@@ -914,10 +1014,8 @@ def reorderFunctionsByFrequency (m : WasmModule) : WasmModule := Id.run do
   let newExports := m.exports.map fun ex => if ex.kind == .func then { ex with index := mapF ex.index } else ex
   let newStart := m.start.map mapF
   let newGlobals := m.globals.map fun g => { g with init := g.init.map mapInstr }
-  let newElems := m.elements.map fun el =>
-    match el with
-    | .activeFuncs off fidxs => .activeFuncs (off.map mapInstr) (fidxs.map mapF)
-    | other => other
+  let newTableInitExprs := m.tableInitExprs.map fun exprOpt => exprOpt.map (·.map mapInstr)
+  let newElems := m.elements.map fun el => el.mapAll mapInstr mapF
   let newCustom := remapNameSectionFull m (some mapFOpt) none
 
   return {
@@ -926,6 +1024,7 @@ def reorderFunctionsByFrequency (m : WasmModule) : WasmModule := Id.run do
     codes := finalCodes
     exports := newExports
     start := newStart
+    tableInitExprs := newTableInitExprs
     globals := newGlobals
     elements := newElems
     customSections := newCustom

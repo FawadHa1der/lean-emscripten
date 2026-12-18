@@ -1,6 +1,7 @@
 import Std.Data.HashMap
 import LeanEmscripten.Wasm.Types
 import LeanEmscripten.Wasm.Metadata
+import LeanEmscripten.Wasm.Spec.Semantics
 
 namespace LeanEmscripten.Wasm
 
@@ -60,7 +61,7 @@ structure EmbindValueObjectDecl where
 
 /-- Embind C++ value_array declaration extracted by Pure Lean Wasm ctor execution. -/
 structure EmbindValueArrayDecl where
-  typeId   : Nat
+  typeId : Nat
   name     : String
   elemTypes : Array Nat := #[]
   deriving Inhabited
@@ -81,30 +82,63 @@ def EmbindTsdInfo.isEmpty (info : EmbindTsdInfo) : Bool :=
   info.valueObjects.isEmpty && info.valueArrays.isEmpty && info.constants.isEmpty
 
 private inductive EvalVal where
-  | i32 (v : UInt32)
-  | i64 (v : UInt64)
-  | f32 (bits : UInt32)
-  | f64 (bits : UInt64)
+  | i32     (v : UInt32)
+  | i64     (v : UInt64)
+  | f32     (bits : UInt32)
+  | f64     (bits : UInt64)
+  | v128    (lo hi : UInt64)
+  | refNull (ht : Int)
+  | refFunc (funcIdx : Nat)
   deriving BEq, Inhabited
 
+private def EvalVal.ofWasmVal : Spec.WasmVal → Option EvalVal
+  | .i32 v      => some (.i32 v)
+  | .i64 v      => some (.i64 v)
+  | .f32 b      => some (.f32 b)
+  | .f64 b      => some (.f64 b)
+  | .v128 lo hi => some (.v128 lo hi)
+  | .refNull ht => some (.refNull ht)
+  | .refFunc fi => some (.refFunc fi)
+  | _           => none
+
+private def EvalVal.toWasmVal : EvalVal → Spec.WasmVal
+  | .i32 v      => .i32 v
+  | .i64 v      => .i64 v
+  | .f32 b      => .f32 b
+  | .f64 b      => .f64 b
+  | .v128 lo hi => .v128 lo hi
+  | .refNull ht => .refNull ht
+  | .refFunc fi => .refFunc fi
+
 private def EvalVal.default : ValType → EvalVal
-  | .i32 => .i32 0
-  | .i64 => .i64 0
-  | .f32 => .f32 0
-  | .f64 => .f64 0
-  | _    => .i32 0
+  | .i32        => .i32 0
+  | .i64        => .i64 0
+  | .f32        => .f32 0
+  | .f64        => .f64 0
+  | .v128       => .v128 0 0
+  | .funcref    => .refNull (-16)
+  | .externref  => .refNull (-17)
+  | .exnref     => .refNull (-23)
+  | .ref _ ht   => .refNull ht
+  | _           => .i32 0
 
 private def EvalVal.toNatVal : EvalVal → Nat
   | .i32 v => v.toNat
   | .i64 v => v.toNat
   | .f32 b => b.toNat
   | .f64 b => b.toNat
+  | .v128 lo _ => lo.toNat
+  | .refNull _ => 0
+  | .refFunc fi => fi
 
 private def EvalVal.toIntVal : EvalVal → Int
   | .i32 v => v.toInt32.toInt
   | .i64 v => v.toInt64.toInt
   | .f32 b => b.toNat
   | .f64 b => b.toNat
+  | .v128 lo _ => lo.toNat
+  | .refNull _ => 0
+  | .refFunc fi => fi
 
 private structure EvalState where
   memWrites    : Std.HashMap Nat UInt8 := {}
@@ -112,6 +146,7 @@ private structure EvalState where
   memPages     : Nat := 256
   memIs64      : Bool := false
   globals      : Array EvalVal := #[]
+  globModified : Std.HashSet Nat := {}
   table        : Std.HashMap Nat Nat := {}  -- slot -> funcIdx
   steps        : Nat := 0
   maxSteps     : Nat := 200000
@@ -421,487 +456,497 @@ private structure RuntimeCtrlFrame where
   endArity    : Nat
   deriving Inhabited
 
-/-- Execute a pure Wasm function (full structured control flow + ALU + memory) at compile time. -/
-private partial def evalPureFunc (m : WasmModule) (funcIdx : Nat) (args : Array EvalVal)
-    (st : EvalState) (depth : Nat := 0) : Option (EvalState × Array EvalVal) := Id.run do
-  if depth > 48 || st.steps > st.maxSteps then return none
-  let nImp := m.numImportedFuncs
-  let some ft := m.getFunctionType? funcIdx | return none
-  if funcIdx < nImp then
-    if st.allowImports then
-      let impName := st.importNames[funcIdx]?.getD ""
-      return some (handleEmbindImport st impName args ft)
-    else
-      return none
-  let some body := m.codes[funcIdx - nImp]? | return none
-
-  let mut locals : Array EvalVal := args
-  for ld in body.locals do
-    for _ in [:ld.count] do
-      locals := locals.push (EvalVal.default ld.valType)
-
-  let (startMap, elseMap) := buildJumpMap body.instrs
-  let mut curSt := st
-  let mut stack : Array EvalVal := #[]
-  let mut ctrls : Array RuntimeCtrlFrame := #[{
-    isLoop := false
-    startPc := 0
-    endPc := body.instrs.size - 1
-    stackHeight := 0
-    labelArity := ft.results.size
-    endArity := ft.results.size
-  }]
-  let mut pc := 0
-
-  let doBranch (bDepth : Nat) (stk : Array EvalVal) (cs : Array RuntimeCtrlFrame)
-      : Option (Nat × Array EvalVal × Array RuntimeCtrlFrame × Bool) :=
-    if bDepth >= cs.size then none
-    else
-      let tgtIdx := cs.size - 1 - bDepth
-      let tgt := cs[tgtIdx]!
-      if stk.size < tgt.labelArity then none
+/-- Execute a pure Wasm function (full structured control flow + ALU + memory) at compile time (total via `fuel`). -/
+private def evalPureFunc (m : WasmModule) (funcIdx : Nat) (args : Array EvalVal)
+    (st : EvalState) (fuel : Nat := 49) : Option (EvalState × Array EvalVal) :=
+  match fuel with
+  | 0 => none
+  | fuel' + 1 => Id.run do
+    if st.steps > st.maxSteps then return none
+    let nImp := m.numImportedFuncs
+    let some ft := m.getFunctionType? funcIdx | return none
+    if funcIdx < nImp then
+      if st.allowImports then
+        let impName := st.importNames[funcIdx]?.getD ""
+        return some (handleEmbindImport st impName args ft)
       else
-        let vals := stk.extract (stk.size - tgt.labelArity) stk.size
-        let baseStk := stk.extract 0 tgt.stackHeight ++ vals
-        if tgtIdx == 0 then
-          some (tgt.endPc, baseStk, #[], true) -- return from function
-        else if tgt.isLoop then
-          -- Keep the loop frame active and jump to instruction right after `loop`
-          some (tgt.startPc + 1, baseStk, cs.extract 0 (tgtIdx + 1), false)
-        else
-          -- Pop target block and jump right after its `end`
-          some (tgt.endPc + 1, baseStk, cs.extract 0 tgtIdx, false)
+        return none
+    let some body := m.codes[funcIdx - nImp]? | return none
 
-  while pc < body.instrs.size do
-    curSt := { curSt with steps := curSt.steps + 1 }
-    if curSt.steps > curSt.maxSteps then return none
-    let ins := body.instrs[pc]!
-    match ins with
-    | .simple 0x00 => return none -- unreachable
-    | .simple 0x01 => pc := pc + 1 -- nop
-    | .block bt | .tryLegacy bt | .tryTable bt _ =>
-      let some (_, endPc) := startMap.get? pc | return none
-      let (pAr, rAr) := blockArity m bt
-      if stack.size < pAr then return none
-      ctrls := ctrls.push {
-        isLoop := false, startPc := pc, endPc := endPc,
-        stackHeight := stack.size - pAr, labelArity := rAr, endArity := rAr
-      }
-      pc := pc + 1
-    | .loop bt =>
-      let some (_, endPc) := startMap.get? pc | return none
-      let (pAr, rAr) := blockArity m bt
-      if stack.size < pAr then return none
-      ctrls := ctrls.push {
-        isLoop := true, startPc := pc, endPc := endPc,
-        stackHeight := stack.size - pAr, labelArity := pAr, endArity := rAr
-      }
-      pc := pc + 1
-    | .«if» bt =>
-      let some (elsePcOpt, endPc) := startMap.get? pc | return none
-      let some (.i32 cond) := stack.back? | return none
-      stack := stack.pop
-      let (pAr, rAr) := blockArity m bt
-      if stack.size < pAr then return none
-      if cond != 0 then
+    let mut locals : Array EvalVal := args
+    for ld in body.locals do
+      for _ in [:ld.count] do
+        locals := locals.push (EvalVal.default ld.valType)
+
+    let (startMap, elseMap) := buildJumpMap body.instrs
+    let mut curSt := st
+    let mut stack : Array EvalVal := #[]
+    let mut ctrls : Array RuntimeCtrlFrame := #[{
+      isLoop := false
+      startPc := 0
+      endPc := body.instrs.size - 1
+      stackHeight := 0
+      labelArity := ft.results.size
+      endArity := ft.results.size
+    }]
+    let mut pc := 0
+
+    let doBranch (bDepth : Nat) (stk : Array EvalVal) (cs : Array RuntimeCtrlFrame)
+        : Option (Nat × Array EvalVal × Array RuntimeCtrlFrame × Bool) :=
+      if bDepth >= cs.size then none
+      else
+        let tgtIdx := cs.size - 1 - bDepth
+        let tgt := cs[tgtIdx]!
+        if stk.size < tgt.labelArity then none
+        else
+          let vals := stk.extract (stk.size - tgt.labelArity) stk.size
+          let baseStk := stk.extract 0 tgt.stackHeight ++ vals
+          if tgtIdx == 0 then
+            some (tgt.endPc, baseStk, #[], true) -- return from function
+          else if tgt.isLoop then
+            -- Keep the loop frame active and jump to instruction right after `loop`
+            some (tgt.startPc + 1, baseStk, cs.extract 0 (tgtIdx + 1), false)
+          else
+            -- Pop target block and jump right after its `end`
+            some (tgt.endPc + 1, baseStk, cs.extract 0 tgtIdx, false)
+
+    while pc < body.instrs.size do
+      curSt := { curSt with steps := curSt.steps + 1 }
+      if curSt.steps > curSt.maxSteps then return none
+      let ins := body.instrs[pc]!
+      match ins with
+      | .simple 0x00 => return none -- unreachable
+      | .simple 0x01 => pc := pc + 1 -- nop
+      | .block bt | .tryLegacy bt | .tryTable bt _ =>
+        let some (_, endPc) := startMap.get? pc | return none
+        let (pAr, rAr) := blockArity m bt
+        if stack.size < pAr then return none
         ctrls := ctrls.push {
           isLoop := false, startPc := pc, endPc := endPc,
           stackHeight := stack.size - pAr, labelArity := rAr, endArity := rAr
         }
         pc := pc + 1
-      else
-        match elsePcOpt with
-        | some ep =>
+      | .loop bt =>
+        let some (_, endPc) := startMap.get? pc | return none
+        let (pAr, rAr) := blockArity m bt
+        if stack.size < pAr then return none
+        ctrls := ctrls.push {
+          isLoop := true, startPc := pc, endPc := endPc,
+          stackHeight := stack.size - pAr, labelArity := pAr, endArity := rAr
+        }
+        pc := pc + 1
+      | .«if» bt =>
+        let some (elsePcOpt, endPc) := startMap.get? pc | return none
+        let some (.i32 cond) := stack.back? | return none
+        stack := stack.pop
+        let (pAr, rAr) := blockArity m bt
+        if stack.size < pAr then return none
+        if cond != 0 then
           ctrls := ctrls.push {
             isLoop := false, startPc := pc, endPc := endPc,
             stackHeight := stack.size - pAr, labelArity := rAr, endArity := rAr
           }
-          pc := ep + 1
-        | none =>
-          pc := endPc + 1
-    | .simple 0x05 | .catchLegacy _ | .simple 0x19 => -- else / catch (fell off end of then/try)
-      let some endPc := elseMap.get? pc | return none
-      if ctrls.size <= 1 then return none
-      ctrls := ctrls.pop
-      pc := endPc + 1
-    | .simple 0x0b | .delegate _ => -- end / delegate
-      if ctrls.size <= 1 then
-        if stack.size < ft.results.size then return none
-        return some (curSt, stack.extract (stack.size - ft.results.size) stack.size)
-      else
+          pc := pc + 1
+        else
+          match elsePcOpt with
+          | some ep =>
+            ctrls := ctrls.push {
+              isLoop := false, startPc := pc, endPc := endPc,
+              stackHeight := stack.size - pAr, labelArity := rAr, endArity := rAr
+            }
+            pc := ep + 1
+          | none =>
+            pc := endPc + 1
+      | .simple 0x05 | .catchLegacy _ | .simple 0x19 => -- else / catch (fell off end of then/try)
+        let some endPc := elseMap.get? pc | return none
+        if ctrls.size <= 1 then return none
         ctrls := ctrls.pop
-        pc := pc + 1
-    | .br d =>
-      let some (nextPc, nextStk, nextCs, isRet) := doBranch d stack ctrls | return none
-      if isRet then return some (curSt, nextStk)
-      pc := nextPc; stack := nextStk; ctrls := nextCs
-    | .brIf d =>
-      let some (.i32 cond) := stack.back? | return none
-      stack := stack.pop
-      if cond != 0 then
+        pc := endPc + 1
+      | .simple 0x0b | .delegate _ => -- end / delegate
+        if ctrls.size <= 1 then
+          if stack.size < ft.results.size then return none
+          return some (curSt, stack.extract (stack.size - ft.results.size) stack.size)
+        else
+          ctrls := ctrls.pop
+          pc := pc + 1
+      | .br d =>
         let some (nextPc, nextStk, nextCs, isRet) := doBranch d stack ctrls | return none
         if isRet then return some (curSt, nextStk)
         pc := nextPc; stack := nextStk; ctrls := nextCs
-      else
+      | .brIf d =>
+        let some (.i32 cond) := stack.back? | return none
+        stack := stack.pop
+        if cond != 0 then
+          let some (nextPc, nextStk, nextCs, isRet) := doBranch d stack ctrls | return none
+          if isRet then return some (curSt, nextStk)
+          pc := nextPc; stack := nextStk; ctrls := nextCs
+        else
+          pc := pc + 1
+      | .brTable targets defTgt =>
+        let some (.i32 idx) := stack.back? | return none
+        stack := stack.pop
+        let d := if idx.toNat < targets.size then targets[idx.toNat]! else defTgt
+        let some (nextPc, nextStk, nextCs, isRet) := doBranch d stack ctrls | return none
+        if isRet then return some (curSt, nextStk)
+        pc := nextPc; stack := nextStk; ctrls := nextCs
+      | .simple 0x0f => -- return
+        if stack.size < ft.results.size then return none
+        return some (curSt, stack.extract (stack.size - ft.results.size) stack.size)
+      | .simple 0x1a => -- drop
+        if stack.isEmpty then return none
+        stack := stack.pop
         pc := pc + 1
-    | .brTable targets defTgt =>
-      let some (.i32 idx) := stack.back? | return none
-      stack := stack.pop
-      let d := if idx.toNat < targets.size then targets[idx.toNat]! else defTgt
-      let some (nextPc, nextStk, nextCs, isRet) := doBranch d stack ctrls | return none
-      if isRet then return some (curSt, nextStk)
-      pc := nextPc; stack := nextStk; ctrls := nextCs
-    | .simple 0x0f => -- return
-      if stack.size < ft.results.size then return none
-      return some (curSt, stack.extract (stack.size - ft.results.size) stack.size)
-    | .simple 0x1a => -- drop
-      if stack.isEmpty then return none
-      stack := stack.pop
-      pc := pc + 1
-    | .simple 0x1b | .selectT _ => -- select
-      if stack.size < 3 then return none
-      let some (.i32 cond) := stack.back? | return none
-      let v2 := stack[stack.size - 2]!
-      let v1 := stack[stack.size - 3]!
-      stack := stack.pop.pop.pop.push (if cond != 0 then v1 else v2)
-      pc := pc + 1
-    | .i32Const v => stack := stack.push (.i32 (Int32.ofInt v).toUInt32); pc := pc + 1
-    | .i64Const v => stack := stack.push (.i64 (Int64.ofInt v).toUInt64); pc := pc + 1
-    | .f32Const bits => stack := stack.push (.f32 bits); pc := pc + 1
-    | .f64Const bits => stack := stack.push (.f64 bits); pc := pc + 1
-    | .localGet idx =>
-      let some v := locals[idx]? | return none
-      stack := stack.push v; pc := pc + 1
-    | .localSet idx =>
-      let some v := stack.back? | return none
-      stack := stack.pop
-      if idx >= locals.size then return none
-      locals := locals.set! idx v; pc := pc + 1
-    | .localTee idx =>
-      let some v := stack.back? | return none
-      if idx >= locals.size then return none
-      locals := locals.set! idx v; pc := pc + 1
-    | .globalGet idx =>
-      let some v := curSt.globals[idx]? | return none
-      stack := stack.push v; pc := pc + 1
-    | .globalSet idx =>
-      let some v := stack.back? | return none
-      stack := stack.pop
-      if idx >= curSt.globals.size then return none
-      curSt := { curSt with globals := curSt.globals.set! idx v }; pc := pc + 1
-    | .call callee | .returnCall callee =>
-      let isTail := match ins with | .returnCall _ => true | _ => false
-      let some cft := m.getFunctionType? callee | return none
-      if stack.size < cft.params.size then return none
-      let startIdx := stack.size - cft.params.size
-      let cArgs := stack.extract startIdx stack.size
-      stack := stack.extract 0 startIdx
-      match evalPureFunc m callee cArgs curSt (depth + 1) with
-      | none => return none
-      | some (st', rets) =>
-        curSt := st'
-        if isTail then return some (curSt, rets)
-        stack := stack ++ rets
+      | .simple 0x1b | .selectT _ => -- select
+        if stack.size < 3 then return none
+        let some (.i32 cond) := stack.back? | return none
+        let v2 := stack[stack.size - 2]!
+        let v1 := stack[stack.size - 3]!
+        stack := stack.pop.pop.pop.push (if cond != 0 then v1 else v2)
         pc := pc + 1
-    | .callIndirect tidx _ | .returnCallIndirect tidx _ =>
-      let isTail := match ins with | .returnCallIndirect _ _ => true | _ => false
-      let some cft := m.types[tidx]? | return none
-      let some slotVal := stack.back? | return none
-      let slot := slotVal.toNatVal
-      stack := stack.pop
-      let some callee := curSt.table.get? slot | return none
-      let some actualFt := m.getFunctionType? callee | return none
-      if actualFt != cft || stack.size < cft.params.size then return none
-      let startIdx := stack.size - cft.params.size
-      let cArgs := stack.extract startIdx stack.size
-      stack := stack.extract 0 startIdx
-      match evalPureFunc m callee cArgs curSt (depth + 1) with
-      | none => return none
-      | some (st', rets) =>
-        curSt := st'
-        if isTail then return some (curSt, rets)
-        stack := stack ++ rets
+      | .i32Const v => stack := stack.push (.i32 (Int32.ofInt v).toUInt32); pc := pc + 1
+      | .i64Const v => stack := stack.push (.i64 (Int64.ofInt v).toUInt64); pc := pc + 1
+      | .f32Const bits => stack := stack.push (.f32 bits); pc := pc + 1
+      | .f64Const bits => stack := stack.push (.f64 bits); pc := pc + 1
+      | .refNull ht => stack := stack.push (.refNull ht); pc := pc + 1
+      | .refFunc fi => stack := stack.push (.refFunc fi); pc := pc + 1
+      | .localGet idx =>
+        let some v := locals[idx]? | return none
+        stack := stack.push v; pc := pc + 1
+      | .localSet idx =>
+        let some v := stack.back? | return none
+        stack := stack.pop
+        if idx >= locals.size then return none
+        locals := locals.set! idx v; pc := pc + 1
+      | .localTee idx =>
+        let some v := stack.back? | return none
+        if idx >= locals.size then return none
+        locals := locals.set! idx v; pc := pc + 1
+      | .globalGet idx =>
+        let some v := curSt.globals[idx]? | return none
+        stack := stack.push v; pc := pc + 1
+      | .globalSet idx =>
+        let some v := stack.back? | return none
+        stack := stack.pop
+        if idx >= curSt.globals.size then return none
+        curSt := {
+          curSt with
+          globals := curSt.globals.set! idx v
+          globModified := curSt.globModified.insert idx
+        }
         pc := pc + 1
-    | .memorySize _ =>
-      stack := stack.push (if curSt.memIs64 then .i64 curSt.memPages.toUInt64 else .i32 curSt.memPages.toUInt32); pc := pc + 1
-    | .memoryGrow _ =>
-      let some deltaVal := stack.back? | return none
-      stack := stack.pop
-      let oldPages := curSt.memPages
-      curSt := { curSt with memPages := oldPages + deltaVal.toNatVal }
-      stack := stack.push (if curSt.memIs64 then .i64 oldPages.toUInt64 else .i32 oldPages.toUInt32); pc := pc + 1
-    | .memoryCopy _ _ =>
-      if stack.size < 3 then return none
-      let some (.i32 len) := stack[stack.size - 1]? | return none
-      let some (.i32 src) := stack[stack.size - 2]? | return none
-      let some (.i32 dst) := stack[stack.size - 3]? | return none
-      stack := stack.pop.pop.pop
-      if len.toNat > 65536 then return none
-      let mut tmp : Array UInt8 := Array.mkEmpty len.toNat
-      for k in [:len.toNat] do tmp := tmp.push (readByteMem curSt (src.toNat + k))
-      let mut mw := curSt.memWrites
-      for k in [:len.toNat] do mw := mw.insert (dst.toNat + k) tmp[k]!
-      curSt := { curSt with memWrites := mw, steps := curSt.steps + len.toNat }
-      pc := pc + 1
-    | .memoryFill _ =>
-      if stack.size < 3 then return none
-      let some (.i32 len) := stack[stack.size - 1]? | return none
-      let some (.i32 val) := stack[stack.size - 2]? | return none
-      let some (.i32 dst) := stack[stack.size - 3]? | return none
-      stack := stack.pop.pop.pop
-      if len.toNat > 65536 then return none
-      let b := val.toUInt8
-      let mut mw := curSt.memWrites
-      for k in [:len.toNat] do mw := mw.insert (dst.toNat + k) b
-      curSt := { curSt with memWrites := mw, steps := curSt.steps + len.toNat }
-      pc := pc + 1
-    | .memOp op ma =>
-      match op with
-      | 0x28 => -- i32.load
-        let some (.i32 base) := stack.back? | return none
-        stack := stack.pop.push (.i32 (readU32Mem curSt (base.toNat + ma.offset))); pc := pc + 1
-      | 0x29 => -- i64.load
-        let some (.i32 base) := stack.back? | return none
-        stack := stack.pop.push (.i64 (readU64Mem curSt (base.toNat + ma.offset))); pc := pc + 1
-      | 0x2a => -- f32.load
-        let some (.i32 base) := stack.back? | return none
-        stack := stack.pop.push (.f32 (readU32Mem curSt (base.toNat + ma.offset))); pc := pc + 1
-      | 0x2b => -- f64.load
-        let some (.i32 base) := stack.back? | return none
-        stack := stack.pop.push (.f64 (readU64Mem curSt (base.toNat + ma.offset))); pc := pc + 1
-      | 0x2c => -- i32.load8_s
-        let some (.i32 base) := stack.back? | return none
-        let b := readByteMem curSt (base.toNat + ma.offset)
-        let s : UInt32 := if b >= 128 then b.toUInt32 ||| 0xffffff00 else b.toUInt32
-        stack := stack.pop.push (.i32 s); pc := pc + 1
-      | 0x2d => -- i32.load8_u
-        let some (.i32 base) := stack.back? | return none
-        stack := stack.pop.push (.i32 (readByteMem curSt (base.toNat + ma.offset)).toUInt32); pc := pc + 1
-      | 0x2e => -- i32.load16_s
-        let some (.i32 base) := stack.back? | return none
-        let v := readU16Mem curSt (base.toNat + ma.offset)
-        let s : UInt32 := if v >= 32768 then v ||| 0xffff0000 else v
-        stack := stack.pop.push (.i32 s); pc := pc + 1
-      | 0x2f => -- i32.load16_u
-        let some (.i32 base) := stack.back? | return none
-        stack := stack.pop.push (.i32 (readU16Mem curSt (base.toNat + ma.offset))); pc := pc + 1
-      | 0x30 => -- i64.load8_s
-        let some (.i32 base) := stack.back? | return none
-        let b := readByteMem curSt (base.toNat + ma.offset)
-        let s : UInt64 := if b >= 128 then b.toUInt64 ||| 0xffffffffffffff00 else b.toUInt64
-        stack := stack.pop.push (.i64 s); pc := pc + 1
-      | 0x31 => -- i64.load8_u
-        let some (.i32 base) := stack.back? | return none
-        stack := stack.pop.push (.i64 (readByteMem curSt (base.toNat + ma.offset)).toUInt64); pc := pc + 1
-      | 0x32 => -- i64.load16_s
-        let some (.i32 base) := stack.back? | return none
-        let v := (readU16Mem curSt (base.toNat + ma.offset)).toUInt64
-        let s : UInt64 := if v >= 32768 then v ||| 0xffffffffffff0000 else v
-        stack := stack.pop.push (.i64 s); pc := pc + 1
-      | 0x33 => -- i64.load16_u
-        let some (.i32 base) := stack.back? | return none
-        stack := stack.pop.push (.i64 (readU16Mem curSt (base.toNat + ma.offset)).toUInt64); pc := pc + 1
-      | 0x34 => -- i64.load32_s
-        let some (.i32 base) := stack.back? | return none
-        let v := readU32Mem curSt (base.toNat + ma.offset)
-        let s : UInt64 := if v >= 0x80000000 then v.toUInt64 ||| 0xffffffff00000000 else v.toUInt64
-        stack := stack.pop.push (.i64 s); pc := pc + 1
-      | 0x35 => -- i64.load32_u
-        let some (.i32 base) := stack.back? | return none
-        stack := stack.pop.push (.i64 (readU32Mem curSt (base.toNat + ma.offset)).toUInt64); pc := pc + 1
-      | 0x36 => -- i32.store
-        if stack.size < 2 then return none
-        let some (.i32 val) := stack.back? | return none
-        let some (.i32 base) := stack[stack.size - 2]? | return none
-        stack := stack.pop.pop; curSt := writeU32Mem curSt (base.toNat + ma.offset) val; pc := pc + 1
-      | 0x37 => -- i64.store
-        if stack.size < 2 then return none
-        let some (.i64 val) := stack.back? | return none
-        let some (.i32 base) := stack[stack.size - 2]? | return none
-        stack := stack.pop.pop; curSt := writeU64Mem curSt (base.toNat + ma.offset) val; pc := pc + 1
-      | 0x38 => -- f32.store
-        if stack.size < 2 then return none
-        let some (.f32 val) := stack.back? | return none
-        let some (.i32 base) := stack[stack.size - 2]? | return none
-        stack := stack.pop.pop; curSt := writeU32Mem curSt (base.toNat + ma.offset) val; pc := pc + 1
-      | 0x39 => -- f64.store
-        if stack.size < 2 then return none
-        let some (.f64 val) := stack.back? | return none
-        let some (.i32 base) := stack[stack.size - 2]? | return none
-        stack := stack.pop.pop; curSt := writeU64Mem curSt (base.toNat + ma.offset) val; pc := pc + 1
-      | 0x3a => -- i32.store8
-        if stack.size < 2 then return none
-        let some (.i32 val) := stack.back? | return none
-        let some (.i32 base) := stack[stack.size - 2]? | return none
-        stack := stack.pop.pop
-        curSt := { curSt with memWrites := curSt.memWrites.insert (base.toNat + ma.offset) val.toUInt8 }
+      | .call callee | .returnCall callee =>
+        let isTail := match ins with | .returnCall _ => true | _ => false
+        let some cft := m.getFunctionType? callee | return none
+        if stack.size < cft.params.size then return none
+        let startIdx := stack.size - cft.params.size
+        let cArgs := stack.extract startIdx stack.size
+        stack := stack.extract 0 startIdx
+        match evalPureFunc m callee cArgs curSt fuel' with
+        | none => return none
+        | some (st', rets) =>
+          curSt := st'
+          if isTail then return some (curSt, rets)
+          stack := stack ++ rets
+          pc := pc + 1
+      | .callIndirect tidx _ | .returnCallIndirect tidx _ =>
+        let isTail := match ins with | .returnCallIndirect _ _ => true | _ => false
+        let some cft := m.types[tidx]? | return none
+        let some slotVal := stack.back? | return none
+        let slot := slotVal.toNatVal
+        stack := stack.pop
+        let some callee := curSt.table.get? slot | return none
+        let some actualFt := m.getFunctionType? callee | return none
+        if actualFt != cft || stack.size < cft.params.size then return none
+        let startIdx := stack.size - cft.params.size
+        let cArgs := stack.extract startIdx stack.size
+        stack := stack.extract 0 startIdx
+        match evalPureFunc m callee cArgs curSt fuel' with
+        | none => return none
+        | some (st', rets) =>
+          curSt := st'
+          if isTail then return some (curSt, rets)
+          stack := stack ++ rets
+          pc := pc + 1
+      | .memorySize _ =>
+        stack := stack.push (if curSt.memIs64 then .i64 curSt.memPages.toUInt64 else .i32 curSt.memPages.toUInt32); pc := pc + 1
+      | .memoryGrow _ =>
+        let some deltaVal := stack.back? | return none
+        stack := stack.pop
+        let oldPages := curSt.memPages
+        curSt := { curSt with memPages := oldPages + deltaVal.toNatVal }
+        stack := stack.push (if curSt.memIs64 then .i64 oldPages.toUInt64 else .i32 oldPages.toUInt32); pc := pc + 1
+      | .memoryCopy _ _ =>
+        if stack.size < 3 then return none
+        let some (.i32 len) := stack[stack.size - 1]? | return none
+        let some (.i32 src) := stack[stack.size - 2]? | return none
+        let some (.i32 dst) := stack[stack.size - 3]? | return none
+        stack := stack.pop.pop.pop
+        if len.toNat > 65536 then return none
+        let mut tmp : Array UInt8 := Array.mkEmpty len.toNat
+        for k in [:len.toNat] do tmp := tmp.push (readByteMem curSt (src.toNat + k))
+        let mut mw := curSt.memWrites
+        for k in [:len.toNat] do mw := mw.insert (dst.toNat + k) tmp[k]!
+        curSt := { curSt with memWrites := mw, steps := curSt.steps + len.toNat }
         pc := pc + 1
-      | 0x3b => -- i32.store16
-        if stack.size < 2 then return none
-        let some (.i32 val) := stack.back? | return none
-        let some (.i32 base) := stack[stack.size - 2]? | return none
-        stack := stack.pop.pop; curSt := writeU16Mem curSt (base.toNat + ma.offset) val; pc := pc + 1
-      | 0x3c => -- i64.store8
-        if stack.size < 2 then return none
-        let some (.i64 val) := stack.back? | return none
-        let some (.i32 base) := stack[stack.size - 2]? | return none
-        stack := stack.pop.pop
-        curSt := { curSt with memWrites := curSt.memWrites.insert (base.toNat + ma.offset) val.toUInt8 }
+      | .memoryFill _ =>
+        if stack.size < 3 then return none
+        let some (.i32 len) := stack[stack.size - 1]? | return none
+        let some (.i32 val) := stack[stack.size - 2]? | return none
+        let some (.i32 dst) := stack[stack.size - 3]? | return none
+        stack := stack.pop.pop.pop
+        if len.toNat > 65536 then return none
+        let b := val.toUInt8
+        let mut mw := curSt.memWrites
+        for k in [:len.toNat] do mw := mw.insert (dst.toNat + k) b
+        curSt := { curSt with memWrites := mw, steps := curSt.steps + len.toNat }
         pc := pc + 1
-      | 0x3d => -- i64.store16
-        if stack.size < 2 then return none
-        let some (.i64 val) := stack.back? | return none
-        let some (.i32 base) := stack[stack.size - 2]? | return none
-        stack := stack.pop.pop; curSt := writeU16Mem curSt (base.toNat + ma.offset) val.toUInt32; pc := pc + 1
-      | 0x3e => -- i64.store32
-        if stack.size < 2 then return none
-        let some (.i64 val) := stack.back? | return none
-        let some (.i32 base) := stack[stack.size - 2]? | return none
-        stack := stack.pop.pop; curSt := writeU32Mem curSt (base.toNat + ma.offset) val.toUInt32; pc := pc + 1
+      | .memOp op ma =>
+        match op with
+        | 0x28 => -- i32.load
+          let some (.i32 base) := stack.back? | return none
+          stack := stack.pop.push (.i32 (readU32Mem curSt (base.toNat + ma.offset))); pc := pc + 1
+        | 0x29 => -- i64.load
+          let some (.i32 base) := stack.back? | return none
+          stack := stack.pop.push (.i64 (readU64Mem curSt (base.toNat + ma.offset))); pc := pc + 1
+        | 0x2a => -- f32.load
+          let some (.i32 base) := stack.back? | return none
+          stack := stack.pop.push (.f32 (readU32Mem curSt (base.toNat + ma.offset))); pc := pc + 1
+        | 0x2b => -- f64.load
+          let some (.i32 base) := stack.back? | return none
+          stack := stack.pop.push (.f64 (readU64Mem curSt (base.toNat + ma.offset))); pc := pc + 1
+        | 0x2c => -- i32.load8_s
+          let some (.i32 base) := stack.back? | return none
+          let b := readByteMem curSt (base.toNat + ma.offset)
+          let s : UInt32 := if b >= 128 then b.toUInt32 ||| 0xffffff00 else b.toUInt32
+          stack := stack.pop.push (.i32 s); pc := pc + 1
+        | 0x2d => -- i32.load8_u
+          let some (.i32 base) := stack.back? | return none
+          stack := stack.pop.push (.i32 (readByteMem curSt (base.toNat + ma.offset)).toUInt32); pc := pc + 1
+        | 0x2e => -- i32.load16_s
+          let some (.i32 base) := stack.back? | return none
+          let v := readU16Mem curSt (base.toNat + ma.offset)
+          let s : UInt32 := if v >= 32768 then v ||| 0xffff0000 else v
+          stack := stack.pop.push (.i32 s); pc := pc + 1
+        | 0x2f => -- i32.load16_u
+          let some (.i32 base) := stack.back? | return none
+          stack := stack.pop.push (.i32 (readU16Mem curSt (base.toNat + ma.offset))); pc := pc + 1
+        | 0x30 => -- i64.load8_s
+          let some (.i32 base) := stack.back? | return none
+          let b := readByteMem curSt (base.toNat + ma.offset)
+          let s : UInt64 := if b >= 128 then b.toUInt64 ||| 0xffffffffffffff00 else b.toUInt64
+          stack := stack.pop.push (.i64 s); pc := pc + 1
+        | 0x31 => -- i64.load8_u
+          let some (.i32 base) := stack.back? | return none
+          stack := stack.pop.push (.i64 (readByteMem curSt (base.toNat + ma.offset)).toUInt64); pc := pc + 1
+        | 0x32 => -- i64.load16_s
+          let some (.i32 base) := stack.back? | return none
+          let v := (readU16Mem curSt (base.toNat + ma.offset)).toUInt64
+          let s : UInt64 := if v >= 32768 then v ||| 0xffffffffffff0000 else v
+          stack := stack.pop.push (.i64 s); pc := pc + 1
+        | 0x33 => -- i64.load16_u
+          let some (.i32 base) := stack.back? | return none
+          stack := stack.pop.push (.i64 (readU16Mem curSt (base.toNat + ma.offset)).toUInt64); pc := pc + 1
+        | 0x34 => -- i64.load32_s
+          let some (.i32 base) := stack.back? | return none
+          let v := readU32Mem curSt (base.toNat + ma.offset)
+          let s : UInt64 := if v >= 0x80000000 then v.toUInt64 ||| 0xffffffff00000000 else v.toUInt64
+          stack := stack.pop.push (.i64 s); pc := pc + 1
+        | 0x35 => -- i64.load32_u
+          let some (.i32 base) := stack.back? | return none
+          stack := stack.pop.push (.i64 (readU32Mem curSt (base.toNat + ma.offset)).toUInt64); pc := pc + 1
+        | 0x36 => -- i32.store
+          if stack.size < 2 then return none
+          let some (.i32 val) := stack.back? | return none
+          let some (.i32 base) := stack[stack.size - 2]? | return none
+          stack := stack.pop.pop; curSt := writeU32Mem curSt (base.toNat + ma.offset) val; pc := pc + 1
+        | 0x37 => -- i64.store
+          if stack.size < 2 then return none
+          let some (.i64 val) := stack.back? | return none
+          let some (.i32 base) := stack[stack.size - 2]? | return none
+          stack := stack.pop.pop; curSt := writeU64Mem curSt (base.toNat + ma.offset) val; pc := pc + 1
+        | 0x38 => -- f32.store
+          if stack.size < 2 then return none
+          let some (.f32 val) := stack.back? | return none
+          let some (.i32 base) := stack[stack.size - 2]? | return none
+          stack := stack.pop.pop; curSt := writeU32Mem curSt (base.toNat + ma.offset) val; pc := pc + 1
+        | 0x39 => -- f64.store
+          if stack.size < 2 then return none
+          let some (.f64 val) := stack.back? | return none
+          let some (.i32 base) := stack[stack.size - 2]? | return none
+          stack := stack.pop.pop; curSt := writeU64Mem curSt (base.toNat + ma.offset) val; pc := pc + 1
+        | 0x3a => -- i32.store8
+          if stack.size < 2 then return none
+          let some (.i32 val) := stack.back? | return none
+          let some (.i32 base) := stack[stack.size - 2]? | return none
+          stack := stack.pop.pop
+          curSt := { curSt with memWrites := curSt.memWrites.insert (base.toNat + ma.offset) val.toUInt8 }
+          pc := pc + 1
+        | 0x3b => -- i32.store16
+          if stack.size < 2 then return none
+          let some (.i32 val) := stack.back? | return none
+          let some (.i32 base) := stack[stack.size - 2]? | return none
+          stack := stack.pop.pop; curSt := writeU16Mem curSt (base.toNat + ma.offset) val; pc := pc + 1
+        | 0x3c => -- i64.store8
+          if stack.size < 2 then return none
+          let some (.i64 val) := stack.back? | return none
+          let some (.i32 base) := stack[stack.size - 2]? | return none
+          stack := stack.pop.pop
+          curSt := { curSt with memWrites := curSt.memWrites.insert (base.toNat + ma.offset) val.toUInt8 }
+          pc := pc + 1
+        | 0x3d => -- i64.store16
+          if stack.size < 2 then return none
+          let some (.i64 val) := stack.back? | return none
+          let some (.i32 base) := stack[stack.size - 2]? | return none
+          stack := stack.pop.pop; curSt := writeU16Mem curSt (base.toNat + ma.offset) val.toUInt32; pc := pc + 1
+        | 0x3e => -- i64.store32
+          if stack.size < 2 then return none
+          let some (.i64 val) := stack.back? | return none
+          let some (.i32 base) := stack[stack.size - 2]? | return none
+          stack := stack.pop.pop; curSt := writeU32Mem curSt (base.toNat + ma.offset) val.toUInt32; pc := pc + 1
+        | _ => return none
+      | .simple op =>
+        -- i32 unary & comparisons
+        if op == 0x45 then -- i32.eqz
+          let some (.i32 a) := stack.back? | return none
+          stack := stack.pop.push (.i32 (if a == 0 then 1 else 0)); pc := pc + 1
+        else if op >= 0x46 && op <= 0x4f then
+          if stack.size < 2 then return none
+          let some (.i32 b) := stack.back? | return none
+          let some (.i32 a) := stack[stack.size - 2]? | return none
+          let r : Bool := match op with
+            | 0x46 => a == b | 0x47 => a != b
+            | 0x48 => a.toInt32 < b.toInt32 | 0x49 => a < b
+            | 0x4a => a.toInt32 > b.toInt32 | 0x4b => a > b
+            | 0x4c => a.toInt32 <= b.toInt32 | 0x4d => a <= b
+            | 0x4e => a.toInt32 >= b.toInt32 | _ => a >= b
+          stack := stack.pop.pop.push (.i32 (if r then 1 else 0)); pc := pc + 1
+        else if op == 0x50 then -- i64.eqz
+          let some (.i64 a) := stack.back? | return none
+          stack := stack.pop.push (.i32 (if a == 0 then 1 else 0)); pc := pc + 1
+        else if op >= 0x51 && op <= 0x5a then
+          if stack.size < 2 then return none
+          let some (.i64 b) := stack.back? | return none
+          let some (.i64 a) := stack[stack.size - 2]? | return none
+          let r : Bool := match op with
+            | 0x51 => a == b | 0x52 => a != b
+            | 0x53 => a.toInt64 < b.toInt64 | 0x54 => a < b
+            | 0x55 => a.toInt64 > b.toInt64 | 0x56 => a > b
+            | 0x57 => a.toInt64 <= b.toInt64 | 0x58 => a <= b
+            | 0x59 => a.toInt64 >= b.toInt64 | _ => a >= b
+          stack := stack.pop.pop.push (.i32 (if r then 1 else 0)); pc := pc + 1
+        else if op == 0x67 then
+          let some (.i32 a) := stack.back? | return none
+          stack := stack.pop.push (.i32 (clz32 a)); pc := pc + 1
+        else if op == 0x68 then
+          let some (.i32 a) := stack.back? | return none
+          stack := stack.pop.push (.i32 (ctz32 a)); pc := pc + 1
+        else if op == 0x69 then
+          let some (.i32 a) := stack.back? | return none
+          stack := stack.pop.push (.i32 (popcnt32 a)); pc := pc + 1
+        else if op >= 0x6a && op <= 0x78 then
+          if stack.size < 2 then return none
+          let some (.i32 b) := stack.back? | return none
+          let some (.i32 a) := stack[stack.size - 2]? | return none
+          let sh := b &&& 31
+          let resOpt : Option UInt32 := match op with
+            | 0x6a => some (a + b)
+            | 0x6b => some (a - b)
+            | 0x6c => some (a * b)
+            | 0x6d => if b == 0 || (a == 0x80000000 && b == 0xffffffff) then none else some (a.toInt32 / b.toInt32).toUInt32
+            | 0x6e => if b == 0 then none else some (a / b)
+            | 0x6f => if b == 0 then none else some (a.toInt32 % b.toInt32).toUInt32
+            | 0x70 => if b == 0 then none else some (a % b)
+            | 0x71 => some (a &&& b)
+            | 0x72 => some (a ||| b)
+            | 0x73 => some (a ^^^ b)
+            | 0x74 => some (a <<< sh)
+            | 0x75 => some (a.toInt32 >>> sh.toInt32).toUInt32
+            | 0x76 => some (a >>> sh)
+            | 0x77 => some (if sh == 0 then a else (a <<< sh) ||| (a >>> (32 - sh)))
+            | 0x78 => some (if sh == 0 then a else (a >>> sh) ||| (a <<< (32 - sh)))
+            | _ => none
+          let some res := resOpt | return none
+          stack := stack.pop.pop.push (.i32 res); pc := pc + 1
+        else if op == 0x79 then
+          let some (.i64 a) := stack.back? | return none
+          stack := stack.pop.push (.i64 (clz64 a)); pc := pc + 1
+        else if op == 0x7a then
+          let some (.i64 a) := stack.back? | return none
+          stack := stack.pop.push (.i64 (ctz64 a)); pc := pc + 1
+        else if op == 0x7b then
+          let some (.i64 a) := stack.back? | return none
+          stack := stack.pop.push (.i64 (popcnt64 a)); pc := pc + 1
+        else if op >= 0x7c && op <= 0x8a then
+          if stack.size < 2 then return none
+          let some (.i64 b) := stack.back? | return none
+          let some (.i64 a) := stack[stack.size - 2]? | return none
+          let sh := b &&& 63
+          let resOpt : Option UInt64 := match op with
+            | 0x7c => some (a + b)
+            | 0x7d => some (a - b)
+            | 0x7e => some (a * b)
+            | 0x7f => if b == 0 || (a == 0x8000000000000000 && b == 0xffffffffffffffff) then none else some (a.toInt64 / b.toInt64).toUInt64
+            | 0x80 => if b == 0 then none else some (a / b)
+            | 0x81 => if b == 0 then none else some (a.toInt64 % b.toInt64).toUInt64
+            | 0x82 => if b == 0 then none else some (a % b)
+            | 0x83 => some (a &&& b)
+            | 0x84 => some (a ||| b)
+            | 0x85 => some (a ^^^ b)
+            | 0x86 => some (a <<< sh)
+            | 0x87 => some (a.toInt64 >>> sh.toInt64).toUInt64
+            | 0x88 => some (a >>> sh)
+            | 0x89 => some (if sh == 0 then a else (a <<< sh) ||| (a >>> (64 - sh)))
+            | 0x8a => some (if sh == 0 then a else (a >>> sh) ||| (a <<< (64 - sh)))
+            | _ => none
+          let some res := resOpt | return none
+          stack := stack.pop.pop.push (.i64 res); pc := pc + 1
+        else if op == 0xa7 then -- i32.wrap_i64
+          let some (.i64 a) := stack.back? | return none
+          stack := stack.pop.push (.i32 a.toUInt32); pc := pc + 1
+        else if op == 0xac then -- i64.extend_i32_s
+          let some (.i32 a) := stack.back? | return none
+          let s : UInt64 := if a >= 0x80000000 then a.toUInt64 ||| 0xffffffff00000000 else a.toUInt64
+          stack := stack.pop.push (.i64 s); pc := pc + 1
+        else if op == 0xad then -- i64.extend_i32_u
+          let some (.i32 a) := stack.back? | return none
+          stack := stack.pop.push (.i64 a.toUInt64); pc := pc + 1
+        else if op == 0xbc then -- i32.reinterpret_f32
+          let some (.f32 b) := stack.back? | return none
+          stack := stack.pop.push (.i32 b); pc := pc + 1
+        else if op == 0xbd then -- i64.reinterpret_f64
+          let some (.f64 b) := stack.back? | return none
+          stack := stack.pop.push (.i64 b); pc := pc + 1
+        else if op == 0xbe then -- f32.reinterpret_i32
+          let some (.i32 b) := stack.back? | return none
+          stack := stack.pop.push (.f32 b); pc := pc + 1
+        else if op == 0xbf then -- f64.reinterpret_i64
+          let some (.i64 b) := stack.back? | return none
+          stack := stack.pop.push (.f64 b); pc := pc + 1
+        else if op == 0xc0 then -- i32.extend8_s
+          let some (.i32 a) := stack.back? | return none
+          let b := a &&& 0xff
+          stack := stack.pop.push (.i32 (if b >= 128 then b ||| 0xffffff00 else b)); pc := pc + 1
+        else if op == 0xc1 then -- i32.extend16_s
+          let some (.i32 a) := stack.back? | return none
+          let b := a &&& 0xffff
+          stack := stack.pop.push (.i32 (if b >= 32768 then b ||| 0xffff0000 else b)); pc := pc + 1
+        else if op == 0xc2 then -- i64.extend8_s
+          let some (.i64 a) := stack.back? | return none
+          let b := a &&& 0xff
+          stack := stack.pop.push (.i64 (if b >= 128 then b ||| 0xffffffffffffff00 else b)); pc := pc + 1
+        else if op == 0xc3 then -- i64.extend16_s
+          let some (.i64 a) := stack.back? | return none
+          let b := a &&& 0xffff
+          stack := stack.pop.push (.i64 (if b >= 32768 then b ||| 0xffffffffffff0000 else b)); pc := pc + 1
+        else if op == 0xc4 then -- i64.extend32_s
+          let some (.i64 a) := stack.back? | return none
+          let b := a &&& 0xffffffff
+          stack := stack.pop.push (.i64 (if b >= 0x80000000 then b ||| 0xffffffff00000000 else b)); pc := pc + 1
+        else
+          return none
       | _ => return none
-    | .simple op =>
-      -- i32 unary & comparisons
-      if op == 0x45 then -- i32.eqz
-        let some (.i32 a) := stack.back? | return none
-        stack := stack.pop.push (.i32 (if a == 0 then 1 else 0)); pc := pc + 1
-      else if op >= 0x46 && op <= 0x4f then
-        if stack.size < 2 then return none
-        let some (.i32 b) := stack.back? | return none
-        let some (.i32 a) := stack[stack.size - 2]? | return none
-        let r : Bool := match op with
-          | 0x46 => a == b | 0x47 => a != b
-          | 0x48 => a.toInt32 < b.toInt32 | 0x49 => a < b
-          | 0x4a => a.toInt32 > b.toInt32 | 0x4b => a > b
-          | 0x4c => a.toInt32 <= b.toInt32 | 0x4d => a <= b
-          | 0x4e => a.toInt32 >= b.toInt32 | _ => a >= b
-        stack := stack.pop.pop.push (.i32 (if r then 1 else 0)); pc := pc + 1
-      else if op == 0x50 then -- i64.eqz
-        let some (.i64 a) := stack.back? | return none
-        stack := stack.pop.push (.i32 (if a == 0 then 1 else 0)); pc := pc + 1
-      else if op >= 0x51 && op <= 0x5a then
-        if stack.size < 2 then return none
-        let some (.i64 b) := stack.back? | return none
-        let some (.i64 a) := stack[stack.size - 2]? | return none
-        let r : Bool := match op with
-          | 0x51 => a == b | 0x52 => a != b
-          | 0x53 => a.toInt64 < b.toInt64 | 0x54 => a < b
-          | 0x55 => a.toInt64 > b.toInt64 | 0x56 => a > b
-          | 0x57 => a.toInt64 <= b.toInt64 | 0x58 => a <= b
-          | 0x59 => a.toInt64 >= b.toInt64 | _ => a >= b
-        stack := stack.pop.pop.push (.i32 (if r then 1 else 0)); pc := pc + 1
-      else if op == 0x67 then
-        let some (.i32 a) := stack.back? | return none
-        stack := stack.pop.push (.i32 (clz32 a)); pc := pc + 1
-      else if op == 0x68 then
-        let some (.i32 a) := stack.back? | return none
-        stack := stack.pop.push (.i32 (ctz32 a)); pc := pc + 1
-      else if op == 0x69 then
-        let some (.i32 a) := stack.back? | return none
-        stack := stack.pop.push (.i32 (popcnt32 a)); pc := pc + 1
-      else if op >= 0x6a && op <= 0x78 then
-        if stack.size < 2 then return none
-        let some (.i32 b) := stack.back? | return none
-        let some (.i32 a) := stack[stack.size - 2]? | return none
-        let sh := b &&& 31
-        let resOpt : Option UInt32 := match op with
-          | 0x6a => some (a + b)
-          | 0x6b => some (a - b)
-          | 0x6c => some (a * b)
-          | 0x6d => if b == 0 || (a == 0x80000000 && b == 0xffffffff) then none else some (a.toInt32 / b.toInt32).toUInt32
-          | 0x6e => if b == 0 then none else some (a / b)
-          | 0x6f => if b == 0 then none else some (a.toInt32 % b.toInt32).toUInt32
-          | 0x70 => if b == 0 then none else some (a % b)
-          | 0x71 => some (a &&& b)
-          | 0x72 => some (a ||| b)
-          | 0x73 => some (a ^^^ b)
-          | 0x74 => some (a <<< sh)
-          | 0x75 => some (a.toInt32 >>> sh.toInt32).toUInt32
-          | 0x76 => some (a >>> sh)
-          | 0x77 => some (if sh == 0 then a else (a <<< sh) ||| (a >>> (32 - sh)))
-          | 0x78 => some (if sh == 0 then a else (a >>> sh) ||| (a <<< (32 - sh)))
-          | _ => none
-        let some res := resOpt | return none
-        stack := stack.pop.pop.push (.i32 res); pc := pc + 1
-      else if op == 0x79 then
-        let some (.i64 a) := stack.back? | return none
-        stack := stack.pop.push (.i64 (clz64 a)); pc := pc + 1
-      else if op == 0x7a then
-        let some (.i64 a) := stack.back? | return none
-        stack := stack.pop.push (.i64 (ctz64 a)); pc := pc + 1
-      else if op == 0x7b then
-        let some (.i64 a) := stack.back? | return none
-        stack := stack.pop.push (.i64 (popcnt64 a)); pc := pc + 1
-      else if op >= 0x7c && op <= 0x8a then
-        if stack.size < 2 then return none
-        let some (.i64 b) := stack.back? | return none
-        let some (.i64 a) := stack[stack.size - 2]? | return none
-        let sh := b &&& 63
-        let resOpt : Option UInt64 := match op with
-          | 0x7c => some (a + b)
-          | 0x7d => some (a - b)
-          | 0x7e => some (a * b)
-          | 0x7f => if b == 0 || (a == 0x8000000000000000 && b == 0xffffffffffffffff) then none else some (a.toInt64 / b.toInt64).toUInt64
-          | 0x80 => if b == 0 then none else some (a / b)
-          | 0x81 => if b == 0 then none else some (a.toInt64 % b.toInt64).toUInt64
-          | 0x82 => if b == 0 then none else some (a % b)
-          | 0x83 => some (a &&& b)
-          | 0x84 => some (a ||| b)
-          | 0x85 => some (a ^^^ b)
-          | 0x86 => some (a <<< sh)
-          | 0x87 => some (a.toInt64 >>> sh.toInt64).toUInt64
-          | 0x88 => some (a >>> sh)
-          | 0x89 => some (if sh == 0 then a else (a <<< sh) ||| (a >>> (64 - sh)))
-          | 0x8a => some (if sh == 0 then a else (a >>> sh) ||| (a <<< (64 - sh)))
-          | _ => none
-        let some res := resOpt | return none
-        stack := stack.pop.pop.push (.i64 res); pc := pc + 1
-      else if op == 0xa7 then -- i32.wrap_i64
-        let some (.i64 a) := stack.back? | return none
-        stack := stack.pop.push (.i32 a.toUInt32); pc := pc + 1
-      else if op == 0xac then -- i64.extend_i32_s
-        let some (.i32 a) := stack.back? | return none
-        let s : UInt64 := if a >= 0x80000000 then a.toUInt64 ||| 0xffffffff00000000 else a.toUInt64
-        stack := stack.pop.push (.i64 s); pc := pc + 1
-      else if op == 0xad then -- i64.extend_i32_u
-        let some (.i32 a) := stack.back? | return none
-        stack := stack.pop.push (.i64 a.toUInt64); pc := pc + 1
-      else if op == 0xbc then -- i32.reinterpret_f32
-        let some (.f32 b) := stack.back? | return none
-        stack := stack.pop.push (.i32 b); pc := pc + 1
-      else if op == 0xbd then -- i64.reinterpret_f64
-        let some (.f64 b) := stack.back? | return none
-        stack := stack.pop.push (.i64 b); pc := pc + 1
-      else if op == 0xbe then -- f32.reinterpret_i32
-        let some (.i32 b) := stack.back? | return none
-        stack := stack.pop.push (.f32 b); pc := pc + 1
-      else if op == 0xbf then -- f64.reinterpret_i64
-        let some (.i64 b) := stack.back? | return none
-        stack := stack.pop.push (.f64 b); pc := pc + 1
-      else if op == 0xc0 then -- i32.extend8_s
-        let some (.i32 a) := stack.back? | return none
-        let b := a &&& 0xff
-        stack := stack.pop.push (.i32 (if b >= 128 then b ||| 0xffffff00 else b)); pc := pc + 1
-      else if op == 0xc1 then -- i32.extend16_s
-        let some (.i32 a) := stack.back? | return none
-        let b := a &&& 0xffff
-        stack := stack.pop.push (.i32 (if b >= 32768 then b ||| 0xffff0000 else b)); pc := pc + 1
-      else if op == 0xc2 then -- i64.extend8_s
-        let some (.i64 a) := stack.back? | return none
-        let b := a &&& 0xff
-        stack := stack.pop.push (.i64 (if b >= 128 then b ||| 0xffffffffffffff00 else b)); pc := pc + 1
-      else if op == 0xc3 then -- i64.extend16_s
-        let some (.i64 a) := stack.back? | return none
-        let b := a &&& 0xffff
-        stack := stack.pop.push (.i64 (if b >= 32768 then b ||| 0xffffffffffff0000 else b)); pc := pc + 1
-      else if op == 0xc4 then -- i64.extend32_s
-        let some (.i64 a) := stack.back? | return none
-        let b := a &&& 0xffffffff
-        stack := stack.pop.push (.i64 (if b >= 0x80000000 then b ||| 0xffffffff00000000 else b)); pc := pc + 1
-      else
-        return none
-    | _ => return none
 
-  return some (curSt, if ft.results.isEmpty then #[] else stack.extract (stack.size - min stack.size ft.results.size) stack.size)
+    return some (curSt, if ft.results.isEmpty then #[] else stack.extract (stack.size - min stack.size ft.results.size) stack.size)
 
 /-- Result of pure Lean `evalCtors` (`wasm-ctor-eval` replacement). -/
 structure CtorEvalResult where
@@ -913,31 +958,59 @@ structure CtorEvalResult where
 Pure Lean replacement for `wasm-ctor-eval`.
 Attempts to evaluate each requested constructor export at compile time; if evaluation
 succeeds cleanly without external side effects, bakes memory writes into active data
-segments, updates defined global initializers, and empties the evaluated constructor body!
+segments, updates defined global initializers bit-exact via `Wasm.Spec.WasmVal.toConstInstrs`,
+persists `memory.grow` initial page increases (`#27`), and empties the evaluated constructor body!
 -/
 def evalCtors (m : WasmModule) (ctorNames : Array String) : CtorEvalResult := Id.run do
-  -- Bail out if memory is 64-bit
+  -- Bail out if memory is 64-bit or module has a `start` function that runs before ctors (`#27`)
+  if m.start.isSome then return { wasmModule := m, succeededCtors := #[] }
   let isMem64 := (m.memories[0]?.map (·.is64) |>.getD false) ||
     (m.imports.any fun imp => match imp.desc with | .memory l => l.is64 | _ => false)
   if isMem64 then return { wasmModule := m, succeededCtors := #[] }
 
-  -- Populate initial memory map from active data segments
+  -- Populate initial memory map from active data segments on memory 0
   let mut baseMem : Std.HashMap Nat UInt8 := {}
   for seg in m.datas do
-    if let some offExpr := seg.offsetExpr then
-      if let some base := evalConstExpr offExpr then
-        let start := if base < 0 then 0 else base.toNat
-        for i in [:seg.data.size] do
-          baseMem := baseMem.insert (start + i) seg.data[i]!
+    if !seg.isPassive && seg.memIdx == 0 then
+      if let some offExpr := seg.offsetExpr then
+        match evalConstExpr offExpr with
+        | some base =>
+          let start := if base < 0 then 0 else base.toNat
+          for i in [:seg.data.size] do
+            baseMem := baseMem.insert (start + i) seg.data[i]!
+        | none =>
+          -- Dynamic/imported data segment offset: bail out safely (`#27`)
+          return { wasmModule := m, succeededCtors := #[] }
 
-  -- Populate function table from active element segments (for `call_indirect`)
+  -- Populate function table 0 from ALL active table-0 element segments (for `call_indirect`, `#29`)
   let mut tblMap : Std.HashMap Nat Nat := {}
   for el in m.elements do
-    if let .activeFuncs offExpr fidxs := el then
+    match el with
+    | .activeFuncs offExpr fidxs =>
       if let some base := evalConstExpr offExpr then
         let start := if base < 0 then 0 else base.toNat
         for i in [:fidxs.size] do
           tblMap := tblMap.insert (start + i) fidxs[i]!
+    | .activeTableFuncs tidx offExpr _ fidxs =>
+      if tidx == 0 then
+        if let some base := evalConstExpr offExpr then
+          let start := if base < 0 then 0 else base.toNat
+          for i in [:fidxs.size] do
+            tblMap := tblMap.insert (start + i) fidxs[i]!
+    | .activeExprs offExpr exprs =>
+      if let some base := evalConstExpr offExpr then
+        let start := if base < 0 then 0 else base.toNat
+        for i in [:exprs.size] do
+          if let some (.refFunc fi) := Spec.evalConstExpr #[] exprs[i]! then
+            tblMap := tblMap.insert (start + i) fi
+    | .activeTableExprs tidx offExpr _ exprs =>
+      if tidx == 0 then
+        if let some base := evalConstExpr offExpr then
+          let start := if base < 0 then 0 else base.toNat
+          for i in [:exprs.size] do
+            if let some (.refFunc fi) := Spec.evalConstExpr #[] exprs[i]! then
+              tblMap := tblMap.insert (start + i) fi
+    | _ => pure ()
 
   let memPages := match m.memories[0]? with
     | some l => l.initial
@@ -946,22 +1019,28 @@ def evalCtors (m : WasmModule) (ctorNames : Array String) : CtorEvalResult := Id
       | some p => p
       | none => 256
 
-  -- Populate initial globals array
+  -- Populate initial globals bit-exact using `Wasm.Spec.evalConstExpr` (`#27`)
+  let mut specGlobs : Array Spec.WasmVal := #[]
   let mut initGlobs : Array EvalVal := #[]
   for imp in m.imports do
     match imp.desc with
-    | .global vt _ => initGlobs := initGlobs.push (EvalVal.default vt)
+    | .global vt _ =>
+      let dv := EvalVal.default vt
+      initGlobs := initGlobs.push dv
+      specGlobs := specGlobs.push dv.toWasmVal
     | _ => pure ()
   for g in m.globals do
-    let v : EvalVal := match evalConstExpr g.init with
-      | some iv =>
-        match g.valType with
-        | .i64 => .i64 (Int64.ofInt iv).toUInt64
-        | _ => .i32 (Int32.ofInt iv).toUInt32
+    let v : EvalVal := match Spec.evalConstExpr specGlobs g.init with
+      | some wv => (EvalVal.ofWasmVal wv).getD (EvalVal.default g.valType)
       | none => EvalVal.default g.valType
     initGlobs := initGlobs.push v
+    specGlobs := specGlobs.push v.toWasmVal
 
-  let mut curSt : EvalState := { baseMem := baseMem, memPages := memPages, globals := initGlobs, table := tblMap }
+  let mem0Is64 : Bool :=
+    match m.imports.findSome? (fun imp => match imp.desc with | .memory l => some l.is64 | _ => none) with
+    | some b => b
+    | none => (m.memories[0]?.map (·.is64)).getD false
+  let mut curSt : EvalState := { baseMem := baseMem, memPages := memPages, memIs64 := mem0Is64, globals := initGlobs, table := tblMap }
   let mut mod := m
   let mut succeeded : Array String := #[]
   let nImpFuncs := m.numImportedFuncs
@@ -975,6 +1054,19 @@ def evalCtors (m : WasmModule) (ctorNames : Array String) : CtorEvalResult := Id
     match evalPureFunc mod exp.index #[] curSt with
     | none => break -- stop on first impure ctor (preserving order!)
     | some (st', _) =>
+      -- Reject imported-global mutations (cannot be baked into defined global initializers, `#27`)
+      let mutatedImportGlob := st'.globModified.toList.any (· < nImpGlobs)
+      if mutatedImportGlob then break
+      -- Reject memory.grow if memory 0 is imported or exceeds its declared maximum (`#27`)
+      if st'.memPages > memPages then
+        if mod.numImportedMemories > 0 then break
+        match mod.memories[0]? with
+        | some lim =>
+          let maxCap := if lim.is64 then 0x100000000 else 65536
+          if st'.memPages > maxCap then break
+          if let some mx := lim.maximum then
+            if st'.memPages > mx then break
+        | none => break
       curSt := st'
       succeeded := succeeded.push ctorName
       let ci := exp.index - nImpFuncs
@@ -983,20 +1075,25 @@ def evalCtors (m : WasmModule) (ctorNames : Array String) : CtorEvalResult := Id
   if succeeded.isEmpty then
     return { wasmModule := m, succeededCtors := #[] }
 
-  -- Bake updated defined global initializers
+  -- Bake updated defined global initializers bit-exact via `Spec.WasmVal.toConstInstrs` (`#27`).
+  -- Unmodified defined globals preserve their original `init` verbatim!
   let mut newGlobals := mod.globals
   for gi in [:newGlobals.size] do
-    let g := newGlobals[gi]!
-    if let some gv := curSt.globals[nImpGlobs + gi]? then
-      let newInit : Option (Array Instr) := match gv with
-        | .i32 v => some #[.i32Const v.toInt32.toInt, .simple 0x0b]
-        | .i64 v => some #[.i64Const v.toInt64.toInt, .simple 0x0b]
-        | .f32 b => some #[.f32Const b, .simple 0x0b]
-        | .f64 b => some #[.f64Const b, .simple 0x0b]
-      if let some ni := newInit then
-        newGlobals := newGlobals.set! gi { g with init := ni }
+    let gIdx := nImpGlobs + gi
+    if curSt.globModified.contains gIdx then
+      if let some g := newGlobals[gi]? then
+        if let some gv := curSt.globals[gIdx]? then
+          match gv.toWasmVal.toConstInstrs with
+          | some ni => newGlobals := newGlobals.set! gi { g with init := ni }
+          | none => return { wasmModule := m, succeededCtors := #[] }
 
-  -- Bake contiguous runs of written memory bytes as active data segments
+  -- Persist `memory.grow` initial page increase into `memories[0]` (`#27`)
+  let mut newMemories := mod.memories
+  if curSt.memPages > memPages && mod.numImportedMemories == 0 then
+    if let some lim0 := newMemories[0]? then
+      newMemories := newMemories.set! 0 { lim0 with initial := curSt.memPages }
+
+  -- Bake contiguous runs of written memory bytes as active data segments (i64.const on Memory64, #27)
   let sortedWrites := curSt.memWrites.toList.toArray.qsort fun a b => a.1 < b.1
   let mut newDatas := mod.datas
   let mut i := 0
@@ -1009,15 +1106,16 @@ def evalCtors (m : WasmModule) (ctorNames : Array String) : CtorEvalResult := Id
       runBytes := runBytes.push sortedWrites[i]!.2
       prevAddr := sortedWrites[i]!.1
       i := i + 1
+    let offConst := match mem0Is64 with | true => Instr.i64Const (startAddr : Int) | false => Instr.i32Const (startAddr : Int)
     newDatas := newDatas.push {
       flags := 0
       memIdx := 0
-      offsetExpr := some #[.i32Const (startAddr : Int), .simple 0x0b]
+      offsetExpr := some #[offConst, .simple 0x0b]
       data := runBytes
     }
 
   return {
-    wasmModule := { mod with globals := newGlobals, datas := newDatas }
+    wasmModule := { mod with memories := newMemories, globals := newGlobals, datas := newDatas }
     succeededCtors := succeeded
   }
 

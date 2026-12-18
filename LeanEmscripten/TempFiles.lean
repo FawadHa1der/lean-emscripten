@@ -22,11 +22,8 @@ def TempFiles.create (debugMode : Bool := false) : IO TempFiles := do
         pure (System.FilePath.mk envDir)
       else
         IO.FS.createTempDir
-    else if debugMode then
-      let d := System.FilePath.mk "/tmp/emscripten_temp"
-      safeEnsureDirs d
-      pure d
     else
+      -- Always create a private 0700 directory via POSIX mkdtemp (never predictable /tmp/emscripten_temp, #51)
       IO.FS.createTempDir
   let saveDebug := debugMode || ((← IO.getEnv "EMCC_DEBUG_SAVE").getD "" == "1")
   return {

@@ -54,6 +54,113 @@ def sjljSuffixAndFlags (s : SettingsManager) : String × Array String :=
   else
     ("", #["-mllvm", "-enable-emscripten-sjlj"])
 
+/-- Pure `libembind` compile flags (exact upstream `tools/system_libs.py:2030-2035`, fixes `#50`). -/
+def libembindExtraCflags (useRtti : Bool) (mtFlags : Array String) : Array String :=
+  #["-std=c++20"] ++
+  (if !useRtti then #["-fno-rtti", "-DEMSCRIPTEN_HAS_UNBOUND_TYPE_NAMES=0"] else #[]) ++
+  mtFlags
+
+/-- Pure `libstandalonewasm` compile flags (exact upstream `tools/system_libs.py:2245-2273`, fixes `#50`). -/
+def libstandalonewasmExtraCflags (memGrow isPure nocatch : Bool)
+    (muslFlags mtFlags : Array String) : Array String :=
+  #["-Os", "-fno-builtin", "-DNDEBUG", "-DEMSCRIPTEN_STANDALONE_WASM"] ++
+  (if memGrow then #["-DEMSCRIPTEN_MEMORY_GROWTH"] else #[]) ++
+  (if isPure then #["-DEMSCRIPTEN_PURE_WASI"] else #[]) ++
+  (if nocatch then #["-DEMSCRIPTEN_NOCATCH"] else #[]) ++
+  muslFlags ++ mtFlags
+
+/-- Single-threaded musl thread/C11 source files included in non-pthreads, non-wasm-worker `libc` (`tools/system_libs.py:1284-1307`, fixes `#50`). -/
+def libcSingleThreadedMuslThreadFiles : Array String := #[
+  "system/lib/libc/musl/src/thread/pthread_self.c",
+  "system/lib/libc/musl/src/thread/pthread_cleanup_push.c",
+  "system/lib/libc/musl/src/thread/pthread_getconcurrency.c",
+  "system/lib/libc/musl/src/thread/pthread_getcpuclockid.c",
+  "system/lib/libc/musl/src/thread/pthread_getschedparam.c",
+  "system/lib/libc/musl/src/thread/pthread_setschedprio.c",
+  "system/lib/libc/musl/src/thread/pthread_setconcurrency.c",
+  "system/lib/libc/musl/src/thread/default_attr.c",
+  "system/lib/libc/musl/src/thread/call_once.c",
+  "system/lib/libc/musl/src/thread/sem_destroy.c",
+  "system/lib/libc/musl/src/thread/sem_init.c",
+  "system/lib/libc/musl/src/thread/cnd_broadcast.c",
+  "system/lib/libc/musl/src/thread/cnd_destroy.c",
+  "system/lib/libc/musl/src/thread/cnd_init.c",
+  "system/lib/libc/musl/src/thread/cnd_signal.c",
+  "system/lib/libc/musl/src/thread/cnd_timedwait.c",
+  "system/lib/libc/musl/src/thread/cnd_wait.c",
+  "system/lib/libc/musl/src/thread/mtx_destroy.c",
+  "system/lib/libc/musl/src/thread/mtx_init.c",
+  "system/lib/libc/musl/src/thread/mtx_lock.c",
+  "system/lib/libc/musl/src/thread/mtx_timedlock.c",
+  "system/lib/libc/musl/src/thread/mtx_trylock.c",
+  "system/lib/libc/musl/src/thread/mtx_unlock.c",
+  "system/lib/libc/musl/src/thread/pthread_attr_destroy.c",
+  "system/lib/libc/musl/src/thread/pthread_attr_get.c",
+  "system/lib/libc/musl/src/thread/pthread_attr_init.c",
+  "system/lib/libc/musl/src/thread/pthread_attr_setdetachstate.c",
+  "system/lib/libc/musl/src/thread/pthread_attr_setguardsize.c",
+  "system/lib/libc/musl/src/thread/pthread_attr_setinheritsched.c",
+  "system/lib/libc/musl/src/thread/pthread_attr_setschedparam.c",
+  "system/lib/libc/musl/src/thread/pthread_attr_setschedpolicy.c",
+  "system/lib/libc/musl/src/thread/pthread_attr_setscope.c",
+  "system/lib/libc/musl/src/thread/pthread_attr_setstack.c",
+  "system/lib/libc/musl/src/thread/pthread_attr_setstacksize.c",
+  "system/lib/libc/musl/src/thread/pthread_barrierattr_destroy.c",
+  "system/lib/libc/musl/src/thread/pthread_barrierattr_init.c",
+  "system/lib/libc/musl/src/thread/pthread_barrierattr_setpshared.c",
+  "system/lib/libc/musl/src/thread/pthread_condattr_destroy.c",
+  "system/lib/libc/musl/src/thread/pthread_condattr_init.c",
+  "system/lib/libc/musl/src/thread/pthread_condattr_setclock.c",
+  "system/lib/libc/musl/src/thread/pthread_condattr_setpshared.c",
+  "system/lib/libc/musl/src/thread/pthread_getattr_np.c",
+  "system/lib/libc/musl/src/thread/pthread_mutexattr_destroy.c",
+  "system/lib/libc/musl/src/thread/pthread_mutexattr_init.c",
+  "system/lib/libc/musl/src/thread/pthread_mutexattr_setprotocol.c",
+  "system/lib/libc/musl/src/thread/pthread_mutexattr_setpshared.c",
+  "system/lib/libc/musl/src/thread/pthread_mutexattr_setrobust.c",
+  "system/lib/libc/musl/src/thread/pthread_mutexattr_settype.c",
+  "system/lib/libc/musl/src/thread/pthread_rwlockattr_destroy.c",
+  "system/lib/libc/musl/src/thread/pthread_rwlockattr_init.c",
+  "system/lib/libc/musl/src/thread/pthread_rwlockattr_setpshared.c",
+  "system/lib/libc/musl/src/thread/pthread_setattr_default_np.c",
+  "system/lib/libc/musl/src/thread/pthread_spin_destroy.c",
+  "system/lib/libc/musl/src/thread/pthread_spin_init.c",
+  "system/lib/libc/musl/src/thread/pthread_spin_lock.c",
+  "system/lib/libc/musl/src/thread/pthread_spin_trylock.c",
+  "system/lib/libc/musl/src/thread/pthread_spin_unlock.c",
+  "system/lib/libc/musl/src/thread/thrd_create.c",
+  "system/lib/libc/musl/src/thread/thrd_exit.c",
+  "system/lib/libc/musl/src/thread/thrd_join.c",
+  "system/lib/libc/musl/src/thread/thrd_sleep.c",
+  "system/lib/libc/musl/src/thread/thrd_yield.c",
+  "system/lib/libc/musl/src/thread/tss_create.c",
+  "system/lib/libc/musl/src/thread/tss_delete.c",
+  "system/lib/libc/musl/src/thread/tss_set.c"
+]
+
+/-- Basenames of `libc` libcall objects that must never be compiled as LTO bitcode (`tools/system_libs.py:1127-1197`, `#16`). -/
+def libcNonLtoBasenames : Std.HashSet String := Std.HashSet.ofList [
+  "fmin.c", "fminf.c", "fminl.c", "fmax.c", "fmaxf.c", "fmaxl.c",
+  "fmod.c", "fmodf.c", "fmodl.c", "logf.c", "logf_data.c",
+  "log2f.c", "log2f_data.c", "log10.c", "log10f.c",
+  "exp.c", "exp_data.c", "exp2.c", "exp2f.c", "exp2f_data.c",
+  "exp10.c", "exp10f.c", "ldexp.c", "ldexpf.c", "ldexpl.c",
+  "scalbn.c", "scalbnf.c", "__fpclassifyl.c",
+  "__signbitl.c", "__signbitf.c", "__signbit.c",
+  "__math_divzero.c", "__math_divzerof.c",
+  "__math_oflow.c", "__math_oflowf.c",
+  "__math_uflow.c", "__math_uflowf.c",
+  "__math_invalid.c", "__math_invalidf.c", "__math_invalidl.c",
+  "pow.c", "pow_data.c", "log.c", "log_data.c", "log2.c", "log2_data.c",
+  "atexit.c",
+  "emscripten_memcpy.c", "emscripten_memset.c", "emscripten_scan_stack.c",
+  "emscripten_get_heap_size.c", "emscripten_memmove.c",
+  "__towrite.c", "__overflow.c", "fwrite.c", "fputs.c", "getc.c",
+  "fputc.c", "fgets.c", "putc.c", "putc_unlocked.c", "putchar.c",
+  "putchar_unlocked.c", "printf.c", "puts.c", "__lockfile.c",
+  "strlen.c", "__errno_location.c", "strerror.c"
+]
+
 /-- Build the ordered array of all 39 concrete upstream Emscripten system library specs. -/
 def usableSystemLibrarySpecs (s : SettingsManager) : Array SysLibSpec := Id.run do
   let (mtSuf, mtFlags) := mtSuffixAndFlags s
@@ -81,15 +188,19 @@ def usableSystemLibrarySpecs (s : SettingsManager) : Array SysLibSpec := Id.run 
     "-Wno-return-type", "-Wno-macro-redefined", "-Wno-unused-result", "-Wno-pointer-sign"
   ]
 
-  -- Malloc variant filename
+  -- Malloc variant filename & flags (exact upstream `tools/system_libs.py:1812-1851`, fixes `#50`)
   let mallocName := s.getStr "MALLOC"
+  let mallocIsMemvalidate := strContainsSubstr mallocName "memvalidate"
+  let mallocIsVerbose := strContainsSubstr mallocName "verbose"
+  let mallocIsDebug := isDebug || mallocIsMemvalidate || mallocIsVerbose
+  let mallocIsTracing := s.getBool "EMSCRIPTEN_TRACING"
   let mallocBase :=
     if mallocName == "emmalloc" || mallocName.startsWith "emmalloc-" then "lib" ++ mallocName
     else "libdlmalloc"
   let mallocDbgSuf :=
-    if mallocName.endsWith "memvalidate" || mallocName.endsWith "verbose" then ""
-    else dbgSuf
-  let mallocTraceSuf := if s.getBool "EMSCRIPTEN_TRACING" then "-tracing" else ""
+    if mallocIsDebug && !mallocIsMemvalidate && !mallocIsVerbose then "-debug"
+    else ""
+  let mallocTraceSuf := if mallocIsTracing then "-tracing" else ""
 
   -- libGL suffix order: [-mt|-ww][-emu][-webgl2][-ofb][-full_es3][-getprocaddr]
   let glSuf := mtSuf ++
@@ -99,11 +210,14 @@ def usableSystemLibrarySpecs (s : SettingsManager) : Array SysLibSpec := Id.run 
     (if s.getBool "FULL_ES3" then "-full_es3" else "") ++
     (if s.getBool "GL_ENABLE_GET_PROC_ADDRESS" then "-getprocaddr" else "")
 
-  -- libstandalonewasm suffix order: [-mt|-ww][-nocatch][-memgrow][-pure]
+  -- libstandalonewasm flags & suffix order: [-mt|-ww][-nocatch][-memgrow][-pure] (fixes `#50`)
+  let saNocatch := s.getInt "DISABLE_EXCEPTION_CATCHING" == 1 && !s.getBool "WASM_EXCEPTIONS"
+  let saMemGrow := s.getBool "ALLOW_MEMORY_GROWTH"
+  let saIsPure := s.getBool "PURE_WASI" || s.getInt "GROWABLE_ARRAYBUFFERS" == 2
   let saSuf := mtSuf ++
-    (if s.getInt "DISABLE_EXCEPTION_CATCHING" == 1 then "-nocatch" else "") ++
-    (if s.getBool "ALLOW_MEMORY_GROWTH" then "-memgrow" else "") ++
-    (if s.getBool "PURE_WASI" then "-pure" else "")
+    (if saNocatch then "-nocatch" else "") ++
+    (if saMemGrow then "-memgrow" else "") ++
+    (if saIsPure then "-pure" else "")
 
   -- libc++abi debug flag includes EXCEPTION_STACK_TRACES
   let cxxAbiDbg := isDebug || s.getBool "EXCEPTION_STACK_TRACES"
@@ -220,14 +334,8 @@ def usableSystemLibrarySpecs (s : SettingsManager) : Array SysLibSpec := Id.run 
         ] else #[
           "system/lib/libc/emscripten_yield_stub.c",
           "system/lib/pthread/library_pthread_stub.c", "system/lib/pthread/pthread_self_stub.c",
-          "system/lib/pthread/proxying_stub.c",
-          "system/lib/libc/musl/src/thread/pthread_self.c",
-          "system/lib/libc/musl/src/thread/pthread_cleanup_push.c",
-          "system/lib/libc/musl/src/thread/default_attr.c",
-          "system/lib/libc/musl/src/thread/call_once.c",
-          "system/lib/libc/musl/src/thread/sem_destroy.c",
-          "system/lib/libc/musl/src/thread/sem_init.c"
-        ]) ++ (if s.getBool "PTHREADS" || s.getBool "SHARED_MEMORY" then #[
+          "system/lib/pthread/proxying_stub.c"
+        ] ++ libcSingleThreadedMuslThreadFiles) ++ (if s.getBool "PTHREADS" || s.getBool "SHARED_MEMORY" then #[
           "system/lib/pthread/emscripten_get_next_tid.c",
           "system/lib/pthread/emscripten_thread_state.S",
           "system/lib/pthread/emscripten_thread_primitives.c",
@@ -381,18 +489,20 @@ def usableSystemLibrarySpecs (s : SettingsManager) : Array SysLibSpec := Id.run 
       includes := #["system/lib/libunwind/include"],
       extraCflags := #["-Oz", "-D_LIBUNWIND_HIDE_SYMBOLS", "-DNDEBUG"] ++ ehFlags ++ mtFlags ++
         (if !s.getBool "PTHREADS" && !s.getBool "SHARED_MEMORY" then #["-D_LIBUNWIND_HAS_NO_THREADS"] else #[]) },
-    -- 19. libmalloc (dlmalloc vs emmalloc[-debug|-memvalidate|-verbose])
+    -- 19. libmalloc (dlmalloc vs emmalloc[-debug|-memvalidate|-verbose], exact upstream `tools/system_libs.py:1800-1851`)
     { name := "libmalloc", fileName := s!"{mallocBase}{mtSuf}{mallocDbgSuf}{mallocTraceSuf}.a",
       forceObjectFiles := true, includes := #["system/lib/libc"],
       srcFiles := #[
         if mallocName == "emmalloc" || mallocName.startsWith "emmalloc-" then "system/lib/emmalloc.c" else "system/lib/dlmalloc.c",
         "system/lib/libc/sbrk.c"
       ],
-      extraCflags := #["-fno-builtin"] ++
-        (if strContainsSubstr mallocName "memvalidate" then #["-DEMMALLOC_MEMVALIDATE"] else #[]) ++
-        (if strContainsSubstr mallocName "verbose" then #["-DEMMALLOC_VERBOSE"] else #[]) ++
-        (if isDebug && (mallocName == "emmalloc" || mallocName.startsWith "emmalloc-") then #["-DEMMALLOC_DEBUG"] else #[]) ++
-        mtFlags ++ dbgFlags },
+      extraCflags := #["-fno-builtin", "-Wno-unused-function", "-Wno-unused-but-set-variable", "-Wno-unused-variable"] ++
+        (if mallocIsMemvalidate then #["-DEMMALLOC_MEMVALIDATE"] else #[]) ++
+        (if mallocIsVerbose then #["-DEMMALLOC_VERBOSE"] else #[]) ++
+        (if mallocIsDebug then #["-UNDEBUG", "-DDLMALLOC_DEBUG"] else #["-DNDEBUG"]) ++
+        (if mallocIsDebug && (mallocName == "emmalloc" || mallocName.startsWith "emmalloc-") then #["-DEMMALLOC_DEBUG"] else #[]) ++
+        (if mallocIsTracing then #["-D__EMSCRIPTEN_TRACING__=1"] else #[]) ++
+        mtFlags },
     -- 20. libmimalloc (exact upstream tools/system_libs.py:1881-1950; distinct archive when MIMALLOC_NEW_THROWS=1)
     { name := "libmimalloc",
       fileName := s!"libmimalloc{mtSuf}{if s.getBool "MIMALLOC_NEW_THROWS" then "-newthrows" else ""}.a",
@@ -445,10 +555,10 @@ def usableSystemLibrarySpecs (s : SettingsManager) : Array SysLibSpec := Id.run 
         (if s.getBool "FULL_ES3" then #["-D__EMSCRIPTEN_FULL_ES3__"] else #[]) ++
         (if s.getBool "GL_ENABLE_GET_PROC_ADDRESS" then #["-DGL_ENABLE_GET_PROC_ADDRESS=1"] else #[]) ++
         mtFlags },
-    -- 23. libembind
+    -- 23. libembind (exact upstream `tools/system_libs.py:2022-2053`, fixes `#50`)
     { name := "libembind", fileName := s!"libembind{mtSuf}{if s.getBool "USE_RTTI" then "-rtti" else ""}.a",
-      neverForce := true, isCxx := true, srcDirs := #["system/lib/embind"],
-      extraCflags := #["-std=c++20"] ++ mtFlags },
+      neverForce := true, isCxx := true, srcFiles := #["system/lib/embind/bind.cpp"],
+      extraCflags := libembindExtraCflags (s.getBool "USE_RTTI") mtFlags },
     -- 24. libfetch
     { name := "libfetch", fileName := s!"libfetch{mtSuf}.a",
       neverForce := true, includes := #["system/lib/libc"],
@@ -528,10 +638,27 @@ def usableSystemLibrarySpecs (s : SettingsManager) : Array SysLibSpec := Id.run 
       includes := #["system/lib/compiler-rt/lib", "system/lib/libc"],
       srcDirs := #["system/lib/compiler-rt/lib/asan"],
       extraCflags := #["-fno-builtin", "-fno-exceptions"] ++ mtFlags },
-    -- 36. libstandalonewasm
+    -- 36. libstandalonewasm (exact upstream `tools/system_libs.py:2240-2315`, fixes `#50`)
     { name := "libstandalonewasm", fileName := s!"libstandalonewasm{saSuf}.a",
       forceObjectFiles := true, includes := muslIncludes ++ #["system/lib/libc"],
-      srcDirs := #["system/lib/standalone"], extraCflags := muslFlags ++ mtFlags },
+      srcFiles := #[
+        "system/lib/standalone/standalone.c",
+        "system/lib/standalone/standalone_wasm_stdio.c",
+        "system/lib/standalone/__main_void.c",
+        "system/lib/libc/musl/src/time/__secs_to_tm.c",
+        "system/lib/libc/musl/src/time/__tz.c",
+        "system/lib/libc/musl/src/time/__utc.c",
+        "system/lib/libc/musl/src/time/gettimeofday.c",
+        "system/lib/libc/musl/src/time/localtime_r.c",
+        "system/lib/libc/musl/src/time/gmtime_r.c",
+        "system/lib/libc/musl/src/time/mktime.c",
+        "system/lib/libc/musl/src/time/strptime.c",
+        "system/lib/libc/musl/src/time/timegm.c",
+        "system/lib/libc/musl/src/time/time.c",
+        "system/lib/libc/musl/src/exit/assert.c",
+        "system/lib/libc/musl/src/exit/exit.c"
+      ],
+      extraCflags := libstandalonewasmExtraCflags saMemGrow saIsPure saNocatch muslFlags mtFlags },
     -- 37. libjsmath (matches tools/system_libs.py:2318-2326)
     { name := "libjsmath", fileName := "libjsmath.a",
       srcFiles := #["system/lib/jsmath.c"], extraCflags := #["-Os"] },
@@ -638,7 +765,7 @@ private def cleanBuildEnv : EnvOverlay := #[
 ]
 
 /-- Collect C/C++ source files for a `SysLibSpec` relative to `emscriptenRoot`, failing closed on missing files/dirs. -/
-private partial def collectSourceFiles (cfg : Config) (spec : SysLibSpec) : IO (Array System.FilePath) := do
+private def collectSourceFiles (cfg : Config) (spec : SysLibSpec) : IO (Array System.FilePath) := do
   let exclSet := Std.HashSet.ofList spec.excludes.toList
   let mut out : Array System.FilePath := #[]
   for f in spec.srcFiles do
@@ -770,6 +897,7 @@ def buildSystemLib (cfg : Config) (cache : Cache) (s : SettingsManager) (opts : 
     let mut baseFlags : Array String := #[
       "-target", targetTriple,
       "--sysroot=" ++ cache.getSysroot.toString,
+      s!"-ffile-prefix-map={cfg.emscriptenRoot}=/emsdk/emscripten",
       "-DEMSCRIPTEN", "-D__EMSCRIPTEN__",
       "-Xclang", "-iwithsysroot/include/compat",
       "-mllvm", "-disable-lsr",
@@ -785,7 +913,8 @@ def buildSystemLib (cfg : Config) (cache : Cache) (s : SettingsManager) (opts : 
     baseFlags := baseFlags ++ spec.extraCflags
 
     if spec.ext == ".o" then
-      let src := sources[0]!
+      let some src := sources[0]?
+        | throw (IO.userError s!"no source file found for system object '{spec.name}'")
       let compiler := cfg.clangTool spec.isCxx
       checkCall cfg compiler (baseFlags ++ #["-c", src.toString, "-o", outPath.toString]) none cleanBuildEnv
     else
@@ -805,7 +934,11 @@ def buildSystemLib (cfg : Config) (cache : Cache) (s : SettingsManager) (opts : 
           -- `if (!block)` and embeds `em_thread_mailbox mailbox;` by value rather than as a pointer).
           let mut actualSrc := src
           let mut perFileFlags : Array String := #[]
-          if pathBasename src.toString == "pthread_create.c" then
+          let baseName := pathBasename src.toString
+          -- Upstream `tools/system_libs.py:1124-1197`: libc libcall objects must never be LTO bitcode and compile at -O2 (#16)
+          if (spec.name == "libc" || spec.name == "libc_optz") && libcNonLtoBasenames.contains baseName then
+            perFileFlags := perFileFlags ++ #["-fno-lto", "-O2"]
+          if baseName == "pthread_create.c" then
             let rawTxt ← IO.FS.readFile src
             let pthreadImplPath := cfg.pathFromRoot "system/lib/libc/musl/src/internal/pthread_impl.h"
             let pthreadImplTxt? ←
@@ -821,8 +954,8 @@ def buildSystemLib (cfg : Config) (cache : Cache) (s : SettingsManager) (opts : 
               IO.FS.writeFile patchedFile patched
               actualSrc := patchedFile
               if let some origDir := src.parent then
-                perFileFlags := #["-I" ++ origDir.toString]
-          else if spec.name == "libmimalloc" && s.getBool "MIMALLOC_NEW_THROWS" && pathBasename src.toString == "alloc.c" then
+                perFileFlags := perFileFlags.push ("-I" ++ origDir.toString)
+          else if spec.name == "libmimalloc" && s.getBool "MIMALLOC_NEW_THROWS" && baseName == "alloc.c" then
             let some origDir := src.parent
               | throw (IO.userError s!"emcc: error: MIMALLOC_NEW_THROWS=1: cannot resolve mimalloc directory for {src}")
             let ovPath := origDir / "alloc-override.c"
@@ -840,7 +973,7 @@ def buildSystemLib (cfg : Config) (cache : Cache) (s : SettingsManager) (opts : 
               IO.FS.writeFile (patchDir / "alloc-override.c") patchedOv
               IO.FS.writeFile (patchDir / "free.c") (← IO.FS.readFile freePath)
               actualSrc := patchDir / "alloc.c"
-              perFileFlags := #["-I" ++ origDir.toString]
+              perFileFlags := perFileFlags.push ("-I" ++ origDir.toString)
           idx := idx + 1
           jobs := jobs.push {
             cmd := compiler

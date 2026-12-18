@@ -215,7 +215,7 @@ private def handleEarlyExit (cfg : Config) (cache : Cache) (s : SettingsManager)
         clangArgs := clangArgs.push a
     let rc ← execProcess cfg (cfg.clangTool isCxx) clangArgs
     return some rc
-  if rawArgs.size == 1 && rawArgs[0]! == "-v" then
+  if rawArgs.size == 1 && rawArgs[0]? == some "-v" then
     IO.eprintln s!"{toolName} (Lean 4 Emscripten toolchain) {emscriptenVersion} (lean-emscripten)"
     let rc ← execProcess cfg (cfg.clangTool isCxx) #["-v"]
     return some rc
@@ -240,24 +240,82 @@ private def resolveTargetAndFormat (opts : EmccOptions) (s : SettingsManager)
       else
         System.FilePath.mk "a.out.js"
   let oformat :=
-    if opts.dashC || opts.dashS || opts.relocatable then .object
+    if opts.dashC || opts.dashS || opts.dashM || opts.relocatable then .object
     else inferOutputFormat target.toString opts.oformat
   (target, oformat)
+
+/--
+Typestate 1: Command-line arguments have been expanded (`@file`, `-Wl,@file`, `EMCC_CFLAGS`)
+and parsed into `ParsedCmdline` (`--cache` / `--em-config` overrides are now applied to `parsed.cfg`).
+-/
+structure ParsedInvocation where
+  parsed       : ParsedCmdline
+  expandedArgs : Array String
+  isCxx        : Bool
+
+/--
+Typestate 2: `Cache` is bound strictly AFTER `parseArguments` (`bindCache`), making `#39`
+(`--cache <dir> --clear-cache` clearing the wrong default cache!) unrepresentable at compile time.
+-/
+structure CacheBoundInvocation where
+  inv   : ParsedInvocation
+  cache : Cache
+
+/-- Transition `ParsedInvocation → CacheBoundInvocation` (sole authorized constructor for driver `Cache`). -/
+def bindCache (inv : ParsedInvocation) : IO CacheBoundInvocation := do
+  let cache ← Cache.create inv.parsed.cfg
+  return { inv := inv, cache := cache }
+
+/-- Pure single-step classification of a non-`-Wl`/`-Xlinker`/`-L`/`-l` token pair using canonical `lookupFlagArity`.
+Returns `(consumedCount, clangFlagAdditions, extraLinkerFlagAdditions)`.
+Checks `lookupFlagArity a == .one` BEFORE `-u*`/`-z*` prefix matching so 2-arg flags like
+`-undefined <arg>` are never misclassified as joined `-u<sym>` (bug caught by Theorem `DA-4`!). -/
+def classifyClangOrLinkerFlag (a : String) (nextOpt : Option String) : Nat × Array String × Array String :=
+  if lookupFlagArity a == .one then
+    match nextOpt with
+    | some v =>
+      if a == "-u" then (2, #[], #["-u" ++ v])
+      else if a == "-z" then (2, #[], #["-z", v])
+      else (2, #[a, v], #[])
+    | none => (1, #[a], #[])
+  else if a.startsWith "-u" && a.length > 2 then
+    (1, #[], #[a])
+  else if a.startsWith "-z" && a.length > 2 then
+    (1, #[], #["-z", strDrop a 2])
+  else if a.startsWith "-" && a != "-" then
+    (1, #[a], #[])
+  else
+    (0, #[], #[])
 
 /-- Main `emcc` / `em++` driver entrypoint (`emcc.py:main`). -/
 def runEmcc (cfg0 : Config) (rawArgs : Array String) (isCxx : Bool := false) : IO UInt32 := do
   let toolName := if isCxx then "em++" else "emcc"
   let prof ← Tools.ProfileSession.start toolName rawArgs
-  let expandedArgs ← expandResponseFiles rawArgs
-  let cache ← Cache.create cfg0
+
+  -- Expand `EMCC_CFLAGS` via `shlexSplit` before `parseArguments` so `-s`/`-O`/quoted `-D` work (`#52`).
+  let envExtraArgs : Array String ←
+    match ← IO.getEnv "EMCC_CFLAGS" with
+    | some rawEnv =>
+      if strTrim rawEnv |>.isEmpty then pure #[]
+      else match shlexSplit rawEnv with
+        | .ok toks => pure toks
+        | .error e => throw (IO.userError s!"{toolName}: error: invalid EMCC_CFLAGS: {e}")
+    | none => pure #[]
+
+  let expandedArgs ← expandResponseFiles (envExtraArgs ++ rawArgs)
   let baseSettings ← SettingsManager.load cfg0.emscriptenRoot
   let diag0 ← DiagnosticsState.init toolName
   let fm0 : FeatureMatrix := {}
   let parsed ← prof.recordBlock "parse_args" (parseArguments cfg0 diag0 fm0 baseSettings expandedArgs)
-  let cfg := parsed.cfg
-  let opts := parsed.options
-  let fm := parsed.fm
-  let mut s := parsed.settings
+
+  -- Typestate transition: `ParsedInvocation → CacheBoundInvocation` strictly AFTER `--cache` / `--em-config` (`#39`)!
+  let bound ← bindCache { parsed := parsed, expandedArgs := expandedArgs, isCxx := isCxx }
+  let cfg := bound.inv.parsed.cfg
+  let cache := bound.cache
+  let diag := bound.inv.parsed.diag
+  let opts := bound.inv.parsed.options
+  let fm := bound.inv.parsed.fm
+  let mut s := bound.inv.parsed.settings
   if isCxx || (s.getBool "DEFAULT_TO_CXX" && !opts.nostdlibxx) then
     s := s.setRaw "LINK_AS_CXX" (.int 1)
   -- Normalize SUPPORT_LONGJMP=true/1 -> 'wasm' (if WASM_EXCEPTIONS) or 'emscripten' (emcc.py:514-521)
@@ -298,8 +356,9 @@ def runEmcc (cfg0 : Config) (rawArgs : Array String) (isCxx : Bool := false) : I
     (res.pending, items1, extra1, hasReal1, s2)
   let remainingArgs := parsed.newArgs
   let mut i : Nat := 0
-  while i < remainingArgs.size do
-    let a := remainingArgs[i]!
+  while h : i < remainingArgs.size do
+    let a := remainingArgs[i]
+    let nextOpt : Option String := remainingArgs[i + 1]?
     if a == "-Wl" then
       wlPending := .none
       i := i + 1
@@ -310,28 +369,38 @@ def runEmcc (cfg0 : Config) (rawArgs : Array String) (isCxx : Bool := false) : I
       wlPending := p1; orderedLinkItems := items1; extraLinkerFlags := extra1
       hasRealLinkerInput := hasReal1; s := s1
       i := i + 1
-    else if a == "-Xlinker" && i + 1 < remainingArgs.size then
-      let (p1, items1, extra1, hasReal1, s1) :=
-        applyWlTokens #[remainingArgs[i + 1]!] wlPending orderedLinkItems extraLinkerFlags hasRealLinkerInput s
-      wlPending := p1; orderedLinkItems := items1; extraLinkerFlags := extra1
-      hasRealLinkerInput := hasReal1; s := s1
-      i := i + 2
+    else if a == "-Xlinker" then
+      match nextOpt with
+      | some nxt =>
+        let (p1, items1, extra1, hasReal1, s1) :=
+          applyWlTokens #[nxt] wlPending orderedLinkItems extraLinkerFlags hasRealLinkerInput s
+        wlPending := p1; orderedLinkItems := items1; extraLinkerFlags := extra1
+        hasRealLinkerInput := hasReal1; s := s1
+        i := i + 2
+      | none =>
+        i := i + 1
     else
       wlPending := .none
-      if a == "-L" && i + 1 < remainingArgs.size then
-        orderedLinkItems := orderedLinkItems.push (.inr ("-L" ++ remainingArgs[i + 1]!))
-        i := i + 2
+      if a == "-L" then
+        match nextOpt with
+        | some nxt =>
+          orderedLinkItems := orderedLinkItems.push (.inr ("-L" ++ nxt))
+          i := i + 2
+        | none => i := i + 1
       else if a.startsWith "-L" then
         orderedLinkItems := orderedLinkItems.push (.inr a)
         i := i + 1
-      else if a == "-l" && i + 1 < remainingArgs.size then
-        let res := routeLibName {} remainingArgs[i + 1]!
-        orderedLinkItems := res.linkerInputs.foldl (fun acc x => acc.push (.inr x)) orderedLinkItems
-        hasRealLinkerInput := hasRealLinkerInput || res.hasRealInput
-        if res.enableEmbind then s := s.setRaw "EMBIND" (.int 1)
-        if !res.jsLibraries.isEmpty then
-          s := s.setRaw "JS_LIBRARIES" (.list (s.getList "JS_LIBRARIES" ++ res.jsLibraries))
-        i := i + 2
+      else if a == "-l" then
+        match nextOpt with
+        | some nxt =>
+          let res := routeLibName {} nxt
+          orderedLinkItems := res.linkerInputs.foldl (fun acc x => acc.push (.inr x)) orderedLinkItems
+          hasRealLinkerInput := hasRealLinkerInput || res.hasRealInput
+          if res.enableEmbind then s := s.setRaw "EMBIND" (.int 1)
+          if !res.jsLibraries.isEmpty then
+            s := s.setRaw "JS_LIBRARIES" (.list (s.getList "JS_LIBRARIES" ++ res.jsLibraries))
+          i := i + 2
+        | none => i := i + 1
       else if a.startsWith "-l" then
         let res := routeLibName {} (strDrop a 2)
         orderedLinkItems := res.linkerInputs.foldl (fun acc x => acc.push (.inr x)) orderedLinkItems
@@ -340,61 +409,63 @@ def runEmcc (cfg0 : Config) (rawArgs : Array String) (isCxx : Bool := false) : I
         if !res.jsLibraries.isEmpty then
           s := s.setRaw "JS_LIBRARIES" (.list (s.getList "JS_LIBRARIES" ++ res.jsLibraries))
         i := i + 1
-      else if a == "-I" || a == "-isystem" || a == "-include" || a == "-D" || a == "-U" ||
-              a == "-x" || a == "-MF" || a == "-MT" || a == "-MQ" then
-        if i + 1 < remainingArgs.size then
-          clangFlags := clangFlags ++ #[a, remainingArgs[i + 1]!]
-          i := i + 2
-        else
-          clangFlags := clangFlags.push a
-          i := i + 1
-      else if a.startsWith "-" then
-        clangFlags := clangFlags.push a
-        i := i + 1
-      else if isSourceFile a then
-        let srcIdx := sourceInputs.size
-        sourceInputs := sourceInputs.push a
-        orderedLinkItems := orderedLinkItems.push (.inl srcIdx)
-        if isCxxSourceFile a then
-          s := s.setRaw "LINK_AS_CXX" (.int 1)
-        i := i + 1
-      else if isLinkerInputFile a then
-        orderedLinkItems := orderedLinkItems.push (.inr a)
-        hasRealLinkerInput := true
-        i := i + 1
       else
-        if ← isRegularFile a then
-          if isSourceFile a then
-            let srcIdx := sourceInputs.size
-            sourceInputs := sourceInputs.push a
-            orderedLinkItems := orderedLinkItems.push (.inl srcIdx)
-          else
-            orderedLinkItems := orderedLinkItems.push (.inr a)
-            hasRealLinkerInput := true
+        let (step, addClang, addLink) := classifyClangOrLinkerFlag a nextOpt
+        if step > 0 then
+          clangFlags := clangFlags ++ addClang
+          extraLinkerFlags := extraLinkerFlags ++ addLink
+          i := i + step
+        else if a == "-" || isSourceFile a || (opts.inputLanguage.isSome && !(isLinkerInputFile a)) then
+          let srcIdx := sourceInputs.size
+          sourceInputs := sourceInputs.push a
+          orderedLinkItems := orderedLinkItems.push (.inl srcIdx)
+          if isCxxSourceFile a || (match opts.inputLanguage with | some l => l.startsWith "c++" | none => false) then
+            s := s.setRaw "LINK_AS_CXX" (.int 1)
+          i := i + 1
+        else if isLinkerInputFile a then
+          orderedLinkItems := orderedLinkItems.push (.inr a)
+          hasRealLinkerInput := true
+          i := i + 1
         else
-          clangFlags := clangFlags.push a
-        i := i + 1
+          if ← isRegularFile a then
+            if isSourceFile a then
+              let srcIdx := sourceInputs.size
+              sourceInputs := sourceInputs.push a
+              orderedLinkItems := orderedLinkItems.push (.inl srcIdx)
+            else
+              orderedLinkItems := orderedLinkItems.push (.inr a)
+              hasRealLinkerInput := true
+          else
+            clangFlags := clangFlags.push a
+          i := i + 1
 
   if sourceInputs.isEmpty && !hasRealLinkerInput then
     throw (IO.userError s!"{toolName}: error: no input files")
+
+  let isCompileOnly := opts.dashC || opts.dashE || opts.dashS || opts.dashM || opts.syntaxOnly
+  if isCompileOnly && opts.outputFile.isSome && sourceInputs.size > 1 then
+    throw (IO.userError s!"{toolName}: error: cannot specify -o when generating multiple output files")
 
   let tf ← TempFiles.create opts.saveTemps
   let mut exitCode : UInt32 := 1
   try
     let (target, oformat) := resolveTargetAndFormat opts s sourceInputs
 
-    -- Mode 1: Compile-only (`-c`, `-S`, `-E`, `-fsyntax-only`)
-    if opts.dashC || opts.dashE || opts.dashS || opts.syntaxOnly then
+    -- Mode 1: Compile-only (`-c`, `-S`, `-E`, `-M`/`-MM`, `-fsyntax-only`)
+    if isCompileOnly then
       prof.recordBlock "compile" do
         if sourceInputs.size == 1 then
-          let outPath :=
-            if opts.dashE && opts.outputFile.isNone then System.FilePath.mk "-"
-            else target
-          compileSourceFile cfg cache s opts (System.FilePath.mk sourceInputs[0]!) outPath clangFlags isCxx
+          if let some src0 := sourceInputs[0]? then
+            let outPath :=
+              if (opts.dashE || opts.dashM) && opts.outputFile.isNone then System.FilePath.mk "-"
+              else target
+            compileSourceFile cfg cache s opts (System.FilePath.mk src0) outPath clangFlags isCxx
         else
           for src in sourceInputs do
             let ext := if opts.dashS then ".s" else ".o"
-            let outPath := System.FilePath.mk (unsuffixedBasename src ++ ext)
+            let outPath :=
+              if opts.dashE || opts.dashM then System.FilePath.mk "-"
+              else System.FilePath.mk (unsuffixedBasename src ++ ext)
             compileSourceFile cfg cache s opts (System.FilePath.mk src) outPath clangFlags isCxx
       exitCode := 0
       return 0
@@ -403,16 +474,16 @@ def runEmcc (cfg0 : Config) (rawArgs : Array String) (isCxx : Bool := false) : I
     let compiledObjs ← prof.recordBlock "compile" do
       let mut objs : Array String := #[]
       for idx in [:sourceInputs.size] do
-        let src := sourceInputs[idx]!
-        let stem := unsuffixedBasename src
-        let objPath ← tf.get ".o" s!"{stem}_{idx}_"
-        compileSourceFile cfg cache s opts (System.FilePath.mk src) objPath clangFlags isCxx
-        objs := objs.push objPath.toString
+        if let some src := sourceInputs[idx]? then
+          let stem := if src == "-" then "stdin" else unsuffixedBasename src
+          let objPath ← tf.get ".o" s!"{stem}_{idx}_"
+          compileSourceFile cfg cache s opts (System.FilePath.mk src) objPath clangFlags isCxx
+          objs := objs.push objPath.toString
       return objs
 
     let allLinkInputs := orderedLinkItems.map fun item =>
       match item with
-      | .inl srcIdx => compiledObjs[srcIdx]!
+      | .inl srcIdx => compiledObjs[srcIdx]?.getD ""
       | .inr tok => tok
 
     -- Mode 2a: Relocatable link (`-r`) -> `wasm-ld -r`
@@ -425,7 +496,7 @@ def runEmcc (cfg0 : Config) (rawArgs : Array String) (isCxx : Bool := false) : I
     let userReqExports := Std.HashSet.ofList (s.getList "EXPORTED_FUNCTIONS").toList
 
     -- Mode 2b: Full 10-phase Link!
-    prof.recordBlock "link" (runLink cfg cache tf s fm opts allLinkInputs extraLinkerFlags target oformat userReqExports)
+    prof.recordBlock "link" (runLink cfg cache tf s fm opts allLinkInputs extraLinkerFlags target oformat userReqExports diag)
     exitCode := 0
     return 0
   finally

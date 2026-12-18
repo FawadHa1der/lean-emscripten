@@ -5,55 +5,116 @@ import LeanEmscripten.Js.Eval
 import LeanEmscripten.Js.Preprocessor
 import LeanEmscripten.Js.ParseTools
 import LeanEmscripten.Js.Manipulation
+import LeanEmscripten.Js.Spec.Escaping
 
 namespace LeanEmscripten
 
-/-- Simple pure-Lean HTML whitespace minifier (collapses inter-tag whitespace & HTML comments). -/
+/-- Simple pure-Lean HTML whitespace minifier (collapses inter-tag whitespace). -/
 def minifyHtml (html : String) : String := Id.run do
   let mut out : Array String := #[]
   let mut inScriptOrStyle := false
   for line in html.splitOn "\n" do
     let t := strTrim line
     if t.isEmpty then continue
-    if strContainsSubstr t "<script" || strContainsSubstr t "<style" then inScriptOrStyle := true
+    let tl := t.toLower
+    if strContainsSubstr tl "<script" || strContainsSubstr tl "<style" then inScriptOrStyle := true
     if inScriptOrStyle then
       out := out.push line
     else
       out := out.push t
-    if strContainsSubstr t "</script" || strContainsSubstr t "</style" then inScriptOrStyle := false
+    if strContainsSubstr tl "</script" || strContainsSubstr tl "</style" then inScriptOrStyle := false
   return "\n".intercalate out.toList
 
 /--
-Pure placeholder substitution and fail-closed validation for traditional Emscripten HTML shells:
+Build an inline `<script>...</script>` tag with verified `</script` escaping (#37)
+so user/Wasm JS payloads can never break out of the `<script>` element (XSS).
+-/
+def mkInlineScriptTag (jsCode : String) : String :=
+  s!"<script>\n{Js.Spec.escapeInlineScript jsCode}\n</script>"
+
+/--
+Pure single-pass placeholder substitution and fail-closed validation for traditional
+Emscripten HTML shells (#37):
 - Fails closed (`.error`) if `{{{ SCRIPT }}}` is absent.
-- Expands `{{{ SCRIPT }}}` and `{{{ EXPORT_NAME }}}`.
-- If `{{{ SHELL_CSS }}}` is present, requires `cssOpt = some css` (fails closed on `none`).
-- If `{{{ SHELL_LOGO }}}` is present, expands `logoHtmlOpt.getD ""`.
+- Fails closed (`.error`) if `{{{ SHELL_CSS }}}` is present in the shell template and `cssOpt = none`.
+- Expands `{{{ SCRIPT }}}`, `{{{ EXPORT_NAME }}}`, `{{{ SHELL_CSS }}}`, and `{{{ SHELL_LOGO }}}`
+  in ONE single pass via `Js.Spec.splicePlaceholdersSinglePass`, so replacement payloads
+  (e.g. embedded Wasm/JS under `SINGLE_FILE=1`) are NEVER rescanned or corrupted!
 -/
 def expandTraditionalHtmlPlaceholders (html scriptTag exportName : String)
     (cssOpt logoHtmlOpt : Option String) : Except String String :=
   if !strContainsSubstr html "{{{ SCRIPT }}}" then
     .error "HTML shell must contain {{{ SCRIPT }}}, see html/shell.html for an example"
+  else if strContainsSubstr html "{{{ SHELL_CSS }}}" && cssOpt.isNone then
+    .error "HTML shell CSS asset not found"
   else
-    let h1 := html.replace "{{{ SCRIPT }}}" scriptTag
-    let h2 := h1.replace "{{{ EXPORT_NAME }}}" exportName
-    let h3Res : Except String String :=
-      if strContainsSubstr h2 "{{{ SHELL_CSS }}}" then
-        match cssOpt with
-        | some css => .ok (h2.replace "{{{ SHELL_CSS }}}" css)
-        | none => .error "HTML shell CSS asset not found"
-      else .ok h2
-    h3Res.map fun h3 =>
-      if strContainsSubstr h3 "{{{ SHELL_LOGO }}}" then
-        h3.replace "{{{ SHELL_LOGO }}}" (logoHtmlOpt.getD "")
-      else h3
+    let repls : List (String × String) := [
+      ("{{{ SCRIPT }}}", scriptTag),
+      ("{{{ EXPORT_NAME }}}", exportName),
+      ("{{{ SHELL_CSS }}}", cssOpt.getD ""),
+      ("{{{ SHELL_LOGO }}}", logoHtmlOpt.getD "")
+    ]
+    .ok (Js.Spec.splicePlaceholdersSinglePass html repls)
+
+/--
+Pure `MINIMAL_RUNTIME` HTML shell expander (#45):
+Supports upstream `shell_minimal_runtime.html` (`{{{ EXPORT_NAME }}}`,
+`{{{ DOWNLOAD_JS_AND_WASM_FILES }}}`, `{{{ JS_CONTENTS_IN_SINGLE_FILE_BUILD }}}`)
+as well as custom `--shell-file` templates containing `{{{ SCRIPT }}}`, using
+single-pass splicing and `escapeInlineScript` under `SINGLE_FILE=1`.
+Returns `(renderedHtml, inlinedJs)` so callers ONLY remove `jsTarget` when JS was
+actually inlined into the HTML!
+-/
+def expandMinimalRuntimeHtml (shellHtml exportName jsName wasmName : String)
+    (singleFile exportEs6 : Bool) (jsCodeOpt : Option String) : Except String (String × Bool) :=
+  let hasDownload := strContainsSubstr shellHtml "{{{ DOWNLOAD_JS_AND_WASM_FILES }}}"
+  let hasSingleSlot := strContainsSubstr shellHtml "{{{ JS_CONTENTS_IN_SINGLE_FILE_BUILD }}}"
+  let hasScriptSlot := strContainsSubstr shellHtml "{{{ SCRIPT }}}"
+  if !hasDownload && !hasSingleSlot && !hasScriptSlot then
+    .error "MINIMAL_RUNTIME HTML shell must contain {{{ DOWNLOAD_JS_AND_WASM_FILES }}} or {{{ SCRIPT }}}"
+  else if singleFile then
+    match jsCodeOpt with
+    | none => .error "SINGLE_FILE=1 requires JS payload to inline"
+    | some jsCode =>
+      let safeJs := Js.Spec.escapeInlineScript jsCode
+      let inlineBlock := s!"<script>\n{safeJs}\n</script>"
+      let downloadJs :=
+        if hasSingleSlot then
+          -- Inlined JS code will execute right below in {{{ JS_CONTENTS_IN_SINGLE_FILE_BUILD }}}
+          ""
+        else
+          safeJs
+      let repls : List (String × String) := [
+        ("{{{ EXPORT_NAME }}}", exportName),
+        ("{{{ DOWNLOAD_JS_AND_WASM_FILES }}}", downloadJs),
+        ("{{{ JS_CONTENTS_IN_SINGLE_FILE_BUILD }}}", safeJs),
+        ("{{{ SCRIPT }}}", inlineBlock)
+      ]
+      .ok (Js.Spec.splicePlaceholdersSinglePass shellHtml repls, true)
+  else
+    let tyAttr := if exportEs6 then " type=\"module\"" else ""
+    let downloadJs :=
+      s!"  var s = document.createElement('script');\n" ++
+      (if exportEs6 then "  s.type = 'module';\n" else "") ++
+      s!"  s.src = '{Js.Spec.escapeJsSingleQuote jsName}';\n" ++
+      s!"  if (typeof {exportName} === 'object') {exportName}.wasmBinaryFile = '{Js.Spec.escapeJsSingleQuote wasmName}';\n" ++
+      s!"  document.body.appendChild(s);"
+    let scriptTag := s!"<script async{tyAttr} src=\"{Js.Spec.escapeHtml jsName}\"></script>"
+    let repls : List (String × String) := [
+      ("{{{ EXPORT_NAME }}}", exportName),
+      ("{{{ DOWNLOAD_JS_AND_WASM_FILES }}}", downloadJs),
+      ("{{{ JS_CONTENTS_IN_SINGLE_FILE_BUILD }}}", ""),
+      ("{{{ SCRIPT }}}", scriptTag)
+    ]
+    .ok (Js.Spec.splicePlaceholdersSinglePass shellHtml repls, false)
 
 /--
 Generate traditional HTML wrapper page using `--shell-file` or `EMSCRIPTEN_ROOT/html/shell.html`
 (mirrors `tools/link.py:generate_traditional_runtime_html`):
 1. Runs the shell file through the Emscripten JS preprocessor (`#if` / `#else` / `#endif` / `#include`).
 2. Requires `{{{ SCRIPT }}}` to be present (failing closed like upstream `tools/link.py:2525`).
-3. Substitutes `{{{ SCRIPT }}}`, `{{{ EXPORT_NAME }}}`, `{{{ SHELL_CSS }}}`, and `{{{ SHELL_LOGO }}}`.
+3. Substitutes `{{{ SCRIPT }}}`, `{{{ EXPORT_NAME }}}`, `{{{ SHELL_CSS }}}`, and `{{{ SHELL_LOGO }}}`
+   in a single pass with `escapeInlineScript` protection under `SINGLE_FILE=1` (#37).
 -/
 def generateTraditionalHtml (emscriptenRoot : System.FilePath) (s : SettingsManager)
     (shellHtmlOpt : Option String) (jsTarget : System.FilePath) (targetHtml : System.FilePath) : IO Unit := do
@@ -69,15 +130,15 @@ def generateTraditionalHtml (emscriptenRoot : System.FilePath) (s : SettingsMana
   Js.hydrateSettingsIntoEnv env s
   Js.installParseTools env cts
   let preHtml ← Js.preprocessFile env srcDir shellPath
+  let singleFile := s.getBool "SINGLE_FILE"
   let scriptTag ←
-    if s.getBool "SINGLE_FILE" then
+    if singleFile then
       let jsCode ← IO.FS.readFile jsTarget
-      removeRecursive jsTarget
-      pure s!"<script>\n{jsCode}\n</script>"
+      pure (mkInlineScriptTag jsCode)
     else
       let jsName := pathBasename jsTarget.toString
       let tyAttr := if s.getBool "EXPORT_ES6" then " type=\"module\"" else ""
-      pure s!"<script async{tyAttr} src=\"{jsName}\"></script>"
+      pure s!"<script async{tyAttr} src=\"{Js.Spec.escapeHtml jsName}\"></script>"
   let cssOpt ← do
     let cssPath := emscriptenRoot / "html" / "shell.css"
     if ← isRegularFile cssPath then some <$> IO.FS.readFile cssPath else pure none
@@ -93,10 +154,12 @@ def generateTraditionalHtml (emscriptenRoot : System.FilePath) (s : SettingsMana
   if s.getBool "MINIFY_HTML" && (s.getInt "OPT_LEVEL" >= 1 || s.getInt "SHRINK_LEVEL" >= 1) then
     html := minifyHtml html
   IO.FS.writeFile targetHtml html
+  if singleFile then
+    removeRecursive jsTarget
 
 /--
 Generate `MINIMAL_RUNTIME` HTML shell using `EMSCRIPTEN_ROOT/html/shell_minimal_runtime.html`
-(mirrors `tools/minimal_runtime_shell.py:generate_minimal_runtime_html`).
+(mirrors `tools/minimal_runtime_shell.py:generate_minimal_runtime_html`, fixes #45).
 -/
 def generateMinimalRuntimeHtml (emscriptenRoot : System.FilePath) (s : SettingsManager)
     (shellHtmlOpt : Option String) (jsTarget : System.FilePath) (wasmTarget : System.FilePath)
@@ -117,18 +180,19 @@ def generateMinimalRuntimeHtml (emscriptenRoot : System.FilePath) (s : SettingsM
   env.define "TARGET_WASM_NAME" (.str (pathBasename wasmTarget.toString))
 
   let pre ← Js.preprocessFile env srcDir shellPath
-  let mut html ← Js.processMacros env s pre shellPath.toString
-
-  if s.getBool "SINGLE_FILE" then
-    let jsCode ← IO.FS.readFile jsTarget
-    removeRecursive jsTarget
-    html := html.replace "{{{ SCRIPT }}}" s!"<script>\n{jsCode}\n</script>"
-  else
-    let jsName := pathBasename jsTarget.toString
-    html := html.replace "{{{ SCRIPT }}}" s!"<script src=\"{jsName}\"></script>"
-
+  let singleFile := s.getBool "SINGLE_FILE"
+  let jsCodeOpt ← if singleFile then some <$> IO.FS.readFile jsTarget else pure none
+  let (rendered, inlined) ←
+    match expandMinimalRuntimeHtml pre (s.getStr "EXPORT_NAME")
+            (pathBasename jsTarget.toString) (pathBasename wasmTarget.toString)
+            singleFile (s.getBool "EXPORT_ES6") jsCodeOpt with
+    | .ok pair => pure pair
+    | .error e => throw (IO.userError s!"{e} (shell: '{shellPath}')")
+  let mut html := rendered
   if s.getBool "MINIFY_HTML" && (s.getInt "OPT_LEVEL" >= 1 || s.getInt "SHRINK_LEVEL" >= 1) then
     html := minifyHtml html
   IO.FS.writeFile targetHtml html
+  if singleFile && inlined then
+    removeRecursive jsTarget
 
 end LeanEmscripten

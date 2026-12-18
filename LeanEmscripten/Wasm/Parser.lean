@@ -481,13 +481,34 @@ def parseModule (bytes : ByteArray) : Except String WasmModule :=
       | .table =>
         let cnt ← readUleb
         let mut tbls : Array TableType := Array.mkEmpty cnt
+        let mut initExprs : Array (Option (Array Instr)) := Array.mkEmpty cnt
+        let mut hasInitExpr := false
         for _ in [:cnt] do
-          let et ← readValType
-          let lim ← readLimits
-          tbls := tbls.push { elemType := et, limits := lim }
+          let r ← get
+          if r.pos >= r.limit then throw s!"EOF reading table entry at {r.pos}"
+          match r.bytes[r.pos]? with
+          | some 0x40 =>
+            -- Wasm 3.0 table with initializer expression: `0x40 0x00 <reftype> <limits> <expr>` (#36)
+            let _ ← readByte
+            let zero ← readByte
+            if zero != 0x00 then
+              throw s!"expected 0x00 after 0x40 table prefix, got 0x{Nat.toDigits 16 zero.toNat |> String.ofList}"
+            let et ← readValType
+            let lim ← readLimits
+            let expr ← readExpr
+            tbls := tbls.push { elemType := et, limits := lim }
+            initExprs := initExprs.push (some expr)
+            hasInitExpr := true
+          | some _ =>
+            let et ← readValType
+            let lim ← readLimits
+            tbls := tbls.push { elemType := et, limits := lim }
+            initExprs := initExprs.push none
+          | none => throw s!"EOF reading table entry at {r.pos}"
         m := {
           m with
           tables := tbls
+          tableInitExprs := if hasInitExpr then initExprs else #[]
           sectionIndex := m.sectionIndex.push { secType := .table, offset := secStart, size := secSize }
         }
       | .memory =>
@@ -553,36 +574,61 @@ def parseModule (bytes : ByteArray) : Except String WasmModule :=
         let mut elems : Array ElemSegment := Array.mkEmpty cnt
         for _ in [:cnt] do
           let flags ← readUleb
-          if flags == 0 then
+          match flags with
+          | 0 =>
             let offExpr ← readExpr
             let nFuncs ← readUleb
             let mut fidxs : Array Nat := Array.mkEmpty nFuncs
-            for _ in [:nFuncs] do
-              fidxs := fidxs.push (← readUleb)
+            for _ in [:nFuncs] do fidxs := fidxs.push (← readUleb)
             elems := elems.push (.activeFuncs offExpr fidxs)
-          else
-            -- Parse element segment accurately so multiple segments in the section don't desync!
-            let segStart ← getPos
-            if (flags &&& 0x01) == 0 then
-              -- Active: optional table index if bit 1 set, then offset expr
-              if (flags &&& 0x02) != 0 then
-                let _ ← readUleb
-              let _ ← readExpr
-            if (flags &&& 0x04) == 0 then
-              -- Function indices (with elemkind byte if flags != 0)
-              let _ ← readByte
-              let n ← readUleb
-              for _ in [:n] do
-                let _ ← readUleb
-            else
-              -- Expressions (with reftype byte if flags in {5, 6, 7})
-              if (flags &&& 0x03) != 0 then
-                let _ ← readValType
-              let n ← readUleb
-              for _ in [:n] do
-                let _ ← readExpr
-            let segEnd ← getPos
-            elems := elems.push (.raw flags (bytes.extract segStart segEnd))
+          | 1 =>
+            let ek ← readByte
+            let nFuncs ← readUleb
+            let mut fidxs : Array Nat := Array.mkEmpty nFuncs
+            for _ in [:nFuncs] do fidxs := fidxs.push (← readUleb)
+            elems := elems.push (.passiveFuncs ek fidxs)
+          | 2 =>
+            let tidx ← readUleb
+            let offExpr ← readExpr
+            let ek ← readByte
+            let nFuncs ← readUleb
+            let mut fidxs : Array Nat := Array.mkEmpty nFuncs
+            for _ in [:nFuncs] do fidxs := fidxs.push (← readUleb)
+            elems := elems.push (.activeTableFuncs tidx offExpr ek fidxs)
+          | 3 =>
+            let ek ← readByte
+            let nFuncs ← readUleb
+            let mut fidxs : Array Nat := Array.mkEmpty nFuncs
+            for _ in [:nFuncs] do fidxs := fidxs.push (← readUleb)
+            elems := elems.push (.declarativeFuncs ek fidxs)
+          | 4 =>
+            let offExpr ← readExpr
+            let nExprs ← readUleb
+            let mut exprs : Array (Array Instr) := Array.mkEmpty nExprs
+            for _ in [:nExprs] do exprs := exprs.push (← readExpr)
+            elems := elems.push (.activeExprs offExpr exprs)
+          | 5 =>
+            let rt ← readValType
+            let nExprs ← readUleb
+            let mut exprs : Array (Array Instr) := Array.mkEmpty nExprs
+            for _ in [:nExprs] do exprs := exprs.push (← readExpr)
+            elems := elems.push (.passiveExprs rt exprs)
+          | 6 =>
+            let tidx ← readUleb
+            let offExpr ← readExpr
+            let rt ← readValType
+            let nExprs ← readUleb
+            let mut exprs : Array (Array Instr) := Array.mkEmpty nExprs
+            for _ in [:nExprs] do exprs := exprs.push (← readExpr)
+            elems := elems.push (.activeTableExprs tidx offExpr rt exprs)
+          | 7 =>
+            let rt ← readValType
+            let nExprs ← readUleb
+            let mut exprs : Array (Array Instr) := Array.mkEmpty nExprs
+            for _ in [:nExprs] do exprs := exprs.push (← readExpr)
+            elems := elems.push (.declarativeExprs rt exprs)
+          | other =>
+            throw s!"unsupported elem segment flags {other}"
         m := {
           m with
           elements := elems

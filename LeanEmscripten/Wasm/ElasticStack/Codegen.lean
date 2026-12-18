@@ -82,29 +82,34 @@ def computeTypePositionIndices (ts : Array ValType) : Array Nat := Id.run do
     counts := counts.insert vt (c + 1)
   return out
 
-/-- Scan an `ASStmt` tree to find the maximum number of simultaneous results of each `ValType` at any `.asyncCall`. -/
-partial def collectMaxCallRetCounts (stmts : Array ASStmt) (acc : Std.HashMap ValType Nat)
-    : Std.HashMap ValType Nat := Id.run do
-  let mut m := acc
-  for st in stmts do
-    match st with
-    | .asyncCall _ _ retLocs =>
-      let mut localCounts : Std.HashMap ValType Nat := {}
-      for (_, vt) in retLocs do
-        localCounts := localCounts.insert vt (localCounts.getD vt 0 + 1)
-      for (vt, c) in localCounts.toList do
-        if c > m.getD vt 0 then m := m.insert vt c
-    | .block _ b | .loop _ b | .tryTable _ _ b =>
-      m := collectMaxCallRetCounts b m
-    | .ifElse _ _ tb eb =>
-      m := collectMaxCallRetCounts tb m
-      m := collectMaxCallRetCounts eb m
-    | .tryLegacy _ _ b cs _ =>
-      m := collectMaxCallRetCounts b m
-      for (_, _, cb) in cs do
-        m := collectMaxCallRetCounts cb m
-    | _ => pure ()
-  return m
+/-- Scan an `ASStmt` tree to find the maximum number of simultaneous results of each `ValType` at any `.asyncCall` (total via `fuel`). -/
+def collectMaxCallRetCountsFuel : Nat → Array ASStmt → Std.HashMap ValType Nat → Std.HashMap ValType Nat
+  | 0, _, acc => acc
+  | fuel + 1, stmts, acc => Id.run do
+    let mut m := acc
+    for st in stmts do
+      match st with
+      | .asyncCall _ _ retLocs =>
+        let mut localCounts : Std.HashMap ValType Nat := {}
+        for (_, vt) in retLocs do
+          localCounts := localCounts.insert vt (localCounts.getD vt 0 + 1)
+        for (vt, c) in localCounts.toList do
+          if c > m.getD vt 0 then m := m.insert vt c
+      | .block _ b | .loop _ b | .tryTable _ _ b =>
+        m := collectMaxCallRetCountsFuel fuel b m
+      | .ifElse _ _ tb eb =>
+        m := collectMaxCallRetCountsFuel fuel tb m
+        m := collectMaxCallRetCountsFuel fuel eb m
+      | .tryLegacy _ _ b cs _ =>
+        m := collectMaxCallRetCountsFuel fuel b m
+        for (_, _, cb) in cs do
+          m := collectMaxCallRetCountsFuel fuel cb m
+      | _ => pure ()
+    return m
+
+def collectMaxCallRetCounts (stmts : Array ASStmt) (acc : Std.HashMap ValType Nat)
+    : Std.HashMap ValType Nat :=
+  collectMaxCallRetCountsFuel 16384 stmts acc
 
 /-- Emit instructions to rethrow the pending exception during leaf rewind (`state == 3`). -/
 def emitRewindPendingThrow (spillMemIdx : Nat) (exnMode : ElasticExnMode) : Array Instr := Id.run do
@@ -281,13 +286,17 @@ def isolateCallsForRethrow (ctx : ElasticEmitCtx) (ins : Array Instr) : Array In
     return out
   let restoreInFunc := emitRestoreDepthInCatch ctx
   let zeroDepth : Array Instr := #[.i32Const 0, .globalSet ctx.gDepth]
-  -- Pre-scan for mixed `br_table` (both `< scanDepth` inner targets and `≥ scanDepth` exiting targets)
-  -- so even `.loop` headers opened BEFORE `br_table` emit `zeroDepth` immediately on entry.
+  -- Pre-scan for mixed `br_table` or inner `try_table` (both `< scanDepth` inner targets and `≥ scanDepth`
+  -- exiting targets) so inner loops and `end`/`delegate` points re-zero `gDepth` cleanly (`#42`).
   let mut hasMixedBrTable := false
+  let mut hasInnerTryTable := false
   let mut scanDepth : Nat := 0
   for i in mapped do
     match i with
-    | .block _ | .loop _ | .«if» _ | .tryLegacy _ | .tryTable _ _ =>
+    | .tryTable _ _ =>
+      hasInnerTryTable := true
+      scanDepth := scanDepth + 1
+    | .block _ | .loop _ | .«if» _ | .tryLegacy _ =>
       scanDepth := scanDepth + 1
     | .simple 0x0b | .delegate _ =>
       if scanDepth > 0 then scanDepth := scanDepth - 1
@@ -296,6 +305,7 @@ def isolateCallsForRethrow (ctx : ElasticEmitCtx) (ins : Array Instr) : Array In
       let anyInner := ts.any (· < scanDepth) || defTgt < scanDepth
       if anyExit && anyInner then hasMixedBrTable := true
     | _ => pure ()
+  let needsInnerRezero := hasMixedBrTable || hasInnerTryTable
   let mut out : Array Instr := zeroDepth
   let mut relDepth : Nat := 0
   for i in mapped do
@@ -303,7 +313,7 @@ def isolateCallsForRethrow (ctx : ElasticEmitCtx) (ins : Array Instr) : Array In
     | .loop _ =>
       relDepth := relDepth + 1
       out := out.push i
-      if hasMixedBrTable then
+      if needsInnerRezero then
         out := out ++ zeroDepth
     | .block _ | .«if» _ | .tryLegacy _ | .tryTable _ _ =>
       relDepth := relDepth + 1
@@ -316,7 +326,7 @@ def isolateCallsForRethrow (ctx : ElasticEmitCtx) (ins : Array Instr) : Array In
       out := out.push i
       if relDepth > 0 then
         relDepth := relDepth - 1
-        if hasMixedBrTable then
+        if needsInnerRezero then
           out := out ++ zeroDepth
     | .rethrow d =>
       out := out ++ restoreInFunc |>.push (.rethrow d)
@@ -345,222 +355,228 @@ def isolateCallsForRethrow (ctx : ElasticEmitCtx) (ins : Array Instr) : Array In
   out := out ++ restoreInFunc
   return out
 
-/-- Emit an Elastic-Stack instrumented `ASStmt` list (supports state 0=normal, 1=unwind, 2=rewind-ret, 3=rewind-throw). -/
-partial def emitElasticStmts (ctx : ElasticEmitCtx) (emittedFrames : Array (Option Nat))
-    (stmts : Array ASStmt) : Array Instr := Id.run do
-  let mut out : Array Instr := #[]
-  let mut i := 0
-  while i < stmts.size do
-    if (stmtCallIds stmts[i]!).isEmpty then
-      let mut syncRun : Array ASStmt := #[]
-      while i < stmts.size && (stmtCallIds stmts[i]!).isEmpty do
-        syncRun := syncRun.push stmts[i]!
+/-- Emit an Elastic-Stack instrumented `ASStmt` list (supports state 0=normal, 1=unwind, 2=rewind-ret, 3=rewind-throw; total via `fuel`). -/
+def emitElasticStmtsFuel (ctx : ElasticEmitCtx) : Nat → Array (Option Nat) → Array ASStmt → Array Instr
+  | 0, _, _ => #[]
+  | fuel + 1, emittedFrames, stmts => Id.run do
+    let mut out : Array Instr := #[]
+    let mut i := 0
+    while i < stmts.size do
+      if (stmtCallIds stmts[i]!).isEmpty then
+        let mut syncRun : Array ASStmt := #[]
+        while i < stmts.size && (stmtCallIds stmts[i]!).isEmpty do
+          syncRun := syncRun.push stmts[i]!
+          i := i + 1
+        let efGuard := emittedFrames.push none
+        let mut inner : Array Instr := #[]
+        for s in syncRun do
+          inner := inner ++ emitSyncStmt ctx.blockTypeFor efGuard s (emitElasticTailCall ctx)
+        if !inner.isEmpty then
+          out := out ++ #[.globalGet ctx.gState, .simple 0x45, .«if» .empty] ++ inner ++ #[.simple 0x0b]
+      else
+        let s := stmts[i]!
         i := i + 1
-      let efGuard := emittedFrames.push none
-      let mut inner : Array Instr := #[]
-      for s in syncRun do
-        inner := inner ++ emitSyncStmt ctx.blockTypeFor efGuard s (emitElasticTailCall ctx)
-      if !inner.isEmpty then
-        out := out ++ #[.globalGet ctx.gState, .simple 0x45, .«if» .empty] ++ inner ++ #[.simple 0x0b]
-    else
-      let s := stmts[i]!
-      i := i + 1
-      match s with
-      | .asyncCall cid callIns retLocs =>
-        let efCallIf := emittedFrames.push none
-        let efElseIf := efCallIf.push none
-        let efUnwIf := efElseIf.push none
-        let unwDepth := resolveFrameDepth efUnwIf ctx.unwindFid
+        match s with
+        | .asyncCall cid callIns retLocs =>
+          let efCallIf := emittedFrames.push none
+          let efElseIf := efCallIf.push none
+          let efUnwIf := efElseIf.push none
+          let unwDepth := resolveFrameDepth efUnwIf ctx.unwindFid
 
-        out := out ++ #[
-          .globalGet ctx.gState, .simple 0x45,
-          .localGet ctx.callIdxLocal, .i32Const (cid : Int), .simple 0x46,
-          .simple 0x72,
-          .«if» .empty,
-            .globalGet ctx.gState, .i32Const 0, .simple 0x47,
-            .localGet ctx.isLeafLocal, .i32Const 0, .simple 0x47,
-            .simple 0x71,
-            .«if» .empty
-        ]
-        match ctx.exnMode with
-        | .none =>
           out := out ++ #[
-            .i32Const 0, .globalSet ctx.gState,
+            .globalGet ctx.gState, .simple 0x45,
+            .localGet ctx.callIdxLocal, .i32Const (cid : Int), .simple 0x46,
+            .simple 0x72,
+            .«if» .empty,
+              .globalGet ctx.gState, .i32Const 0, .simple 0x47,
+              .localGet ctx.isLeafLocal, .i32Const 0, .simple 0x47,
+              .simple 0x71,
+              .«if» .empty
+          ]
+          match ctx.exnMode with
+          | .none =>
+            out := out ++ #[
+              .i32Const 0, .globalSet ctx.gState,
+              .i32Const 0, .localSet ctx.callIdxLocal,
+              .i32Const 0, .localSet ctx.isLeafLocal
+            ]
+            let (retOffs, _) := computeStageOffsets (retLocs.map (·.2))
+            for ri in [:retLocs.size] do
+              let (dstLoc, _) := retLocs[ri]!
+              let (off, vt) := retOffs[ri]!
+              out := out ++ emitStageLoadVal ctx.spillMemIdx off vt |>.push (.localSet dstLoc)
+          | _ =>
+            let rethrowIns : Array Instr := match ctx.rethrowPendingFn? with
+              | some rf => #[.call rf]
+              | none => emitRewindPendingThrow ctx.spillMemIdx ctx.exnMode
+            -- Check `gState == 3` once, clear state/callIdx/isLeaf once, then call shared `rethrowPendingFn` (never returns!)
+            out := out ++ #[
+              .globalGet ctx.gState, .i32Const 3, .simple 0x46,
+              .i32Const 0, .globalSet ctx.gState,
+              .i32Const 0, .localSet ctx.callIdxLocal,
+              .i32Const 0, .localSet ctx.isLeafLocal,
+              .«if» .empty
+            ] ++ rethrowIns ++ #[.simple 0x0b]
+            let (retOffs, _) := computeStageOffsets (retLocs.map (·.2))
+            for ri in [:retLocs.size] do
+              let (dstLoc, _) := retLocs[ri]!
+              let (off, vt) := retOffs[ri]!
+              out := out ++ emitStageLoadVal ctx.spillMemIdx off vt |>.push (.localSet dstLoc)
+
+          out := out.push (.simple 0x05) ++ callIns
+          let posIndices := computeTypePositionIndices (retLocs.map (·.2))
+          let mut scratchPairs : Array (Nat × Nat) := #[]
+          for ri in (List.range retLocs.size).reverse do
+            let (dstLoc, vt) := retLocs[ri]!
+            let tmpLoc := ctx.retTmpFor vt posIndices[ri]!
+            out := out.push (.localSet tmpLoc)
+            scratchPairs := scratchPairs.push (tmpLoc, dstLoc)
+          out := out ++ #[
+            .globalGet ctx.gState, .i32Const 1, .simple 0x46,
+            .«if» .empty,
+              .i32Const (cid : Int), .localSet ctx.callIdxLocal,
+              .globalGet ctx.gIsLeaf, .localSet ctx.isLeafLocal,
+              .i32Const 0, .globalSet ctx.gIsLeaf,
+              .br unwDepth,
+            .simple 0x0b,
             .i32Const 0, .localSet ctx.callIdxLocal,
             .i32Const 0, .localSet ctx.isLeafLocal
           ]
-          let (retOffs, _) := computeStageOffsets (retLocs.map (·.2))
-          for ri in [:retLocs.size] do
-            let (dstLoc, _) := retLocs[ri]!
-            let (off, vt) := retOffs[ri]!
-            out := out ++ emitStageLoadVal ctx.spillMemIdx off vt |>.push (.localSet dstLoc)
-        | _ =>
-          let rethrowIns : Array Instr := match ctx.rethrowPendingFn? with
-            | some rf => #[.call rf]
-            | none => emitRewindPendingThrow ctx.spillMemIdx ctx.exnMode
-          -- Check `gState == 3` once, clear state/callIdx/isLeaf once, then call shared `rethrowPendingFn` (never returns!)
-          out := out ++ #[
-            .globalGet ctx.gState, .i32Const 3, .simple 0x46,
-            .i32Const 0, .globalSet ctx.gState,
-            .i32Const 0, .localSet ctx.callIdxLocal,
-            .i32Const 0, .localSet ctx.isLeafLocal,
-            .«if» .empty
-          ] ++ rethrowIns ++ #[.simple 0x0b]
-          let (retOffs, _) := computeStageOffsets (retLocs.map (·.2))
-          for ri in [:retLocs.size] do
-            let (dstLoc, _) := retLocs[ri]!
-            let (off, vt) := retOffs[ri]!
-            out := out ++ emitStageLoadVal ctx.spillMemIdx off vt |>.push (.localSet dstLoc)
+          for (tmpLoc, dstLoc) in scratchPairs do
+            if tmpLoc != dstLoc then
+              out := out.push (.localGet tmpLoc) |>.push (.localSet dstLoc)
+          out := out ++ #[.simple 0x0b, .simple 0x0b]
 
-        out := out.push (.simple 0x05) ++ callIns
-        let posIndices := computeTypePositionIndices (retLocs.map (·.2))
-        let mut scratchPairs : Array (Nat × Nat) := #[]
-        for ri in (List.range retLocs.size).reverse do
-          let (dstLoc, vt) := retLocs[ri]!
-          let tmpLoc := ctx.retTmpFor vt posIndices[ri]!
-          out := out.push (.localSet tmpLoc)
-          scratchPairs := scratchPairs.push (tmpLoc, dstLoc)
-        out := out ++ #[
-          .globalGet ctx.gState, .i32Const 1, .simple 0x46,
-          .«if» .empty,
-            .i32Const (cid : Int), .localSet ctx.callIdxLocal,
-            .globalGet ctx.gIsLeaf, .localSet ctx.isLeafLocal,
-            .i32Const 0, .globalSet ctx.gIsLeaf,
-            .br unwDepth,
-          .simple 0x0b,
-          .i32Const 0, .localSet ctx.callIdxLocal,
-          .i32Const 0, .localSet ctx.isLeafLocal
-        ]
-        for (tmpLoc, dstLoc) in scratchPairs do
-          if tmpLoc != dstLoc then
-            out := out.push (.localGet tmpLoc) |>.push (.localSet dstLoc)
-        out := out ++ #[.simple 0x0b, .simple 0x0b]
+        | .block fid body =>
+          let ids := stmtsCallIds body
+          let efGuard := emittedFrames.push none
+          let efBlk := efGuard.push (some fid)
+          out := out ++
+            #[.globalGet ctx.gState, .simple 0x45] ++
+            emitInCallIdSet ctx.callIdxLocal ids ++
+            #[.simple 0x72, .«if» .empty, .block .empty] ++
+            emitElasticStmtsFuel ctx fuel efBlk body ++
+            #[.simple 0x0b, .simple 0x0b]
 
-      | .block fid body =>
-        let ids := stmtsCallIds body
-        let efGuard := emittedFrames.push none
-        let efBlk := efGuard.push (some fid)
-        out := out ++
-          #[.globalGet ctx.gState, .simple 0x45] ++
-          emitInCallIdSet ctx.callIdxLocal ids ++
-          #[.simple 0x72, .«if» .empty, .block .empty] ++
-          emitElasticStmts ctx efBlk body ++
-          #[.simple 0x0b, .simple 0x0b]
+        | .loop fid body =>
+          let ids := stmtsCallIds body
+          let efGuard := emittedFrames.push none
+          let efLoop := efGuard.push (some fid)
+          out := out ++
+            #[.globalGet ctx.gState, .simple 0x45] ++
+            emitInCallIdSet ctx.callIdxLocal ids ++
+            #[.simple 0x72, .«if» .empty, .loop .empty] ++
+            emitElasticStmtsFuel ctx fuel efLoop body ++
+            #[.simple 0x0b, .simple 0x0b]
 
-      | .loop fid body =>
-        let ids := stmtsCallIds body
-        let efGuard := emittedFrames.push none
-        let efLoop := efGuard.push (some fid)
-        out := out ++
-          #[.globalGet ctx.gState, .simple 0x45] ++
-          emitInCallIdSet ctx.callIdxLocal ids ++
-          #[.simple 0x72, .«if» .empty, .loop .empty] ++
-          emitElasticStmts ctx efLoop body ++
-          #[.simple 0x0b, .simple 0x0b]
+        | .ifElse fid condLoc thenBody elseBody =>
+          let thenIds := stmtsCallIds thenBody
+          let elseIds := stmtsCallIds elseBody
+          let allIds := thenIds ++ elseIds
+          let efGuard := emittedFrames.push none
+          let efIf := efGuard.push (some fid)
+          out := out ++
+            #[.globalGet ctx.gState, .simple 0x45] ++
+            emitInCallIdSet ctx.callIdxLocal allIds ++
+            #[.simple 0x72, .«if» .empty]
+          let condExpr : Array Instr :=
+            if thenIds.isEmpty then
+              #[.globalGet ctx.gState, .simple 0x45, .localGet condLoc, .simple 0x45, .simple 0x45, .simple 0x71]
+            else
+              #[.globalGet ctx.gState, .simple 0x45, .localGet condLoc, .simple 0x45, .simple 0x45, .simple 0x71,
+                .globalGet ctx.gState, .i32Const 2, .simple 0x4f] ++
+              emitInCallIdSet ctx.callIdxLocal thenIds ++
+              #[.simple 0x71, .simple 0x72]
+          out := out ++ condExpr ++ #[.«if» .empty] ++ emitElasticStmtsFuel ctx fuel efIf thenBody
+          if !elseBody.isEmpty then
+            out := out ++ #[.simple 0x05] ++ emitElasticStmtsFuel ctx fuel efIf elseBody
+          out := out ++ #[.simple 0x0b, .simple 0x0b]
 
-      | .ifElse fid condLoc thenBody elseBody =>
-        let thenIds := stmtsCallIds thenBody
-        let elseIds := stmtsCallIds elseBody
-        let allIds := thenIds ++ elseIds
-        let efGuard := emittedFrames.push none
-        let efIf := efGuard.push (some fid)
-        out := out ++
-          #[.globalGet ctx.gState, .simple 0x45] ++
-          emitInCallIdSet ctx.callIdxLocal allIds ++
-          #[.simple 0x72, .«if» .empty]
-        let condExpr : Array Instr :=
-          if thenIds.isEmpty then
-            #[.globalGet ctx.gState, .simple 0x45, .localGet condLoc, .simple 0x45, .simple 0x45, .simple 0x71]
-          else
-            #[.globalGet ctx.gState, .simple 0x45, .localGet condLoc, .simple 0x45, .simple 0x45, .simple 0x71,
-              .globalGet ctx.gState, .i32Const 2, .simple 0x4f] ++
-            emitInCallIdSet ctx.callIdxLocal thenIds ++
-            #[.simple 0x71, .simple 0x72]
-        out := out ++ condExpr ++ #[.«if» .empty] ++ emitElasticStmts ctx efIf thenBody
-        if !elseBody.isEmpty then
-          out := out ++ #[.simple 0x05] ++ emitElasticStmts ctx efIf elseBody
-        out := out ++ #[.simple 0x0b, .simple 0x0b]
+        | .tryTable fid catches body =>
+          let ids := stmtsCallIds body
+          let efGuard := emittedFrames.push none
+          out := out ++
+            #[.globalGet ctx.gState, .simple 0x45] ++
+            emitInCallIdSet ctx.callIdxLocal ids ++
+            #[.simple 0x72, .«if» .empty] ++
+            emitElasticTryTableCore ctx.blockTypeFor efGuard fid catches (emitRestoreDepthInCatch ctx)
+              (fun efBody => emitElasticStmtsFuel ctx fuel efBody body) ++
+            #[.simple 0x0b]
 
-      | .tryTable fid catches body =>
-        let ids := stmtsCallIds body
-        let efGuard := emittedFrames.push none
-        out := out ++
-          #[.globalGet ctx.gState, .simple 0x45] ++
-          emitInCallIdSet ctx.callIdxLocal ids ++
-          #[.simple 0x72, .«if» .empty] ++
-          emitElasticTryTableCore ctx.blockTypeFor efGuard fid catches (emitRestoreDepthInCatch ctx)
-            (fun efBody => emitElasticStmts ctx efBody body) ++
-          #[.simple 0x0b]
-
-      | .tryLegacy fid caughtArmLocal body catches delegateFid =>
-        let bodyIds := stmtsCallIds body
-        let catchesIds := catches.foldl (init := #[]) fun acc (_, _, cb) => acc ++ stmtsCallIds cb
-        let allIds := bodyIds ++ catchesIds
-        let efGuard := emittedFrames.push none
-        out := out ++
-          #[.globalGet ctx.gState, .simple 0x45] ++
-          emitInCallIdSet ctx.callIdxLocal allIds ++
-          #[.simple 0x72, .«if» .empty]
-        match delegateFid with
-        | some dFid =>
-          let dDepth := resolveFrameDepth efGuard dFid
-          let efTry := efGuard.push (some fid)
-          out := out ++ #[.tryLegacy .empty] ++ emitElasticStmts ctx efTry body ++ #[.delegate dDepth, .simple 0x0b]
-        | none =>
-          let hasUntypedCatchRethrow := catches.any fun (tagOpt, _, cb) =>
-            tagOpt.isNone && stmtsHasRethrow fid cb
-          if catchesIds.isEmpty || hasUntypedCatchRethrow then
+        | .tryLegacy fid caughtArmLocal body catches delegateFid =>
+          let bodyIds := stmtsCallIds body
+          let catchesIds := catches.foldl (init := #[]) fun acc (_, _, cb) => acc ++ stmtsCallIds cb
+          let allIds := bodyIds ++ catchesIds
+          let efGuard := emittedFrames.push none
+          out := out ++
+            #[.globalGet ctx.gState, .simple 0x45] ++
+            emitInCallIdSet ctx.callIdxLocal allIds ++
+            #[.simple 0x72, .«if» .empty]
+          match delegateFid with
+          | some dFid =>
+            let dDepth := resolveFrameDepth efGuard dFid
             let efTry := efGuard.push (some fid)
-            out := out ++ #[.tryLegacy .empty] ++ emitElasticStmts ctx efTry body
-            for (tagOpt, cLocs, cBody) in catches do
-              out := out.push (match tagOpt with | some t => .catchLegacy t | none => .simple 0x19)
-              for ri in (List.range cLocs.size).reverse do
-                out := out.push (.localSet cLocs[ri]!.1)
-              out := out ++ emitRestoreDepthInCatch ctx
-              let syncIns := cBody.foldl (init := #[]) fun acc st => acc ++ emitSyncStmt ctx.blockTypeFor efTry st
-              out := out ++ isolateCallsForRethrow ctx syncIns
-            out := out ++ #[.simple 0x0b, .simple 0x0b]
-          else
-            let efOuterBlk := efGuard.push (some fid)
-            out := out.push (.block .empty)
-            out := out ++
-              #[.globalGet ctx.gState, .simple 0x45] ++
-              emitInCallIdSet ctx.callIdxLocal bodyIds ++
-              #[.simple 0x72, .«if» .empty,
-                .globalGet ctx.gState, .simple 0x45, .«if» .empty,
-                  .i32Const 0, .localSet caughtArmLocal,
-                .simple 0x0b]
-            let efTryIf := efOuterBlk.push none
-            let efTry := efTryIf.push none
-            out := out ++ #[.tryLegacy .empty] ++ emitElasticStmts ctx efTry body
-            for ci in [:catches.size] do
-              let (tagOpt, cLocs, _) := catches[ci]!
-              out := out.push (match tagOpt with | some t => .catchLegacy t | none => .simple 0x19)
-              for ri in (List.range cLocs.size).reverse do
-                out := out.push (.localSet cLocs[ri]!.1)
-              out := out ++ emitRestoreDepthInCatch ctx
-              out := out ++ #[.i32Const ((ci + 1) : Int), .localSet caughtArmLocal]
-            out := out ++ #[.simple 0x0b, .simple 0x0b]
-            for ci in [:catches.size] do
-              let (tagOpt, cLocs, cBody0) := catches[ci]!
-              let cBody := match tagOpt with
-                | some t => rewriteRethrow fid t cLocs cBody0
-                | none => cBody0
-              let armIds := stmtsCallIds cBody
-              let condArm : Array Instr :=
-                #[.globalGet ctx.gState, .simple 0x45,
-                  .localGet caughtArmLocal, .i32Const ((ci + 1) : Int), .simple 0x46,
-                  .simple 0x71] ++
-                (if armIds.isEmpty then #[]
-                 else
-                   #[.globalGet ctx.gState, .i32Const 2, .simple 0x4f] ++
-                   emitInCallIdSet ctx.callIdxLocal armIds ++
-                   #[.simple 0x71, .simple 0x72])
-              let efArmIf := efOuterBlk.push none
-              out := out ++ condArm ++ #[.«if» .empty] ++ emitElasticStmts ctx efArmIf cBody ++ #[.simple 0x0b]
-            out := out ++ #[.simple 0x0b, .simple 0x0b]
-      | _ => pure ()
-  return out
+            out := out ++ #[.tryLegacy .empty] ++ emitElasticStmtsFuel ctx fuel efTry body ++ #[.delegate dDepth, .simple 0x0b]
+          | none =>
+            let hasUntypedCatchRethrow := catches.any fun (tagOpt, _, cb) =>
+              tagOpt.isNone && stmtsHasRethrow fid cb
+            let hasDelegToThis := stmtsHasDelegateTo fid body
+            if catchesIds.isEmpty || hasUntypedCatchRethrow || hasDelegToThis then
+              let efTry := efGuard.push (some fid)
+              out := out ++ #[.tryLegacy .empty] ++ emitElasticStmtsFuel ctx fuel efTry body
+              for (tagOpt, cLocs, cBody) in catches do
+                out := out.push (match tagOpt with | some t => .catchLegacy t | none => .simple 0x19)
+                for ri in (List.range cLocs.size).reverse do
+                  out := out.push (.localSet cLocs[ri]!.1)
+                out := out ++ emitRestoreDepthInCatch ctx
+                let syncIns := cBody.foldl (init := #[]) fun acc st => acc ++ emitSyncStmt ctx.blockTypeFor efTry st
+                out := out ++ isolateCallsForRethrow ctx syncIns
+              out := out ++ #[.simple 0x0b, .simple 0x0b]
+            else
+              let efOuterBlk := efGuard.push (some fid)
+              out := out.push (.block .empty)
+              out := out ++
+                #[.globalGet ctx.gState, .simple 0x45] ++
+                emitInCallIdSet ctx.callIdxLocal bodyIds ++
+                #[.simple 0x72, .«if» .empty,
+                  .globalGet ctx.gState, .simple 0x45, .«if» .empty,
+                    .i32Const 0, .localSet caughtArmLocal,
+                  .simple 0x0b]
+              let efTryIf := efOuterBlk.push none
+              let efTry := efTryIf.push none
+              out := out ++ #[.tryLegacy .empty] ++ emitElasticStmtsFuel ctx fuel efTry body
+              for ci in [:catches.size] do
+                let (tagOpt, cLocs, _) := catches[ci]!
+                out := out.push (match tagOpt with | some t => .catchLegacy t | none => .simple 0x19)
+                for ri in (List.range cLocs.size).reverse do
+                  out := out.push (.localSet cLocs[ri]!.1)
+                out := out ++ emitRestoreDepthInCatch ctx
+                out := out ++ #[.i32Const ((ci + 1) : Int), .localSet caughtArmLocal]
+              out := out ++ #[.simple 0x0b, .simple 0x0b]
+              for ci in [:catches.size] do
+                let (tagOpt, cLocs, cBody0) := catches[ci]!
+                let cBody := match tagOpt with
+                  | some t => rewriteRethrow fid t cLocs cBody0
+                  | none => cBody0
+                let armIds := stmtsCallIds cBody
+                let condArm : Array Instr :=
+                  #[.globalGet ctx.gState, .simple 0x45,
+                    .localGet caughtArmLocal, .i32Const ((ci + 1) : Int), .simple 0x46,
+                    .simple 0x71] ++
+                  (if armIds.isEmpty then #[]
+                   else
+                     #[.globalGet ctx.gState, .i32Const 2, .simple 0x4f] ++
+                     emitInCallIdSet ctx.callIdxLocal armIds ++
+                     #[.simple 0x71, .simple 0x72])
+                let efArmIf := efOuterBlk.push none
+                out := out ++ condArm ++ #[.«if» .empty] ++ emitElasticStmtsFuel ctx fuel efArmIf cBody ++ #[.simple 0x0b]
+              out := out ++ #[.simple 0x0b, .simple 0x0b]
+        | _ => pure ()
+    return out
+
+def emitElasticStmts (ctx : ElasticEmitCtx) (emittedFrames : Array (Option Nat))
+    (stmts : Array ASStmt) : Array Instr :=
+  emitElasticStmtsFuel ctx 16384 emittedFrames stmts
 
 /--
 Pure arithmetic specification of `$__elastic_ensure(needed)` capacity & overflow checks
@@ -744,12 +760,12 @@ def buildDispatchChunkBody (m : WasmModule) (spillMemIdx gState : Nat)
   instrs := instrs.push (.simple 0x0b)
   return { locals := decls, instrs := instrs }
 
-/-- Emit binary-search dispatch over `chunkFuncs[lo..hi)` on `chunkIdxLocal` (max nesting ≤ log2(numChunks)!). -/
-partial def emitChunkBinarySearch (chunkFuncs : Array Nat) (chunkIdxLocal localIdxLocal curStateLocal : Nat)
+/-- Emit binary-search dispatch over `chunkFuncs[lo..hi)` on `chunkIdxLocal` (max nesting ≤ log2(numChunks), total via `hi - lo`!). -/
+def emitChunkBinarySearch (chunkFuncs : Array Nat) (chunkIdxLocal localIdxLocal curStateLocal : Nat)
     (lo hi : Nat) : Array Instr :=
-  if hi <= lo then #[.simple 0x00]
-  else if lo + 1 == hi then
-    #[.localGet localIdxLocal, .localGet curStateLocal, .call chunkFuncs[lo]!]
+  if h1 : hi <= lo then #[.simple 0x00]
+  else if h2 : lo + 1 = hi then
+    #[.localGet localIdxLocal, .localGet curStateLocal, .call (chunkFuncs[lo]?.getD 0)]
   else
     let mid := (lo + hi) / 2
     #[.localGet chunkIdxLocal, .i32Const (mid : Int), .simple 0x49, .«if» .empty] ++
@@ -757,6 +773,10 @@ partial def emitChunkBinarySearch (chunkFuncs : Array Nat) (chunkIdxLocal localI
     #[.simple 0x05] ++
     emitChunkBinarySearch chunkFuncs chunkIdxLocal localIdxLocal curStateLocal mid hi ++
     #[.simple 0x0b]
+termination_by hi - lo
+decreasing_by
+  all_goals simp_wf
+  all_goals omega
 
 /--
 Build the flat `__elastic_trampoline(initNextFn : i32) -> ()` loop.
