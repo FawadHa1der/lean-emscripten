@@ -329,9 +329,18 @@ def auditEnvAxioms
   let checkConst (modLabel : String) (cn : Name) (isProofMod : Bool) (r : AxiomAuditReport)
       : CoreM AxiomAuditReport := do
     let mut r := { r with auditedConsts := r.auditedConsts + 1 }
-    let cnStr := cn.toString
-    let isLeanGeneratedCtorIdx := cnStr.endsWith ".ctorIdx"
-    let isLeanGeneratedCtorIdxImpl := cnStr.endsWith ".ctorIdx._impl"
+    let isInductiveParent (parent : Name) : Bool :=
+      match env.find? parent with
+      | some (.inductInfo _) => true
+      | _ => false
+    let isLeanGeneratedCtorIdx : Bool :=
+      match cn with
+      | .str parent "ctorIdx" => isInductiveParent parent
+      | _ => false
+    let isLeanGeneratedCtorIdxImpl : Bool :=
+      match cn with
+      | .str (.str parent "ctorIdx") "_impl" => isInductiveParent parent
+      | _ => false
     -- Reject user `@[implemented_by]` / `@[extern]` runtime-override loopholes across ALL audited modules
     if let some implFn := Lean.Compiler.getImplementedBy? env cn then
       if !(isLeanGeneratedCtorIdx && implFn == Name.str cn "_impl") then

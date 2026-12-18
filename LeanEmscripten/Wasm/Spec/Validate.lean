@@ -428,6 +428,18 @@ def validateInstr (ctx : ModuleValidationCtx) (locals : Array ValType) (fnResult
     | some defTarget => do
       let (_, st0) ← popOpd st (.known .i32)
       let defTys := defTarget.labelTypes
+      -- Pop actual operand stack types once (reverse order matches Wasm stack top-first)
+      let mut curSt := st0
+      let mut poppedRev : Array VType := Array.mkEmpty defTys.size
+      for idx in [:defTys.size] do
+        let k := defTys.size - 1 - idx
+        match defTys[k]? with
+        | some dt =>
+          let (actual, nextSt) ← popOpd curSt (.known dt)
+          poppedRev := poppedRev.push actual
+          curSt := nextSt
+        | none => pure ()
+      -- Verify EVERY target label matches arity AND every popped stack value is compatible with it (FA1 + FA11!)
       for lbl in labels do
         match getCtrlAt st0 lbl with
         | none => throw s!"br_table label depth {lbl} out of bounds"
@@ -435,15 +447,14 @@ def validateInstr (ctx : ModuleValidationCtx) (locals : Array ValType) (fnResult
           let tTys := t.labelTypes
           if tTys.size != defTys.size then
             throw "br_table target label arity mismatch"
-          -- Check exact label type compatibility across all br_table targets (FA1!)
-          for k in [:defTys.size] do
-            match tTys[k]?, defTys[k]? with
-            | some lt, some dt =>
-              if !valTypeCompat lt dt then
+          for idx in [:defTys.size] do
+            let k := defTys.size - 1 - idx
+            match tTys[k]?, poppedRev[idx]? with
+            | some lt, some actual =>
+              if !vtypeCompat actual (.known lt) then
                 throw "br_table target label type mismatch"
             | _, _ => pure ()
-      let st1 ← popOpds st0 defTys
-      .ok (markUnreachable st1)
+      .ok (markUnreachable curSt)
   | .call fidx =>
     match ctx.mod.getFunctionType? fidx with
     | none => .error s!"out-of-bounds call target {fidx}"
@@ -789,22 +800,27 @@ def validateInstr (ctx : ModuleValidationCtx) (locals : Array ValType) (fnResult
         let (_, s2) ← popOpd s1 (.known .i64)
         let (_, s3) ← popOpd s2 (.known addrTy)
         .ok (pushOpd s3 (.known .i32))
-      else if sub >= 0x10 && sub <= 0x16 then do -- atomic.load: pops addr -> pushes val
-        let (_, s1) ← popOpd st (.known addrTy)
-        .ok (pushOpd s1 .any)
-      else if sub >= 0x17 && sub <= 0x1d then do -- atomic.store: pops val, addr -> pushes nothing
-        let (_, s1) ← popOpd st .any
-        let (_, s2) ← popOpd s1 (.known addrTy)
-        .ok s2
-      else if sub >= 0x48 && sub <= 0x4e then do -- cmpxchg: pops repl, expected, addr -> pushes old
-        let (_, s1) ← popOpd st .any
-        let (_, s2) ← popOpd s1 .any
-        let (_, s3) ← popOpd s2 (.known addrTy)
-        .ok (pushOpd s3 .any)
-      else do -- atomic rmw: pops val, addr -> pushes old
-        let (_, s1) ← popOpd st .any
-        let (_, s2) ← popOpd s1 (.known addrTy)
-        .ok (pushOpd s2 .any)
+      else if sub >= 0x10 && sub <= 0x4e then
+        let off := (sub - 0x10) % 7
+        let valTy : ValType := if off == 0 || off == 2 || off == 3 then .i32 else .i64
+        if sub <= 0x16 then do -- atomic.load: pops addr -> pushes valTy
+          let (_, s1) ← popOpd st (.known addrTy)
+          .ok (pushOpd s1 (.known valTy))
+        else if sub <= 0x1d then do -- atomic.store: pops valTy, addr -> pushes nothing
+          let (_, s1) ← popOpd st (.known valTy)
+          let (_, s2) ← popOpd s1 (.known addrTy)
+          .ok s2
+        else if sub >= 0x48 then do -- cmpxchg: pops repl:valTy, expected:valTy, addr -> pushes valTy
+          let (_, s1) ← popOpd st (.known valTy)
+          let (_, s2) ← popOpd s1 (.known valTy)
+          let (_, s3) ← popOpd s2 (.known addrTy)
+          .ok (pushOpd s3 (.known valTy))
+        else do -- atomic rmw (0x1e..0x47): pops valTy, addr -> pushes valTy
+          let (_, s1) ← popOpd st (.known valTy)
+          let (_, s2) ← popOpd s1 (.known addrTy)
+          .ok (pushOpd s2 (.known valTy))
+      else
+        .error s!"unknown atomic memory sub-opcode 0xfe {sub}"
   | .gcNoImm _ => do
     let s1 ← popAnyOpds 1 st
     .ok (pushOpd s1 .any)
@@ -855,17 +871,28 @@ def validateInstr (ctx : ModuleValidationCtx) (locals : Array ValType) (fnResult
   | .brOnNull depth =>
     match getCtrlAt st depth with
     | none => .error s!"br_on_null depth {depth} out of bounds"
-    | some _ => do
+    | some target => do
       let (t, s1) ← popOpd st .any
       if !isRefVType t then .error "br_on_null expects a reference type"
-      else .ok (pushOpd s1 t)
+      else do
+        -- On branch (null), passes target.labelTypes; on fallthrough, leaves target.labelTypes + non-null ref (FA12!)
+        let s2 ← popOpds s1 target.labelTypes
+        .ok (pushOpd (pushOpds s2 target.labelTypes) t)
   | .brOnNonNull depth =>
     match getCtrlAt st depth with
     | none => .error s!"br_on_non_null depth {depth} out of bounds"
-    | some _ => do
-      let (t, s1) ← popOpd st .any
-      if !isRefVType t then .error "br_on_non_null expects a reference type"
-      else .ok s1
+    | some target => do
+      let ts := target.labelTypes
+      match ts[ts.size - 1]? with
+      | none => .error "br_on_non_null target label must expect a reference type"
+      | some lastTy =>
+        let (t, s1) ← popOpd st .any
+        if !isRefVType t then .error "br_on_non_null expects a reference type"
+        else if !vtypeCompat t (.known lastTy) then .error "br_on_non_null ref incompatible with target label"
+        else do
+          let prefixTys := ts.extract 0 (ts.size - 1)
+          let s2 ← popOpds s1 prefixTys
+          .ok (pushOpds s2 prefixTys)
 
 /-- Validate a complete defined function body `(ft, body)` under `ctx` (`0 partial`, `0 !`). -/
 def validateFuncBody (ctx : ModuleValidationCtx) (ft : FuncType) (body : FuncBody) : Except String Unit := do
@@ -889,9 +916,10 @@ def validateFuncBody (ctx : ModuleValidationCtx) (ft : FuncType) (body : FuncBod
   if st.opdCount != ft.results.size then
     throw "residual operands at end of function body"
 
-/-- Validate a module-level constant expression and verify its result type against `expectedOpt` (FA7!). -/
+/-- Validate a module-level constant expression and verify its result type against `expectedOpt` (FA7 + FA9!).
+    `maxGlobalIdx` restricts `global.get` to strictly earlier / imported immutable globals (preventing self/forward refs). -/
 def validateConstExpr (ctx : ModuleValidationCtx) (expr : Array Instr)
-    (expectedOpt : Option ValType := none) : Except String Unit := do
+    (expectedOpt : Option ValType := none) (maxGlobalIdx : Nat := ctx.numGlobals) : Except String Unit := do
   let mut stk : List VType := []
   let mut sawGc := false
   for ins in expr do
@@ -911,6 +939,8 @@ def validateConstExpr (ctx : ModuleValidationCtx) (expr : Array Instr)
       | .known .i64 :: .known .i64 :: rest => stk := .known .i64 :: rest
       | _ => throw "const expr i64 extended-const operand type mismatch"
     | .globalGet g =>
+      if g >= maxGlobalIdx then
+        throw s!"const expr global.get {g} references self or forward-declared global (limit {maxGlobalIdx})"
       match ctx.globalTypes[g]? with
       | some (vt, false) => stk := .known vt :: stk
       | some (_, true) => throw s!"const expr global.get {g} references mutable global"
@@ -982,7 +1012,7 @@ def validateWasmModule (m : WasmModule) : Except String Unit := do
       if !validValType ctx.numTypes tt.elemType then throw s!"table {idx} invalid elemType"
       if !validTableLimits tt.limits then throw s!"table {idx} invalid limits"
       if let some (some initExpr) := m.tableInitExprs[idx]? then
-        validateConstExpr ctx initExpr (some tt.elemType)
+        validateConstExpr ctx initExpr (some tt.elemType) ctx.numGlobals
 
   -- 6. Defined memories (catches MEMORY64=2 unclamped max > 65536, #28!)
   for idx in [:m.memories.size] do
@@ -995,11 +1025,13 @@ def validateWasmModule (m : WasmModule) : Except String Unit := do
     if !m.isFuncTypeAt tt.typeIdx then
       throw s!"tag type index {tt.typeIdx} invalid"
 
-  -- 8. Defined globals (checks init expr result type matches g.valType, FA7!)
-  for g in m.globals do
-    if !validValType ctx.numTypes g.valType then
-      throw "global invalid ValType"
-    validateConstExpr ctx g.init (some g.valType)
+  -- 8. Defined globals (checks init expr result type matches g.valType, FA7 + FA9 no self/forward refs!)
+  let numImpGlobals := m.numImportedGlobals
+  for gIdx in [:m.globals.size] do
+    if let some g := m.globals[gIdx]? then
+      if !validValType ctx.numTypes g.valType then
+        throw "global invalid ValType"
+      validateConstExpr ctx g.init (some g.valType) (numImpGlobals + gIdx)
 
   -- 9. Exports (bounds + unique export names, FA3!)
   let mut seenExports : Std.HashSet String := {}
@@ -1023,25 +1055,27 @@ def validateWasmModule (m : WasmModule) : Except String Unit := do
         throw s!"start function {s} must have signature () -> ()"
     | none => throw s!"start function {s} missing function type"
 
-  -- 11. Element segments (ALL 8 structured forms, #29!)
+  -- 11. Element segments (ALL 8 structured forms, #29 + FA10 typed elem exprs!)
   for el in m.elements do
     for fi in el.collectFuncIndices do
       if fi >= ctx.numFuncs then throw s!"elem segment func index {fi} out of bounds"
     match el with
     | .activeFuncs off _ | .activeExprs off _ =>
       match ctx.tblIndexTys[0]? with
-      | some idxTy => validateConstExpr ctx off (some idxTy)
+      | some idxTy => validateConstExpr ctx off (some idxTy) ctx.numGlobals
       | none => throw "active elem segment references missing table 0"
     | .activeTableFuncs tidx off _ _ | .activeTableExprs tidx off _ _ =>
       match ctx.tblIndexTys[tidx]? with
-      | some idxTy => validateConstExpr ctx off (some idxTy)
+      | some idxTy => validateConstExpr ctx off (some idxTy) ctx.numGlobals
       | none => throw s!"active elem segment table index {tidx} out of bounds"
     | .passiveExprs rt _ | .declarativeExprs rt _ =>
       if !validValType ctx.numTypes rt then throw "elem segment invalid refType"
     | _ => pure ()
     match el with
-    | .activeExprs _ exprs | .passiveExprs _ exprs | .activeTableExprs _ _ _ exprs | .declarativeExprs _ exprs =>
-      for e in exprs do validateConstExpr ctx e none
+    | .activeExprs _ exprs =>
+      for e in exprs do validateConstExpr ctx e (some .funcref) ctx.numGlobals
+    | .passiveExprs rt exprs | .activeTableExprs _ _ rt exprs | .declarativeExprs rt exprs =>
+      for e in exprs do validateConstExpr ctx e (some rt) ctx.numGlobals
     | _ => pure ()
 
   -- 12. Data segments & DataCount consistency

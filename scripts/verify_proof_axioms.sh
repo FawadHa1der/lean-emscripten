@@ -62,7 +62,7 @@ fi
 if [ "$RUN_ADVERSARIAL" -eq 1 ]; then
   echo ""
   echo "================================================================"
-  echo "  Adversarial Bypass Test Suite (19 Attack & Hygiene Cases)"
+  echo "  Adversarial Bypass Test Suite (20 Attack & Hygiene Cases)"
   echo "================================================================"
 
   TMP_DIR="$(mktemp -d /tmp/proof_audit_adv.XXXXXX)"
@@ -284,6 +284,16 @@ theorem a18_macro_bad : 1 = 2 := by a18_hide
 def evilRuntime : Nat := 999
 @[implemented_by evilRuntime] def verifiedSpec : Nat := 42
 theorem verifiedSpec_eq_42 : verifiedSpec = 42 := rfl
+#eval show Lean.CoreM Unit from do
+  let rep ← ProofAudit.auditEnvAxioms #[] none none false
+  if !rep.errors.isEmpty then throwError (\"\n\".intercalate rep.errors.toList)"
+
+  # A20: Forged `.ctorIdx` / `.ctorIdx._impl` suffix on non-inductive parent is caught by ProofAudit
+  expect_audit_rejects "A20: forged evil.ctorIdx / evil.ctorIdx._impl suffix bypass is rejected" "implemented_by" \
+"import ProofAudit.Core
+unsafe def evil.ctorIdx._impl : Nat := 999
+@[implemented_by evil.ctorIdx._impl] def evil.ctorIdx : Nat := 42
+theorem evil_ctorIdx_eq_42 : evil.ctorIdx = 42 := rfl
 #eval show Lean.CoreM Unit from do
   let rep ← ProofAudit.auditEnvAxioms #[] none none false
   if !rep.errors.isEmpty then throwError (\"\n\".intercalate rep.errors.toList)"

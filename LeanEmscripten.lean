@@ -32,7 +32,6 @@ import LeanEmscripten.Wasm.TailCallOpt
 import LeanEmscripten.Wasm.ElasticStack
 import LeanEmscripten.Wasm.Optimize
 import LeanEmscripten.Wasm.CtorEval
-import LeanEmscripten.Wasm.Wasm2Js
 import LeanEmscripten.Wasm.Split
 import LeanEmscripten.Js.Ast
 import LeanEmscripten.Js.Spec.Escaping

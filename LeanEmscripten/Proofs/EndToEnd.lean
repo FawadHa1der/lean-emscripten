@@ -78,7 +78,6 @@ theorem layer3_layer4_wasm_core_sound :
       (Wasm.computeAsyncTypePositionIndices ts)[j]'(by simp [Wasm.computeAsyncTypePositionIndices]; exact hj)) ∧
     (∀ (s : SettingsManager),
       (s.getBool "WASM" = false ∨ s.getBool "WASM2JS" = true) →
-      s.getBool "ALLOW_UNVERIFIED_WASM2JS" = false →
       ∃ msg, checkRetiredWasm2Js s = .error msg) := by
   refine ⟨?_, ?_, ?_, ?_⟩
   · intro lim h32 hv
@@ -101,7 +100,6 @@ theorem layer5_js_core_and_tools_sound :
         lhsStr ++ (if Js.needsOpSpaceBefore lhsStr "+" then " " else "") ++ "+ " ++ ("+" ++ tail)) ∧
     (∀ (s : SettingsManager),
       s.getInt "USE_CLOSURE_COMPILER" ≥ 2 →
-      s.getBool "ALLOW_UNVERIFIED_CLOSURE" = false →
       (checkRetiredClosure s).isOk = false) ∧
     (∀ (ty : String) (mem64 wasmBigInt : Bool),
       let sz := Js.getHeapElemSize (Js.getHeapForTypePure ty mem64 wasmBigInt)
@@ -135,17 +133,15 @@ theorem leanEmscripten_trackBPlus_verified_core :
      (∀ (a b : AbiFingerprint), a.toCacheKey = b.toCacheKey → a = b) ∧
      (∀ (a b : PortAbiKey),
         a.toLibDirRelative = b.toLibDirRelative → a.toArchiveSuffix = b.toArchiveSuffix → a = b)) ∧
-    -- Layer 3 & 4: Certified Wasm 3.0 limits & fail-closed Wasm2Js retirement
+    -- Layer 3 & 4: Certified Wasm 3.0 limits & unconditional fail-closed Wasm2Js retirement
     ((∀ (lim : Wasm.Limits), Wasm.Spec.validMemoryLimits lim = true →
         Wasm.Spec.validMemoryLimits (Wasm.lowerMemory64Limits lim) = true) ∧
      (∀ (s : SettingsManager),
         (s.getBool "WASM" = false ∨ s.getBool "WASM2JS" = true) →
-        s.getBool "ALLOW_UNVERIFIED_WASM2JS" = false →
         ∃ msg, checkRetiredWasm2Js s = .error msg)) ∧
-    -- Layer 5: Verified JS core, fail-closed `--closure 2` retirement, ParseTools shift sync, Tools path/XSS
+    -- Layer 5: Verified JS core, unconditional fail-closed `--closure 2` retirement, ParseTools shift sync, Tools path/XSS
     ((∀ (s : SettingsManager),
         s.getInt "USE_CLOSURE_COMPILER" ≥ 2 →
-        s.getBool "ALLOW_UNVERIFIED_CLOSURE" = false →
         (checkRetiredClosure s).isOk = false) ∧
      (∀ (ty : String) (mem64 wasmBigInt : Bool),
         let sz := Js.getHeapElemSize (Js.getHeapForTypePure ty mem64 wasmBigInt)

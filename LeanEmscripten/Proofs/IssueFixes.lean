@@ -12,7 +12,6 @@ import LeanEmscripten.Js.Modules
 import LeanEmscripten.Js.Optimizer
 import LeanEmscripten.Wasm.SizePasses
 import LeanEmscripten.Wasm.Optimize
-import LeanEmscripten.Wasm.Wasm2Js
 import LeanEmscripten.Proofs.Encodings
 
 namespace LeanEmscripten.Proofs
@@ -36,7 +35,7 @@ zero custom axioms, zero `Lean.ofReduceBool`):
   strictly valid in `radix` (any invalid digit forces `none`, never `some 0`), and
   `maybeDisableFilesystem` preserves `SYSCALLS_REQUIRE_FILESYSTEM` whenever `__syscall_umask` is
   imported or `FS` is in `EXPORTED_RUNTIME_METHODS`.
-- **Issue #4 (`Js/Optimizer.lean`, `Building.lean`, `SystemLibs.lean`)**: All six fail-closed JS AST
+- **Issue #4 (`Js/Optimizer.lean`, `Building.lean`, `SystemLibs.lean`)**: All five fail-closed JS AST
   optimizer passes (`*Checked`) universally reject unparseable JS; `wasmLdUndefSymbolFlags` NEVER
   emits `--allow-undefined` and emits `--import-undefined` iff `!ERROR_ON_UNDEFINED_SYMBOLS &&
   !hasImportDynamic`; `demangleExportSyms` gates `__cxa_demangle` strictly on `DEMANGLE_SUPPORT`;
@@ -58,8 +57,6 @@ zero custom axioms, zero `Lean.ofReduceBool`):
 - **Issue #7 (`Config.lean`)**: `checkAssetsVersionDecision` succeeds with no warning on exact
   match, fails closed on missing or mismatched `emscripten-version.txt` by default, and emits an
   explicit warning under `allowMismatch = true`.
-- **Bonus (`Wasm/Wasm2Js.lean`)**: `emitLocalTeeStep` always pushes an immutable fresh temporary
-  `t{c}` (never mutable `l{li}`), preventing lazy stack aliasing.
 -/
 
 -- ============================================================================
@@ -592,24 +589,23 @@ theorem maybeDisableFilesystem_preserves_umask_and_fs (s : SettingsManager) (imp
 /-- **Theorem 116 (Issue #4 — All Primary Checked JS AST Optimizer Passes Universally Fail Closed)**:
 For **every** string `jsCode` on which `Js.parseJsProgram jsCode = .error err`, all five primary
 checked AST passes (`runHeapTransformChecked`, `simplifyJsAstChecked`, `runJsDceChecked`,
-`runClosureOptimizeChecked`, `emitDceGraphChecked`) MUST return `.error` (never silently return
+`minifyJsAstChecked`, `emitDceGraphChecked`) MUST return `.error` (never silently return
 `jsCode` unchanged!). -/
 theorem js_checked_passes_fail_closed (jsCode err : String)
     (hErr : Js.parseJsProgram jsCode = .error err)
     (kind : Js.HeapTransformKind) (minify aggressive : Bool)
-    (externs : Std.HashSet String)
     (wasmExports : Array String) (wasmImports : Array (String × String))
     (roots : Std.HashSet String) :
     (Js.runHeapTransformChecked jsCode kind).isOk = false ∧
     (Js.simplifyJsAstChecked jsCode minify).isOk = false ∧
     (Js.runJsDceChecked jsCode aggressive).isOk = false ∧
-    (Js.runClosureOptimizeChecked jsCode aggressive externs).isOk = false ∧
+    (Js.minifyJsAstChecked jsCode).isOk = false ∧
     (Js.emitDceGraphChecked jsCode wasmExports wasmImports roots).isOk = false := by
   refine ⟨?_, ?_, ?_, ?_, ?_⟩
   · unfold Js.runHeapTransformChecked; rw [hErr]; rfl
   · unfold Js.simplifyJsAstChecked; rw [hErr]; rfl
   · unfold Js.runJsDceChecked; rw [hErr]; rfl
-  · unfold Js.runClosureOptimizeChecked; rw [hErr]; rfl
+  · unfold Js.minifyJsAstChecked; rw [hErr]; rfl
   · unfold Js.emitDceGraphChecked; simp [hErr, Except.isOk, Except.toBool, Bind.bind, Except.bind]
 
 private theorem deadDefs_loop_nonempty (xs : List String) (s0 : Std.HashSet String)
@@ -1545,47 +1541,6 @@ theorem assetsVersion_policy_sound (emRoot : System.FilePath) (expected : String
       have hne' : ver ≠ expected := fun h => hne (congrArg some h)
       have hbeq : (ver == expected) = false := beq_false_of_ne hne'
       simp [checkAssetsVersionDecision, hbeq]
-
--- ============================================================================
--- Bonus Fix (`Wasm2Js.lean`): `local.tee` Never Aliases Mutable Local `l{li}`
--- ============================================================================
-
-/-- **Theorem 129 (Bonus — `Wasm2Js.emitLocalTeeStep` Never Pushes Mutable Local Name `l{li}`)**:
-For **every** local index `li`, RHS expression `v`, and temporary counter `tmpCounter`:
-`Wasm.emitLocalTeeStep li v tmpCounter` materializes `v` into `var t{tmpCounter} = {v};`,
-assigns `l{li} = t{tmpCounter};`, increments `tmpCounter`, and pushes `t{tmpCounter}` — which
-is provably distinct from mutable `l{li}`! -/
-theorem wasm2js_localTee_no_mutable_alias (li : Nat) (v : String) (tmpCounter : Nat) :
-    let res := Wasm.emitLocalTeeStep li v tmpCounter
-    res.1 = #[s!"  var t{tmpCounter} = {v};", s!"  l{li} = t{tmpCounter};"] ∧
-    res.2.1 = s!"t{tmpCounter}" ∧
-    res.2.1 ≠ s!"l{li}" ∧
-    res.2.2 = tmpCounter + 1 := by
-  refine ⟨?_, rfl, ?_, rfl⟩
-  · unfold Wasm.emitLocalTeeStep
-    simp only [Array.mk.injEq, List.cons.injEq, and_true]
-    constructor
-    · apply String.toList_injective
-      change ("  var " ++ ("t" ++ toString tmpCounter) ++ " = " ++ v ++ ";").toList =
-             ("  var t" ++ toString tmpCounter ++ " = " ++ v ++ ";").toList
-      simp [String.toList_append]
-    · apply String.toList_injective
-      change ("  l" ++ toString li ++ " = " ++ ("t" ++ toString tmpCounter) ++ ";").toList =
-             ("  l" ++ toString li ++ " = t" ++ toString tmpCounter ++ ";").toList
-      simp [String.toList_append]
-  · intro heq
-    unfold Wasm.emitLocalTeeStep at heq
-    dsimp only at heq
-    have hlist := congrArg String.toList heq
-    have ht : (s!"t{tmpCounter}").toList.head? = some 't' := by
-      change ("t" ++ toString tmpCounter).toList.head? = some 't'
-      simp [String.toList_append]
-    have hl : (s!"l{li}").toList.head? = some 'l' := by
-      change ("l" ++ toString li).toList.head? = some 'l'
-      simp [String.toList_append]
-    have hh := congrArg List.head? hlist
-    rw [ht, hl] at hh
-    cases hh
 
 -- ============================================================================
 -- Cold-Cache `libc-mt.a` Fix (`SystemLibs.lean`): `pthread_create.c` Mailbox Guard

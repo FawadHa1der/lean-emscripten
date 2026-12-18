@@ -73,8 +73,7 @@ private def isExcluded (path : String) (excludes : Array String) : Bool := Id.ru
     (preserving root `"/"`), collapse duplicate `/`, and ensure a leading `"/"`.
     Directly proved in `Proofs/JsCoreAndTools.lean`. -/
 def normalizeVirtualDstPath (dStr : String) : String :=
-  let d1 := if dStr.startsWith "./" then strDrop dStr 2 else dStr
-  let segs := (d1.splitOn "/").filter (!·.isEmpty)
+  let segs := (dStr.splitOn "/").filter (fun s => !s.isEmpty && s != ".")
   if segs.isEmpty then "/"
   else "/" ++ "/".intercalate segs
 

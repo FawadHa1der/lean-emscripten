@@ -28,10 +28,13 @@ Proves all P0 security & HTML/HTTP containment invariants directly over producti
   contains `<`, `>`, `&`, U+2028, or U+2029 (#55).
 - **SEC-6 (`escapeJsSingleQuoteChars_safe`)**: `escapeJsSingleQuoteChars` output NEVER
   contains raw `<`, `>`, `\n`, `\r`, U+2028, or U+2029 (#37).
-- **SEC-7 (`escapeInlineScriptChars_no_close_script`)**: `escapeInlineScriptChars` output
+- **SEC-7 (`escapeInlineScriptChars_no_close_script`)**: `escapeInlineScriptChars` (the `List Char`
+  spec called by `escapeInlineScript` whenever `hasCloseScriptBytes` detects `</script`) output
   NEVER contains `</script` (case-insensitively) anywhere (#37).
-- **SEC-8 (`spliceCharsSinglePass_preserves_inserted_value`)**: Single-pass placeholder
-  splicing emits substituted payloads verbatim without rescanning (#37).
+- **SEC-8 (`spliceCharsSinglePass_preserves_inserted_value`)**: Single-pass `List Char` placeholder
+  splice spec emits substituted payloads verbatim without rescanning (`splicePlaceholdersSinglePass`
+  implements the same single-pass algorithm directly on template slices without `List Char` payload
+  conversion, #37).
 - **SEC-9 (`expandMinimalRuntimeHtml_inlined_invariant`)**: `MINIMAL_RUNTIME` only reports
   `inlined = true` when `singleFile = true` and `jsCodeOpt = some _` (#45).
 -/

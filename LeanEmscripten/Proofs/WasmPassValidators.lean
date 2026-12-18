@@ -40,8 +40,8 @@ Proves directly over production definitions:
   decrements top-level escaping `.rethrow (d + 1)` to `.rethrow d` (preventing `#9` EH depth bugs).
 - **WP-7** (`computeAsyncTypePositionIndices_injective`, `#40`): Proves `Asyncify.computeAsyncTypePositionIndices`
   assigns strictly distinct scratch-local indices to identical multi-value return types.
-- **WP-8** (`checkRetiredWasm2Js_fails_closed`, `#26`): Proves `Link.checkRetiredWasm2Js` fails closed
-  whenever `WASM = false` or `WASM2JS = true` and `ALLOW_UNVERIFIED_WASM2JS = false`.
+- **WP-8** (`checkRetiredWasm2Js_fails_closed`, `#26`): Proves `Link.checkRetiredWasm2Js`
+  unconditionally fails closed whenever `WASM = false` or `WASM2JS = true`.
 - **WP-9** (`applyFullAsyncifyPassChecked_idempotent_when_instrumented`, `#40`): Proves
   `Asyncify.applyFullAsyncifyPassChecked` returns `.ok m` verbatim when `asyncify_start_unwind` is
   already exported.
@@ -259,17 +259,16 @@ theorem computeAsyncTypePositionIndices_injective (ts : Array ValType)
 -- WP-8: Fail-Closed Retirement of Legacy `-sWASM=0` / `-sWASM2JS=1` (`#26`)
 -- ============================================================================
 
-/-- **Theorem WP-8 (`checkRetiredWasm2Js` Fails Closed by Default, `#26`)**:
-Whenever `WASM=0` OR `WASM2JS=1` and `ALLOW_UNVERIFIED_WASM2JS` is not explicitly enabled,
-`Link.checkRetiredWasm2Js s` ALWAYS returns `.error _` (never silently emits unverified Wasm2Js). -/
+/-- **Theorem WP-8 (`checkRetiredWasm2Js` Unconditionally Fails Closed, `#26`)**:
+Whenever `WASM=0` OR `WASM2JS=1`, `Link.checkRetiredWasm2Js s` ALWAYS returns `.error _`
+(legacy `Wasm2Js` has been removed from Track B+ Verified Core). -/
 theorem checkRetiredWasm2Js_fails_closed (s : SettingsManager)
-    (hLegacy : s.getBool "WASM" = false ∨ s.getBool "WASM2JS" = true)
-    (hNoOptIn : s.getBool "ALLOW_UNVERIFIED_WASM2JS" = false) :
+    (hLegacy : s.getBool "WASM" = false ∨ s.getBool "WASM2JS" = true) :
     ∃ msg, checkRetiredWasm2Js s = .error msg := by
   unfold checkRetiredWasm2Js
   rcases hLegacy with hWasm0 | hW2j1
-  · simp [hWasm0, hNoOptIn]
-  · simp [hW2j1, hNoOptIn]
+  · simp [hWasm0]
+  · simp [hW2j1]
 
 -- ============================================================================
 -- WP-9: Checked Asyncify Pass Idempotence (`#40`)

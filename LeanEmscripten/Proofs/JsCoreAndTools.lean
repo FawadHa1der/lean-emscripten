@@ -28,10 +28,9 @@ Machine-checked theorems directly proving the production Phase 4 functions in
 - **JS-3 (`#47`):** `Js.stmtEndsWithOpenIf` universally detects nested open `if` statements
   inside `while`/`for`/`labeled`/`if-else`, and `printStmtAux` universally wraps any open-`if`
   `then`-branch in `{...}` when an `else` branch is present.
-- **JS-4 (`#48`):** `checkRetiredClosure` fails closed for EVERY `SettingsManager` whenever
-  `USE_CLOSURE_COMPILER ≥ 2` and `ALLOW_UNVERIFIED_CLOSURE = false` (while `--closure 1`
-  runs verified safe AST minification + JSDCE for drop-in parity); `minifyJsAstChecked`
-  fails closed whenever `parseJsProgram` returns `.error`.
+- **JS-4 (`#48`):** `checkRetiredClosure` unconditionally fails closed for EVERY `SettingsManager`
+  whenever `USE_CLOSURE_COMPILER ≥ 2` (while `--closure 1` runs verified safe AST minification +
+  JSDCE for drop-in parity); `minifyJsAstChecked` fails closed whenever `parseJsProgram` returns `.error`.
 - **JS-5 (`#49`):** `Js.getHeapElemSize` / `Js.getHeapShiftForSize` are universally
   synchronized with `Js.getHeapForTypePure` across ALL `(ty, mem64, wasmBigInt)`:
   element size is in `{1, 2, 4, 8}` and `1 <<< shift = size`.
@@ -138,24 +137,22 @@ theorem printStmtAux_wraps_openIf_cons (fuel : Nat) (test : Js.JsExpr) (cons alt
 -- JS-4 (#48): Custom Closure `--closure 2` retirement & AST minifier fail-closed
 -- ============================================================================
 
-/-- **JS-4a (#48)**: `checkRetiredClosure` fails closed for EVERY `SettingsManager` whenever
-    `USE_CLOSURE_COMPILER ≥ 2` and `ALLOW_UNVERIFIED_CLOSURE = false`. -/
+/-- **JS-4a (#48)**: `checkRetiredClosure` unconditionally fails closed for EVERY `SettingsManager`
+    whenever `USE_CLOSURE_COMPILER ≥ 2`. -/
 theorem checkRetiredClosure_failClosed (s : SettingsManager)
-    (hClos : s.getInt "USE_CLOSURE_COMPILER" ≥ 2)
-    (hNoOptIn : s.getBool "ALLOW_UNVERIFIED_CLOSURE" = false) :
+    (hClos : s.getInt "USE_CLOSURE_COMPILER" ≥ 2) :
     (checkRetiredClosure s).isOk = false := by
   unfold checkRetiredClosure
-  have hCond : (decide (s.getInt "USE_CLOSURE_COMPILER" ≥ 2) && !s.getBool "ALLOW_UNVERIFIED_CLOSURE") = true := by
-    simp [hClos, hNoOptIn]
-  simp [hCond, Except.isOk, Except.toBool]
+  simp [hClos, Except.isOk, Except.toBool]
 
-/-- **JS-4b (#48)**: `checkRetiredClosure` succeeds when the user explicitly opts in
-    with `ALLOW_UNVERIFIED_CLOSURE = true`. -/
-theorem checkRetiredClosure_allows_optIn (s : SettingsManager)
-    (hOptIn : s.getBool "ALLOW_UNVERIFIED_CLOSURE" = true) :
+/-- **JS-4b (#48)**: `checkRetiredClosure` permits `--closure 0` and drop-in `--closure 1`
+    (which runs verified safe AST minification + JSDCE). -/
+theorem checkRetiredClosure_allows_closure1_or_off (s : SettingsManager)
+    (hLe : s.getInt "USE_CLOSURE_COMPILER" < 2) :
     checkRetiredClosure s = .ok () := by
   unfold checkRetiredClosure
-  simp [hOptIn]
+  have hCond : ¬ (s.getInt "USE_CLOSURE_COMPILER" ≥ 2) := by omega
+  simp [hCond]
 
 /-- **JS-4c (#48)**: `Js.minifyJsAstChecked` fails closed whenever `parseJsProgram` fails. -/
 theorem minifyJsAstChecked_failClosed (jsCode err : String)
@@ -188,9 +185,7 @@ theorem normalizeVirtualDstPath_startsWith_slash (d : String) :
     (Tools.normalizeVirtualDstPath d).startsWith "/" = true := by
   unfold Tools.normalizeVirtualDstPath
   dsimp only
-  split <;> split
-  · simp
-  · exact startsWith_prepend "/" _
+  split
   · simp
   · exact startsWith_prepend "/" _
 

@@ -488,8 +488,6 @@ def SettingsManager.load (emscriptenRoot : System.FilePath) : IO SettingsManager
     ("ERROR_ON_SIGNATURE_MISMATCH",   .bool false),
     ("WASM_NO_INLINE_FUNCS",          .list #[]),
     ("MIMALLOC_NEW_THROWS",           .bool false),
-    ("ALLOW_UNVERIFIED_WASM2JS",      .bool false),
-    ("ALLOW_UNVERIFIED_CLOSURE",      .bool false),
     ("VALIDATE_WASM",                 .bool false)
   ]
   for (k, v) in extDefaults do

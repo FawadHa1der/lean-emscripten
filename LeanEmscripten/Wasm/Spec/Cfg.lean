@@ -117,7 +117,30 @@ def verifyBlockEntryMatchesInstrs (instrs : Array Instr) (blk : CfgBlockEntry) :
       | .tryTable => match instrs[blk.startPc]? with | some (.tryTable _ _) => true | _ => false)) &&
   blk.catches.all (fun cpc => cpc <= instrs.size)
 
-/-- Verify every active block entry in `blocksAt` independently matches `instrs` and `if` frames match their opener PC. -/
+/-- Check whether `blocksAt[nextPc]` opens a frame of `(expectedKind, openerPc)` (allowing an immediate nested `if` frame on top). -/
+private def nextStackOpens (instrs : Array Instr) (blocksAt : Array (List CfgBlockEntry))
+    (nextPc openerPc : Nat) (expectedKind : CtrlKind) : Bool :=
+  match instrs[nextPc]?, blocksAt[nextPc]? with
+  | some (.«if» _), some (_ :: snd :: _) => snd.kind == expectedKind && snd.startPc == openerPc
+  | some _, some (top :: _) => top.kind == expectedKind && top.startPc == openerPc
+  | _, _ => false
+
+/-- Check whether `blocksAt[nextPc]` has stack depth `expectedLen` (accounting for an immediate `if` pushing on its own PC). -/
+private def nextStackHasDepth (instrs : Array Instr) (blocksAt : Array (List CfgBlockEntry))
+    (nextPc expectedLen : Nat) : Bool :=
+  match instrs[nextPc]?, blocksAt[nextPc]? with
+  | some (.«if» _), some st => st.length == expectedLen + 1
+  | some _, some st => st.length == expectedLen
+  | _, _ => false
+
+/--
+Verify every active block entry in `blocksAt` independently matches `instrs`:
+- Every `CfgBlockEntry` matches its opener at `startPc`, closer at `endPc`, and optional `elsePc`.
+- Every `block`/`loop`/`if`/`tryLegacy`/`tryTable` opener pushes a matching frame.
+- Every `catchLegacy`/`catch_all` at `pc` targets an active `tryLegacy` frame whose try-body entry
+  records `pc + 1` in `catches` (preventing forged empty `catches := #[]`).
+- Every `end`/`delegate` at `pc` matches `top.endPc` (or function end) and pops cleanly at `pc + 1`.
+-/
 def verifyBlocksAtMatchesInstrs (instrs : Array Instr) (blocksAt : Array (List CfgBlockEntry)) : Bool :=
   (List.range instrs.size).all fun pc =>
     match instrs[pc]?, blocksAt[pc]? with
@@ -125,6 +148,33 @@ def verifyBlocksAtMatchesInstrs (instrs : Array Instr) (blocksAt : Array (List C
       stack.all (verifyBlockEntryMatchesInstrs instrs) &&
       match ins with
       | .«if» _ => match stack with | top :: _ => top.kind == .«if» && top.startPc == pc | [] => false
+      | .block _ => nextStackOpens instrs blocksAt (pc + 1) pc .block
+      | .loop _ => nextStackOpens instrs blocksAt (pc + 1) pc .loop
+      | .tryLegacy _ => nextStackOpens instrs blocksAt (pc + 1) pc .tryLegacy
+      | .tryTable _ _ => nextStackOpens instrs blocksAt (pc + 1) pc .tryTable
+      | .catchLegacy _ | .simple 0x19 =>
+        match stack with
+        | top :: _ =>
+          top.kind == .tryLegacy && top.startPc < pc && pc < top.endPc &&
+          let entryPc := top.startPc + 1
+          match blocksAt[entryPc]? with
+          | some entryStack => entryStack.any (fun b => b.catches.contains (pc + 1))
+          | none => false
+        | [] => false
+      | .simple 0x0b =>
+        match stack with
+        | top :: rest =>
+          let endMatch := (top.kind == .func && pc + 1 == instrs.size) || top.endPc == pc
+          let popMatch := if pc + 1 < instrs.size then nextStackHasDepth instrs blocksAt (pc + 1) rest.length else true
+          endMatch && popMatch
+        | [] => false
+      | .delegate _ =>
+        match stack with
+        | top :: rest =>
+          let endMatch := top.kind == .tryLegacy && top.endPc == pc
+          let popMatch := if pc + 1 < instrs.size then nextStackHasDepth instrs blocksAt (pc + 1) rest.length else true
+          endMatch && popMatch
+        | [] => false
       | _ => true
     | _, _ => false
 

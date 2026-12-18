@@ -1,10 +1,10 @@
 namespace LeanEmscripten
 
 /-!
-# Audited POSIX Syscall Boundary (`SysIO`), Pure Path Containment & `MockFS` Model
+# Audited POSIX Syscall Boundary (`SysIO`) & Pure Path Containment
 
-Separates security-critical path containment and symlink-safe filesystem traversal
-into a 100% pure, total, zero-`partial`, zero-`!` Functional Core that is directly
+Separates security-critical path containment and atomic file writing into a
+100% pure, total, zero-`partial`, zero-`!` Functional Core that is directly
 verified in `LeanEmscripten/Proofs/Security.lean`.
 -/
 

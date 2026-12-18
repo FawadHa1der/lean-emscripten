@@ -344,6 +344,19 @@ def updateSettingsGlue (s : SettingsManager) (md : Wasm.Metadata)
     defInc := defInc.push "$stringToUTF8OnStack"
   if hasMain && mainReadsParams then
     defInc := defInc.push (if cur.getBool "MEMORY64" then "$HEAPU64" else "$HEAPU32")
+  -- Match upstream `tools/link.py:add_implicit_heap_deps`: runtime scaffolding files
+  -- (`runtime_stack_check.js`, `runtime_common.js`, `memoryprofiler.js`) access heap views directly.
+  if cur.getBool "MAIN_MODULE" || cur.getBool "EXPORT_ALL" || cur.getBool "SAFE_HEAP" then
+    defInc := defInc ++ #["$getValue", "$setValue", "$HEAP8", "$HEAPU8", "$HEAP16", "$HEAPU16",
+      "$HEAP32", "$HEAPU32", "$HEAPF32", "$HEAPF64"]
+    if cur.getBool "WASM_BIGINT" || cur.getBool "MEMORY64" then
+      defInc := defInc ++ #["$HEAP64", "$HEAPU64"]
+  else
+    if cur.getInt "STACK_OVERFLOW_CHECK" != 0 then
+      defInc := defInc ++ #["$HEAP32", "$HEAPU32"]
+    if cur.getBool "MEMORYPROFILER" || cur.getBool "ALLOW_MEMORY_GROWTH" ||
+       cur.getBool "RUNTIME_DEBUG" || cur.getInt "ASSERTIONS" != 0 then
+      defInc := defInc.push "$HEAP8"
   if !md.invokeFuncs.isEmpty then
     defInc := defInc ++ #["$getWasmTableEntry", "$stackSave", "$stackRestore"]
   for depStr in md.jsDeps do

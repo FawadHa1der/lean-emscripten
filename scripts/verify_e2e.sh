@@ -650,19 +650,16 @@ int main(void) {
 }
 EOF
 if ! "$BIN/emcc" -O1 "$T8/rich_w2j.c" -sWASM=0 -o "$T8/w2j_blocked.js" >"$T8/w2j_blocked.log" 2>&1 \
-    && grep -q "ALLOW_UNVERIFIED_WASM2JS" "$T8/w2j_blocked.log"; then
-  pass "Track B+ bare -sWASM=0 fails closed without -sALLOW_UNVERIFIED_WASM2JS=1"
+    && grep -q "removed in Track B+ Verified Core" "$T8/w2j_blocked.log"; then
+  pass "Track B+ -sWASM=0 unconditionally fails closed with actionable guidance"
 else
-  fail "Track B+ bare -sWASM=0 fail-closed" "$(tail -n 4 "$T8/w2j_blocked.log" | tr '\n' ' ')"
+  fail "Track B+ -sWASM=0 fail-closed" "$(tail -n 4 "$T8/w2j_blocked.log" | tr '\n' ' ')"
 fi
-if "$BIN/emcc" -O1 "$T8/rich_w2j.c" -sWASM=0 -sALLOW_UNVERIFIED_WASM2JS=1 -o "$T8/w2j.js" >"$T8/w2j.log" 2>&1; then
-  if [[ ! -f "$T8/w2j.wasm" && -f "$T8/w2j.js" ]]; then
-    check_eq "WASM=0 (Wasm2Js) rich printf+malloc+switch+recursion without .wasm" "$("$NODE_BIN" "$T8/w2j.js" 2>&1)" "w2j_rich=120,150"
-  else
-    fail "WASM=0" ".wasm still present or .js missing"
-  fi
+if ! "$BIN/emcc" -O1 "$T8/rich_w2j.c" -sWASM2JS=1 -o "$T8/w2j2_blocked.js" >"$T8/w2j2_blocked.log" 2>&1 \
+    && grep -q "internal setting" "$T8/w2j2_blocked.log"; then
+  pass "Track B+ -sWASM2JS=1 fails closed as internal setting"
 else
-  fail "WASM=0 compile" "$(tail -n 6 "$T8/w2j.log" | tr '\n' ' ')"
+  fail "Track B+ -sWASM2JS=1 fail-closed" "$(tail -n 4 "$T8/w2j2_blocked.log" | tr '\n' ' ')"
 fi
 
 cat > "$T8/pt.c" <<'EOF'
@@ -1168,7 +1165,6 @@ run_check "isolated emcc -O0" run_isolated "$BIN/emcc" -O0 "$T1/bench.c" -o "$T1
 run_check "isolated emcc -O2" run_isolated "$BIN/emcc" -O2 "$T1/bench.c" -o "$T10/out/iso_o2.js"
 run_check "isolated emcc -O3 -gsource-map" run_isolated "$BIN/emcc" -O3 -g -gsource-map "$T1/bench.c" -o "$T10/out/iso_o3.js"
 run_check "isolated emcc -sSINGLE_FILE=1" run_isolated "$BIN/emcc" -O1 -sSINGLE_FILE=1 "$T5/hello.c" -o "$T10/out/iso_single.js"
-run_check "isolated emcc -sWASM=0 (rich Wasm2Js)" run_isolated "$BIN/emcc" -O1 -sWASM=0 -sALLOW_UNVERIFIED_WASM2JS=1 "$T8/rich_w2j.c" -o "$T10/out/iso_w2j.js"
 run_check "isolated emcc --preload-file" run_isolated "$BIN/emcc" -O1 --preload-file "$T7/assets@/data" "$T7/readfs.c" -o "$T10/out/iso_pre.js"
 run_check "isolated em++ -O2 -fwasm-exceptions" run_isolated "$BIN/em++" -O2 -fwasm-exceptions "$T3/eh.cpp" -o "$T10/out/iso_eh.js"
 run_check "isolated emcc -sMEMORY64=2 lowering" run_isolated "$BIN/emcc" -O1 -sMEMORY64=2 "$T8/m64_2.c" -o "$T10/out/iso_m64_2.js"
@@ -1191,7 +1187,6 @@ check_eq "isolated emcc -O3 --closure 1 output matches upstream" "$("$NODE_BIN" 
 check_eq "isolated emcc -O2 -sASYNCIFY=1 output" "$("$NODE_BIN" "$T10/out/iso_async.js" 2>&1)" "hi=42"
 check_eq "isolated emcc -sWASMFS=1 output" "$("$NODE_BIN" "$T10/out/iso_wasmfs.js" 2>&1)" "hi=42"
 check_eq "isolated emcc SINGLE_FILE=1 output" "$("$NODE_BIN" "$T10/out/iso_single.js" 2>&1)" "hi=42"
-check_eq "isolated emcc WASM=0 rich output" "$("$NODE_BIN" "$T10/out/iso_w2j.js" 2>&1)" "w2j_rich=120,150"
 check_eq "isolated emcc MEMORY64=2 output" "$("$NODE_BIN" "$T10/out/iso_m64_2.js" 2>&1)" "m64_2_ptr=8"
 check_eq "isolated emcc fpcast-emu output" "$("$NODE_BIN" "$T10/out/iso_fpcast.js" 2>&1)" "fpcast=40"
 check_eq "isolated emcc minified output" "$("$NODE_BIN" "$T10/out/iso_min.js" 2>&1)" "hi=42"
@@ -1298,24 +1293,6 @@ if "$BIN/emcc" -O2 -sMEMORY64=2 -msimd128 "$T11/m64_simd.c" -o "$T11/m64_simd.js
   check_eq "P2 MEMORY64=2 + SIMD output" "$("$NODE_BIN" "$T11/m64_simd.js" 2>&1)" "m64_simd=8:11,22,33,44"
 else
   fail "P2 MEMORY64=2 + SIMD compile" "$(tail -n 6 "$T11/m64_simd.log" | tr '\n' ' ')"
-fi
-
-cat > "$T11/w2js_simd.c" <<'EOF'
-#include <stdio.h>
-#include <wasm_simd128.h>
-int main(void) {
-  float a[4] = {1.0f, 2.0f, 3.0f, 4.0f};
-  float c[4] = {0};
-  v128_t va = wasm_v128_load(a);
-  wasm_v128_store(c, wasm_f32x4_add(va, va));
-  printf("w2js_simd=%.1f,%.1f,%.1f,%.1f\n", c[0], c[1], c[2], c[3]);
-  return 0;
-}
-EOF
-if "$BIN/emcc" -O1 -sWASM=0 -sALLOW_UNVERIFIED_WASM2JS=1 -msimd128 "$T11/w2js_simd.c" -o "$T11/w2js_simd.js" >"$T11/w2js_simd.log" 2>&1; then
-  check_eq "P2 Wasm2Js scalarized SIMD output" "$("$NODE_BIN" "$T11/w2js_simd.js" 2>&1)" "w2js_simd=2.0,4.0,6.0,8.0"
-else
-  fail "P2 Wasm2Js SIMD compile" "$(tail -n 6 "$T11/w2js_simd.log" | tr '\n' ' ')"
 fi
 
 SZ_WASM_O0=$(wc -c < "$T1/lean_c_O0.wasm")
@@ -1636,10 +1613,10 @@ fi
 
 # 11e. Phase P5: Production Pure Lean JS Optimizer & --closure 1/2 Pipeline (--closure 1 drop-in + --closure 2 fail-closed)
 if ! "$BIN/emcc" -O3 --closure 2 "$T1/bench.c" -o "$T11/clos2_blocked.js" >"$T11/clos2_blocked.log" 2>&1 \
-    && grep -q "ALLOW_UNVERIFIED_CLOSURE" "$T11/clos2_blocked.log"; then
-  pass "Track B+ bare --closure 2 fails closed without -sALLOW_UNVERIFIED_CLOSURE=1"
+    && grep -q "removed in Track B+ Verified Core" "$T11/clos2_blocked.log"; then
+  pass "Track B+ --closure 2 unconditionally fails closed with actionable guidance"
 else
-  fail "Track B+ bare --closure 2 fail-closed" "$(tail -n 4 "$T11/clos2_blocked.log" | tr '\n' ' ')"
+  fail "Track B+ --closure 2 fail-closed" "$(tail -n 4 "$T11/clos2_blocked.log" | tr '\n' ' ')"
 fi
 SZ_JS_O0=$(wc -c < "$T1/lean_c_O0.js")
 if "$BIN/emcc" -O3 --closure 1 "$T1/bench.c" -o "$T11/clos1.js" >"$T11/clos1.log" 2>&1; then
@@ -1652,12 +1629,6 @@ if "$BIN/emcc" -O3 --closure 1 "$T1/bench.c" -o "$T11/clos1.js" >"$T11/clos1.log
   fi
 else
   fail "P5 --closure 1 compile" "$(tail -n 6 "$T11/clos1.log" | tr '\n' ' ')"
-fi
-
-if "$BIN/emcc" -O3 --closure 2 -sALLOW_UNVERIFIED_CLOSURE=1 "$T1/bench.c" -o "$T11/clos2.js" >"$T11/clos2.log" 2>&1; then
-  check_eq "P5 --closure 2 matches upstream stdout" "$("$NODE_BIN" "$T11/clos2.js" hello 2>&1)" "$REF_C_OUT"
-else
-  fail "P5 --closure 2 compile" "$(tail -n 6 "$T11/clos2.log" | tr '\n' ' ')"
 fi
 
 if "$BIN/emcc" -O3 --closure 1 -sMODULARIZE=1 "$T5/hello.c" -o "$T11/clos_mod.js" >"$T11/clos_mod.log" 2>&1; then
@@ -1841,49 +1812,6 @@ else
   fail "G2 ASYNCIFY=1 + legacy Wasm EH compile" "$(tail -n 6 "$T11/g2_aeh_leg.log" | tr '\n' ' ')"
 fi
 
-cat > "$T11/g2_w2j_simd.c" <<'EOF'
-#include <stdio.h>
-#include <wasm_simd128.h>
-__attribute__((noinline)) int simd_work(int a, int b) {
-  v128_t va = wasm_i32x4_make(a, a+1, a+2, a+3);
-  v128_t vb = wasm_i32x4_make(b, b*2, b*3, b*4);
-  v128_t vc = wasm_i32x4_add(va, vb);
-  v128_t vd = wasm_i32x4_shl(vc, 1);
-  v128_t cmp = wasm_i32x4_gt(vd, wasm_i32x4_splat(10));
-  int bm = wasm_i32x4_bitmask(cmp);
-  v128_t fa = wasm_f32x4_make(1.5f, 2.5f, 3.5f, 4.5f);
-  v128_t fb = wasm_f32x4_mul(fa, wasm_f32x4_splat(2.0f));
-  int fsum = (int)(wasm_f32x4_extract_lane(fb, 0) + wasm_f32x4_extract_lane(fb, 3));
-  return wasm_i32x4_extract_lane(vd, 2) + bm * 100 + fsum * 1000;
-}
-int main(void) { printf("W2J_SIMD=%d\n", simd_work(3, 4)); return 0; }
-EOF
-if "$BIN/emcc" -O1 -msimd128 -sWASM=0 -sALLOW_UNVERIFIED_WASM2JS=1 "$T11/g2_w2j_simd.c" -o "$T11/g2_w2j_simd.js" >"$T11/g2_w2j_simd.log" 2>&1; then
-  check_eq "G2 Wasm2Js + SIMD128 (i32x4/shl/gt/bitmask/f32x4)" "$("$NODE_BIN" "$T11/g2_w2j_simd.js" 2>&1)" "W2J_SIMD=13534"
-else
-  fail "G2 Wasm2Js + SIMD128 compile" "$(tail -n 6 "$T11/g2_w2j_simd.log" | tr '\n' ' ')"
-fi
-
-cat > "$T11/g2_w2j_eh.cpp" <<'EOF'
-#include <cstdio>
-#include <stdexcept>
-__attribute__((noinline)) void boom(int x) { if (x == 7) throw std::runtime_error("w2j-boom"); }
-int main() {
-  try { boom(7); } catch (const std::runtime_error& e) { printf("W2J_EH=%s\n", e.what()); }
-  return 0;
-}
-EOF
-if "$BIN/em++" -O1 -fwasm-exceptions -sWASM_LEGACY_EXCEPTIONS=0 -sWASM=0 -sALLOW_UNVERIFIED_WASM2JS=1 "$T11/g2_w2j_eh.cpp" -o "$T11/g2_w2j_eh.js" >"$T11/g2_w2j_eh.log" 2>&1; then
-  check_eq "G2 Wasm2Js + modern try_table Wasm EH" "$("$NODE_BIN" "$T11/g2_w2j_eh.js" 2>&1)" "W2J_EH=w2j-boom"
-else
-  fail "G2 Wasm2Js + modern Wasm EH compile" "$(tail -n 6 "$T11/g2_w2j_eh.log" | tr '\n' ' ')"
-fi
-if "$BIN/em++" -O1 -fwasm-exceptions -sWASM_LEGACY_EXCEPTIONS=1 -sWASM=0 -sALLOW_UNVERIFIED_WASM2JS=1 "$T11/g2_w2j_eh.cpp" -o "$T11/g2_w2j_eh_leg.js" >"$T11/g2_w2j_eh_leg.log" 2>&1; then
-  check_eq "G2 Wasm2Js + legacy try/catch Wasm EH" "$("$NODE_BIN" "$T11/g2_w2j_eh_leg.js" 2>&1)" "W2J_EH=w2j-boom"
-else
-  fail "G2 Wasm2Js + legacy Wasm EH compile" "$(tail -n 6 "$T11/g2_w2j_eh_leg.log" | tr '\n' ' ')"
-fi
-
 cat > "$T11/g2_w2j_m64.c" <<'EOF'
 #include <stdio.h>
 #include <stdlib.h>
@@ -1895,7 +1823,7 @@ int main(void) {
   return 0;
 }
 EOF
-if ! "$BIN/emcc" -O1 -sMEMORY64=1 -sWASM=0 -sALLOW_UNVERIFIED_WASM2JS=1 "$T11/g2_w2j_m64.c" -o "$T11/g2_w2j_m64.js" >"$T11/g2_w2j_m64.log" 2>&1 \
+if ! "$BIN/emcc" -O1 -sMEMORY64=1 -sWASM=0 "$T11/g2_w2j_m64.c" -o "$T11/g2_w2j_m64.js" >"$T11/g2_w2j_m64.log" 2>&1 \
     && grep -q "WASM2JS is not compatible with MEMORY64" "$T11/g2_w2j_m64.log"; then
   pass "Track B+ #54 INCOMPATIBLE_SETTINGS rejects WASM2JS + MEMORY64 (matches upstream Emscripten 7.0.3)"
 else
@@ -1928,7 +1856,7 @@ else
   fail "G2 SPLIT_MODULE / empath-split" "$(tail -n 6 "$T11/g2_split.log" | tr '\n' ' ')"
 fi
 
-# 11i. Phase G3 & G5: MINIMAL_RUNTIME=1 live, --closure 2 + --externs, Pure Lean Embind --emit-tsd, live WASM_WORKERS=1
+# 11i. Phase G3 & G5: MINIMAL_RUNTIME=1 live, Pure Lean Embind --emit-tsd, live WASM_WORKERS=1
 cat > "$T11/g3_min.c" <<'EOF'
 #include <emscripten.h>
 EMSCRIPTEN_KEEPALIVE int add_min(int a, int b) { return a + b; }
@@ -1940,27 +1868,6 @@ if "$BIN/emcc" -O1 -sMINIMAL_RUNTIME=1 --no-entry --pre-js "$T11/g3_min_pre.js" 
   check_eq "G3 MINIMAL_RUNTIME=1 live execution in Node" "$("$NODE_BIN" "$T11/g3_min.js" 2>&1)" "MIN_READY=42"
 else
   fail "G3 MINIMAL_RUNTIME=1 compile" "$(tail -n 6 "$T11/g3_min.log" | tr '\n' ' ')"
-fi
-
-cat > "$T11/g3_ext.js" <<'EOF'
-var obj = { __externKeepProp: 1 };
-EOF
-cat > "$T11/g3_clos_pre.js" <<'EOF'
-function myTinyAdd(a, b) { return a + b; }
-var __c2obj = { __internalCounterProp: 10, __externKeepProp: 7 };
-__c2obj.__internalCounterProp += 5;
-Module["c2check"] = function() { return myTinyAdd(10, __c2obj.__internalCounterProp) + __c2obj.__externKeepProp; };
-EOF
-if "$BIN/emcc" -O3 --closure 2 -sALLOW_UNVERIFIED_CLOSURE=1 --closure-args="--externs=$T11/g3_ext.js" --pre-js "$T11/g3_clos_pre.js" -sMODULARIZE=1 --no-entry -sEXPORTED_FUNCTIONS=_add_min "$T11/g3_min.c" -o "$T11/g3_clos2.js" >"$T11/g3_clos2.log" 2>&1; then
-  C2_OUT="$("$NODE_BIN" -e "require('$T11/g3_clos2.js')().then(m => console.log('CLOS2=' + m.c2check() + ',add=' + m._add_min(1,2)))" 2>&1)"
-  check_eq "G3 --closure 2 + --closure-args=--externs live execution" "$C2_OUT" "CLOS2=32,add=3"
-  if grep -q "__externKeepProp" "$T11/g3_clos2.js" && ! grep -q "__internalCounterProp" "$T11/g3_clos2.js" && ! grep -q "function myTinyAdd" "$T11/g3_clos2.js"; then
-    pass "G3 --closure 2 preserves extern prop, mangles internal prop, inlines small helper"
-  else
-    fail "G3 --closure 2 AST invariants" "extern/mangle/inline check failed"
-  fi
-else
-  fail "G3 --closure 2 compile" "$(tail -n 6 "$T11/g3_clos2.log" | tr '\n' ' ')"
 fi
 
 cat > "$T11/g5_emb.cpp" <<'EOF'

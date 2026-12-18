@@ -275,8 +275,9 @@ def buildWasmCfgWithWitness (instrs : Array Instr)
   for i in [:n] do
     let ins := instrs[i]!
     let next := if i + 1 < n then i + 1 else exitNode
-    let exnEdges := if instrMayThrow ins then activeCatchHandlers frames else #[]
-    blocksAt := blocksAt.set! i (toSpecStack frames exnEdges)
+    let allCatches := activeCatchHandlers frames
+    let exnEdges := if instrMayThrow ins then allCatches else #[]
+    blocksAt := blocksAt.set! i (toSpecStack frames allCatches)
 
     match ins with
     | .block _ =>
@@ -291,7 +292,7 @@ def buildWasmCfgWithWitness (instrs : Array Instr)
       let e := endOf.getD i (n - 1)
       let el? := elseOf.get? i
       frames := frames.push { kind := 3, openIdx := i, elseIdx? := el?, endIdx := e }
-      blocksAt := blocksAt.set! i (toSpecStack frames exnEdges)
+      blocksAt := blocksAt.set! i (toSpecStack frames allCatches)
       let falseTarget := match el? with
         | some elIdx => if elIdx + 1 < n then elIdx + 1 else exitNode
         | none => e

@@ -10,7 +10,7 @@ and exit codes under Node.js!
 
 Also verifies:
 - `--closure 1` drop-in parity (warns + runs verified AST minifier)
-- `--closure 2` fail-closed rejection without `-sALLOW_UNVERIFIED_CLOSURE=1`
+- `--closure 2` and `-sWASM=0` unconditional fail-closed rejection
 - `-sVALIDATE_WASM=1` on real LLVM-compiled `-msimd128` and `-pthread` (`memory.atomic.notify`) binaries!
 """
 
@@ -40,6 +40,17 @@ if not os.path.exists(NODE):
 # (name, ext, c_or_cpp_src, extra_flags, run_mode)
 # run_mode: "direct" | "modularize" | "esm" | "embind"
 TEST_CASES = [
+    (
+        "minimal_empty_O0",
+        ".c",
+        r"""
+int main(void) {
+  return 0;
+}
+""",
+        [],
+        "direct",
+    ),
     (
         "hello_printf",
         ".c",
@@ -382,14 +393,22 @@ def main() -> int:
                 print(f"PASS [{name}] --js-eval=lean -> {res_lean_run.stdout.strip()!r} (no upstream compiler.mjs)")
             passed += 1
 
-        # Verify fail-closed rejection of retired --closure 2 without -sALLOW_UNVERIFIED_CLOSURE=1
+        # Verify unconditional fail-closed rejection of retired --closure 2 (#48) and -sWASM=0 (#26)
         c_hello = os.path.join(tmp, "hello_printf.c")
         clos_js = os.path.join(tmp, "clos2_fail.js")
         res_clos = run_cmd([EMCC, c_hello, "-o", clos_js, "--closure", "2"], env)
         if res_clos.returncode == 0:
-            print("FAIL: --closure 2 should fail closed by default (#48)", file=sys.stderr)
+            print("FAIL: --closure 2 should unconditionally fail closed (#48)", file=sys.stderr)
             return 1
-        print("PASS [closure2_fail_closed] --closure 2 rejected by default (#48)")
+        print("PASS [closure2_fail_closed] --closure 2 unconditionally rejected (#48)")
+        passed += 1
+
+        w2j_js = os.path.join(tmp, "w2j_fail.js")
+        res_w2j = run_cmd([EMCC, c_hello, "-o", w2j_js, "-sWASM=0"], env)
+        if res_w2j.returncode == 0:
+            print("FAIL: -sWASM=0 should unconditionally fail closed (#26)", file=sys.stderr)
+            return 1
+        print("PASS [wasm2js_fail_closed] -sWASM=0 unconditionally rejected (#26)")
         passed += 1
 
     print(f"OK: differential JS-eval oracle passed ({passed} checks).")

@@ -88,10 +88,10 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq wabt
 
-      - name: Setup Node.js 22
+      - name: Setup Node.js 24
         uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "24"
 
       - name: Build & install lean-emscripten wrappers and test binary
         run: |

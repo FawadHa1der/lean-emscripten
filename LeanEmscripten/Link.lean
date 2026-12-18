@@ -25,7 +25,6 @@ import LeanEmscripten.Wasm.Metadata
 import LeanEmscripten.Wasm.Optimize
 import LeanEmscripten.Wasm.MetaDce
 import LeanEmscripten.Wasm.CtorEval
-import LeanEmscripten.Wasm.Wasm2Js
 import LeanEmscripten.Wasm.Split
 import LeanEmscripten.Js.Manipulation
 import LeanEmscripten.Js.Eval
@@ -40,30 +39,28 @@ namespace LeanEmscripten
 
 /--
 Fail-closed retirement guard for legacy `-sWASM=0` / `-sWASM2JS=1` (`#26`, Track B+).
-Rejects legacy unverified Wasm2Js emission by default unless `ALLOW_UNVERIFIED_WASM2JS=1`
-is explicitly passed; directly proved in `Proofs/WasmPassValidators.lean`.
+`Wasm2Js` has been removed from Track B+ Verified Core; always fails closed with
+actionable guidance. Directly proved in `Proofs/WasmPassValidators.lean`.
 -/
 def checkRetiredWasm2Js (s : SettingsManager) : Except String Unit :=
-  if (!s.getBool "WASM" || s.getBool "WASM2JS") && !s.getBool "ALLOW_UNVERIFIED_WASM2JS" then
+  if !s.getBool "WASM" || s.getBool "WASM2JS" then
     .error (
-      "error: -sWASM=0 / -sWASM2JS=1 is retired in Track B+ Verified Core (fail-closed, #26). " ++
-      "Target WebAssembly directly (-sWASM=1), use an external Binaryen `wasm2js`, " ++
-      "or pass -sALLOW_UNVERIFIED_WASM2JS=1 to explicitly opt into legacy unverified Wasm2Js emission.")
+      "error: -sWASM=0 / -sWASM2JS=1 has been removed in Track B+ Verified Core (fail-closed, #26). " ++
+      "Target WebAssembly directly (-sWASM=1) or post-process the .wasm output with an external Binaryen `wasm2js`.")
   else
     .ok ()
 
 /--
 Fail-closed retirement guard for custom pure-Lean `--closure 2` property mangling (`#48`, Track B+).
 `--closure 1` warns and runs verified safe AST minification + JSDCE for drop-in build parity;
-`--closure 2` fails closed unless `ALLOW_UNVERIFIED_CLOSURE=1` is explicitly passed.
+`--closure 2` has been removed and unconditionally fails closed.
 Directly proved in `Proofs/JsCoreAndTools.lean`.
 -/
 def checkRetiredClosure (s : SettingsManager) : Except String Unit :=
-  if s.getInt "USE_CLOSURE_COMPILER" >= 2 && !s.getBool "ALLOW_UNVERIFIED_CLOSURE" then
+  if s.getInt "USE_CLOSURE_COMPILER" >= 2 then
     .error (
-      "error: --closure 2 custom pure-Lean property mangler is retired in Track B+ Verified Core (fail-closed, #48). " ++
-      "Use --closure 1 / -O2 / -O3 verified AST minification, an external Closure Compiler via --js-transform, " ++
-      "or pass -sALLOW_UNVERIFIED_CLOSURE=1 to explicitly opt into the legacy unverified Closure pass.")
+      "error: --closure 2 custom pure-Lean property mangler has been removed in Track B+ Verified Core (fail-closed, #48). " ++
+      "Use --closure 1 / -O2 / -O3 verified AST minification, or pass an external Closure Compiler via --js-transform.")
   else
     .ok ()
 
@@ -599,44 +596,13 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
 
     let closureLevel := s.getInt "USE_CLOSURE_COMPILER"
     if closureLevel >= 1 then
-      if closureLevel >= 2 && !s.getBool "ALLOW_UNVERIFIED_CLOSURE" then
-        match checkRetiredClosure s with
-        | .ok () => pure ()
-        | .error msg => throw (IO.userError msg)
-      if !s.getBool "ALLOW_UNVERIFIED_CLOSURE" then
-        -- Drop-in parity (#48): warn and run verified safe AST minification + JSDCE (zero unsafe custom mangling!)
-        IO.eprintln "emcc: warning: --closure 1 uses verified AST minification + JSDCE instead of Google Closure Compiler; use --js-transform to run an external Closure Compiler"
-        jsCode ← unwrapJsPass (Js.runJsDceChecked jsCode true)
-        jsCode ← unwrapJsPass (Js.minifyJsAstChecked jsCode)
-      else
-        -- Opt-in legacy `--closure 1/2` via `-sALLOW_UNVERIFIED_CLOSURE=1`
-        let mut externPaths : Array System.FilePath := #[]
-        let builtinExterns := cfg.pathFromRoot "src/closure-externs/closure-externs.js"
-        if ← isRegularFile builtinExterns then
-          externPaths := externPaths.push builtinExterns
-        let mut ci := 0
-        while h : ci < opts.closureArgs.size do
-          let ca := opts.closureArgs[ci]
-          if ca.startsWith "--externs=" then
-            externPaths := externPaths.push (System.FilePath.mk (strDrop ca 10))
-            ci := ci + 1
-          else if ca == "--externs" then
-            match opts.closureArgs[ci + 1]? with
-            | some nxt =>
-              externPaths := externPaths.push (System.FilePath.mk nxt)
-              ci := ci + 2
-            | none =>
-              ci := ci + 1
-          else
-            ci := ci + 1
-        let mut externSources : Array String := #[]
-        for ep in externPaths do
-          if ← isRegularFile ep then
-            externSources := externSources.push (← IO.FS.readFile ep)
-          else
-            throw (IO.userError s!"Closure externs file not found: {ep}")
-        let externNames := Js.parseClosureExterns externSources
-        jsCode ← unwrapJsPass (Js.runClosureOptimizeChecked jsCode (closureLevel >= 2) externNames)
+      match checkRetiredClosure s with
+      | .ok () => pure ()
+      | .error msg => throw (IO.userError msg)
+      -- Drop-in parity (#48): warn and run verified safe AST minification + JSDCE (zero unsafe custom mangling!)
+      IO.eprintln "emcc: warning: --closure 1 uses verified AST minification + JSDCE instead of Google Closure Compiler; use --js-transform to run an external Closure Compiler"
+      jsCode ← unwrapJsPass (Js.runJsDceChecked jsCode true)
+      jsCode ← unwrapJsPass (Js.minifyJsAstChecked jsCode)
     else if (optLevel >= 2 || shrinkLevel >= 1) && debugLevel == 0 && !opts.noMinify then
       -- Track B+ (#47/#48): AST-based simplification + compact AST printer with round-trip verification
       jsCode ← unwrapJsPass (Js.minifyJsAstChecked jsCode)
@@ -690,23 +656,11 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
     -- 6. Split instrumentation (`--split-module` / `SPLIT_MODULE`)
     if s.getBool "SPLIT_MODULE" then
       wasmMod := Wasm.instrumentForSplit wasmMod
-    -- 7. Write updated Wasm binary (or fail closed on retired legacy WASM2JS `#26`)
+    -- 7. Write updated Wasm binary (fail closed on removed legacy WASM2JS `#26`)
     if !s.getBool "WASM" || s.getBool "WASM2JS" then
-      if let .error err := checkRetiredWasm2Js s then
-        throw (IO.userError err)
-      if let some jsPath := jsTarget then
-        let w2jsCode := Wasm.compileWasm2Js wasmMod
-        let jsCode ← IO.FS.readFile jsPath
-        let injected :=
-          w2jsCode ++ "\n" ++
-          "if (typeof Module === 'undefined') var Module = {};\n" ++
-          "Module['instantiateWasm'] = (imports, cb) => {\n" ++
-          "  var exp = __wasm2jsInstantiate__(imports);\n" ++
-          "  cb({ exports: exp }, {});\n" ++
-          "  return exp;\n" ++
-          "};\n" ++ jsCode
-        IO.FS.writeFile jsPath injected
-        removeRecursive wasmTarget
+      match checkRetiredWasm2Js s with
+      | .error err => throw (IO.userError err)
+      | .ok () => throw (IO.userError "error: -sWASM=0 / -sWASM2JS=1 has been removed in Track B+ Verified Core")
     else
       let mut finalMod := wasmMod
       if s.getBool "WASM_ESM_INTEGRATION" then

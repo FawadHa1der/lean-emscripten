@@ -247,15 +247,6 @@ def testWasmEngine (r : TestRunner) : IO Unit := do
     r.check "wasm-split --instrument valid" (← validateWasmBytes (Wasm.encodeModule splitMod))
     r.check "wasm-split exported __write_profile" ((splitMod.getExport? "__write_profile").isSome)
 
-    -- 8. Test Wasm2Js compilation & real Node.js execution!
-    let jsCode := Wasm.compileWasm2Js parsed
-    let cfg ← Config.load
-    let nodeExe := cfg.nodeJs[0]?.getD "node"
-    let driver := jsCode ++ "\nconst ex = __wasm2jsInstantiate__({}); console.log(ex.add32(10, 25), ex.add64(100n, 23n).toString());\n"
-    let nodeRes ← IO.Process.output { cmd := nodeExe, args := #["-e", driver] }
-    r.checkEq "wasm2js node exit 0" nodeRes.exitCode 0
-    r.checkEq "wasm2js computed add32(10,25)=42 & add64=123" (strTrim nodeRes.stdout) "42 123"
-
     -- 8b. Stage A: i64 constant folding, algebraic identities, and unused local compaction
     let foldMod : Wasm.WasmModule := {
       types := #[{ params := #[.i32], results := #[.i64] }]
@@ -823,56 +814,7 @@ def testCompanionTools (r : TestRunner) : IO Unit := do
   r.check "injectStackOverflowCheck adds stack_max and stack_min globals"
     (afterStackChk.globals.size == optMod.globals.size + 2)
 
-  -- 7d. Wasm2Js scalarized SIMD v128 + passive data segment support
-  let simdW2jMod : Wasm.WasmModule := {
-    types := #[{ params := #[], results := #[.i32] }]
-    funcTypes := #[0]
-    memories := #[{ flags := 0, initial := 1 }]
-    datas := #[{ flags := 1, data := "hi".toUTF8 }]
-    exports := #[{ name := "f", kind := .func, index := 0 }]
-    codes := #[{
-      locals := #[]
-      instrs := #[
-        .i32Const 0, .i32Const 0, .i32Const 2, .memoryInit 0 0,
-        .dataDrop 0,
-        .i32Const 42, .simdNoImm 17, -- i32x4.splat
-        .simdLane 27 0,              -- i32x4.extract_lane 0
-        .simple 0x0b
-      ]
-    }]
-  }
-  let w2jStr := Wasm.compileWasm2Js simdW2jMod
-  r.check "Wasm2Js emits passive data table" (strContainsSubstr w2jStr "__passiveData")
-  r.check "Wasm2Js scalarizes SIMD v128 splat/extract" (strContainsSubstr w2jStr "new Int32Array")
-  r.check "Wasm2Js emits complete SIMD shift/loadLane helpers"
-    (strContainsSubstr w2jStr "__v128Shift" && strContainsSubstr w2jStr "__v128LoadLane")
-
-  -- 7d2. Wasm2Js Memory64 + Wasm EH lowering unit test
-  let w2jEhM64Mod : Wasm.WasmModule := {
-    types := #[{ params := #[.i32], results := #[] }, { params := #[.i64], results := #[.i32] }]
-    memories := #[{ flags := Wasm.limitsIs64, initial := 1 }]
-    tags := #[{ attr := 0, typeIdx := 0 }]
-    funcTypes := #[1]
-    codes := #[{
-      locals := #[]
-      instrs := #[
-        .block (.valType .i32),
-          .tryTable .empty #[.catch 0 0],
-            .localGet 0, .memOp 0x28 { align := 2, offset := 0 }, .throw 0,
-          .simple 0x0b,
-          .i32Const 0,
-        .simple 0x0b,
-        .simple 0x0b
-      ]
-    }]
-    exports := #[{ name := "eh_load64", kind := .func, index := 0 }]
-  }
-  let w2jEhM64Js := Wasm.compileWasm2Js w2jEhM64Mod
-  r.check "Wasm2Js Memory64 coerces BigInt addresses via Number(...)" (strContainsSubstr w2jEhM64Js "Number(")
-  r.check "Wasm2Js try_table lowers to JS try/catch with __wasmTag check"
-    (strContainsSubstr w2jEhM64Js "try {" && strContainsSubstr w2jEhM64Js "__wasmTag === 0")
-
-  -- 7d3. Asyncify Wasm EH (try_table + exnref + tryLegacy) unit test
+  -- 7d. Asyncify Wasm EH (try_table + exnref + tryLegacy) unit test
   let asyncEhMod : Wasm.WasmModule := {
     types := #[
       { params := #[], results := #[] },
@@ -936,29 +878,13 @@ def testCompanionTools (r : TestRunner) : IO Unit := do
   r.check "runJsDce eliminates unreferenced pure var" (!strContainsSubstr jsDceOut "deadPure")
   r.check "runJsDce eliminates unreferenced helper func" (!strContainsSubstr jsDceOut "deadFn")
 
-  let jsClosIn := "function deadHelper(a, b) { return a + b; }\nfunction computeScore(firstParam, secondParam) { var intermediateSum = firstParam + secondParam; if (false) { deadHelper(1, 2); } return intermediateSum * 2; }\nModule['computeScore'] = computeScore;"
-  let jsClosOut := Js.runClosureOptimize jsClosIn true
-  r.check "runClosureOptimize shrinks JS significantly" (jsClosOut.length < jsClosIn.length)
-  r.check "runClosureOptimize removes deadHelper" (!strContainsSubstr jsClosOut "deadHelper")
-  r.check "runClosureOptimize shortens local variable names" (!strContainsSubstr jsClosOut "intermediateSum")
-  r.check "runClosureOptimize output parses cleanly" ((Js.parseJsProgram jsClosOut).isOk)
-
-  -- 7f2. Phase G3: Closure externs parsing, small helper inlining, and --closure 2 internal prop mangling
-  let extNames := Js.parseClosureExterns #["var keepExternFn = function() {}; obj.__externSafeProp = 1;"]
-  r.check "parseClosureExterns extracts top-level extern fn" (extNames.contains "keepExternFn")
-  r.check "parseClosureExterns extracts extern property" (extNames.contains "__externSafeProp")
-  let clos2Src :=
-    "function tinyAdd(x, y) { return x + y; }\n" ++
-    "function keepExternFn() { return 99; }\n" ++
-    "var box = { __secretInternalVal: 10, __externSafeProp: 5 };\n" ++
-    "box.__secretInternalVal = tinyAdd(box.__secretInternalVal, 3);\n" ++
-    "Module['res'] = box.__secretInternalVal + box.__externSafeProp;"
-  let clos2Out := Js.runClosureOptimize clos2Src true extNames
-  r.check "G3 inlineSmallJsHelpers inlines and eliminates tinyAdd" (!strContainsSubstr clos2Out "function tinyAdd")
-  r.check "G3 externs preserve keepExternFn from DCE" (strContainsSubstr clos2Out "keepExternFn")
-  r.check "G3 externs preserve __externSafeProp from mangling" (strContainsSubstr clos2Out "__externSafeProp")
-  r.check "G3 --closure 2 mangles non-extern __secretInternalVal" (!strContainsSubstr clos2Out "__secretInternalVal")
-  r.check "G3 --closure 2 output parses cleanly" ((Js.parseJsProgram clos2Out).isOk)
+  let jsMinIn := "function deadHelper(a, b) { return a + b; }\nfunction computeScore(firstParam, secondParam) { var intermediateSum = firstParam + secondParam; if (false) { deadHelper(1, 2); } return intermediateSum * 2; }\nModule['computeScore'] = computeScore;"
+  let jsDceMin := match Js.runJsDceChecked jsMinIn true with
+    | .ok d => (Js.minifyJsAstChecked d).toOption.getD ""
+    | .error _ => ""
+  r.check "verified JSDCE + minifyJsAstChecked shrinks JS significantly" (jsDceMin.length > 0 && jsDceMin.length < jsMinIn.length)
+  r.check "verified JSDCE + minifyJsAstChecked removes deadHelper" (!strContainsSubstr jsDceMin "deadHelper")
+  r.check "verified JSDCE + minifyJsAstChecked output parses cleanly" ((Js.parseJsProgram jsDceMin).isOk)
 
   let dceTopJs := "function initMemory() { return 1; } var init_Reg = () => {}; function unusedDead() { return 2; } init_Reg(); { initMemory(); }"
   let dceGraph := Js.emitDceGraph dceTopJs #[] #[] {}
@@ -1406,8 +1332,8 @@ def testIssues1To7Regression (r : TestRunner) : IO Unit := do
     (match Js.runJsDceChecked badJs with | .error _ => true | .ok _ => false)
   r.check "Issue #4: runHeapTransformChecked fails closed on parse error"
     (match Js.runHeapTransformChecked badJs .growableHeap with | .error _ => true | .ok _ => false)
-  r.check "Issue #4: runClosureOptimizeChecked fails closed on parse error"
-    (match Js.runClosureOptimizeChecked badJs with | .error _ => true | .ok _ => false)
+  r.check "Issue #4: minifyJsAstChecked fails closed on parse error"
+    (match Js.minifyJsAstChecked badJs with | .error _ => true | .ok _ => false)
 
   -- Issue #5: Compile flag parity (-mllvm -disable-lsr unconditional, -fignore-exceptions, no -mthread-model single)
   let sComp := baseSm |>.setRaw "DISABLE_EXCEPTION_CATCHING" (.int 1)
@@ -3013,16 +2939,13 @@ def testTrackBPlusPhase3WasmPasses (r : TestRunner) : IO Unit := do
   r.check "Phase3 #9: shiftEscapingBranchesDown1 decrements escaping .rethrow 2 -> 1"
     (match shOut.toList with | [.rethrow 1, .br 0] => true | _ => false)
 
-  -- 2. #26: checkRetiredWasm2Js fails closed on WASM=0 / WASM2JS=1 by default, allows explicit opt-in
+  -- 2. #26: checkRetiredWasm2Js unconditionally fails closed on WASM=0 / WASM2JS=1
   let sm0 := (default : SettingsManager).setRaw "WASM" (.int 0)
   let sm1 := (default : SettingsManager).setRaw "WASM" (.int 1) |>.setRaw "WASM2JS" (.int 1)
-  let smOpt := sm0.setRaw "ALLOW_UNVERIFIED_WASM2JS" (.int 1)
-  r.check "Phase3 #26: checkRetiredWasm2Js fails closed on WASM=0"
+  r.check "Phase3 #26: checkRetiredWasm2Js unconditionally fails closed on WASM=0"
     (match checkRetiredWasm2Js sm0 with | .error _ => true | .ok _ => false)
-  r.check "Phase3 #26: checkRetiredWasm2Js fails closed on WASM2JS=1"
+  r.check "Phase3 #26: checkRetiredWasm2Js unconditionally fails closed on WASM2JS=1"
     (match checkRetiredWasm2Js sm1 with | .error _ => true | .ok _ => false)
-  r.check "Phase3 #26: checkRetiredWasm2Js permits explicit ALLOW_UNVERIFIED_WASM2JS=1"
-    (match checkRetiredWasm2Js smOpt with | .ok _ => true | .error _ => false)
 
   -- 3. #27: CtorEval preserves f64 globals bit-exact, persists memory.grow pages, and bails on start
   let f64Bits : UInt64 := 0x400921fb54442d18 -- pi
@@ -3219,17 +3142,14 @@ def testTrackBPlusPhase4JsAndTools (r : TestRunner) : IO Unit := do
   r.checkEq "Phase4 #47: nested while+if inside if-else wrapped in braces"
     dangleOut "if(a){while(b)if(c)d();}else e();"
 
-  -- 3. #48: Custom `--closure 2` retired fail-closed (`--closure 1` drop-in parity) + AST minifier round-trip
+  -- 3. #48: Custom `--closure 2` retired unconditionally fail-closed (`--closure 1` drop-in parity) + AST minifier round-trip
   let baseS : SettingsManager := default
   let clos1 := baseS.setRaw "USE_CLOSURE_COMPILER" (.int 1)
   r.check "Phase4 #48: checkRetiredClosure allows --closure 1 drop-in (verified AST minify)"
     ((checkRetiredClosure clos1).isOk)
   let clos2Default := baseS.setRaw "USE_CLOSURE_COMPILER" (.int 2)
-  r.check "Phase4 #48: checkRetiredClosure fails closed by default on USE_CLOSURE_COMPILER=2"
+  r.check "Phase4 #48: checkRetiredClosure unconditionally fails closed on USE_CLOSURE_COMPILER=2"
     (!(checkRetiredClosure clos2Default).isOk)
-  let clos2OptIn := clos2Default.setRaw "ALLOW_UNVERIFIED_CLOSURE" (.bool true)
-  r.check "Phase4 #48: checkRetiredClosure allows explicit ALLOW_UNVERIFIED_CLOSURE=1 for --closure 2"
-    ((checkRetiredClosure clos2OptIn).isOk)
   r.check "Phase4 #48: minifyJsAstChecked produces valid minified JS"
     (match Js.minifyJsAstChecked "function add(x, y) { return x + ++y; }" with
      | .ok out => !strContainsSubstr out "+++" && (Js.parseJsProgram out).isOk
@@ -3466,6 +3386,83 @@ def testPr56ReviewFixes (r : TestRunner) : IO Unit := do
       (match libMap.get? "foo" with | some sym => sym.deps.contains "bar" | none => false)
   finally
     tmpLibMgr.clean
+
+  -- Round 2 regressions: Cfg forged catches, Validate FA9-FA13, Js/Eval uncatchable exhaustion & while break, FilePackager ././a/
+  -- M5: Forged tryLegacy catches := #[] rejected by verifyWasmCfg, while real buildWasmCfgWithWitness passes!
+  let tryInstrs : Array Wasm.Instr := #[
+    .tryLegacy .empty, .simple 0x01, .catchLegacy 0, .simple 0x01, .simple 0x0b, .simple 0x0b
+  ]
+  let forgedTryEntry : Wasm.Spec.CfgBlockEntry := {
+    kind := .tryLegacy, startPc := 0, endPc := 4, catches := #[] -- forged empty catches!
+  }
+  let forgedTryBlocksAt : Array (List Wasm.Spec.CfgBlockEntry) := #[
+    [], [forgedTryEntry], [forgedTryEntry], [forgedTryEntry], [forgedTryEntry], []
+  ]
+  let forgedTrySuccs : Array (Array Nat) := #[#[1], #[2], #[3], #[4], #[5], #[]]
+  r.check "PR56 R2 M5: verifyWasmCfg rejects forged tryLegacy with empty catches"
+    (!Wasm.Spec.verifyWasmCfg tryInstrs forgedTrySuccs forgedTryBlocksAt)
+  r.check "PR56 R2 M5: buildWasmCfgWithWitness on tryLegacy/catchLegacy passes verifyWasmCfg"
+    (match Wasm.buildWasmCfgWithWitness tryInstrs with
+     | some (succs, blocksAt) => Wasm.Spec.verifyWasmCfg tryInstrs succs blocksAt
+     | none => false)
+
+  -- L7 FA9: self-referential defined global init (global.get 0 in global 0) rejected
+  let mFa9 := mkMod #[{ params := #[], results := #[] }] 0 #[.simple 0x0b]
+    (globals := #[{ valType := .i32, mutable := false, init := #[.globalGet 0, .simple 0x0b] }])
+  r.check "PR56 R2 FA9: self-referential defined global.get 0 rejected"
+    (!(Wasm.Spec.validateWasmModule mFa9).isOk)
+
+  -- L7 FA10: elem segment init expr type mismatch (i32.const 0 in funcref elem) rejected
+  let mFa10 : Wasm.WasmModule := {
+    (mkMod #[{ params := #[], results := #[] }] 0 #[.simple 0x0b]
+      (tables := #[{ elemType := .funcref, limits := { flags := 0, initial := 1 } }])) with
+    elements := #[.activeExprs #[.i32Const 0, .simple 0x0b] #[#[.i32Const 0, .simple 0x0b]]]
+  }
+  r.check "PR56 R2 FA10: elem segment expr returning i32 for funcref rejected"
+    (!(Wasm.Spec.validateWasmModule mFa10).isOk)
+
+  -- L7 FA11: br_table nullable funcref pushed to non-null (ref 0) label rejected
+  let mFa11 := mkMod #[{ params := #[], results := #[] }] 0 #[
+    .block (.valType (.ref false 0)),
+      .refNull (-16), .i32Const 0, .brTable #[0] 0,
+    .simple 0x0b, .simple 0x1a, .simple 0x0b
+  ]
+  r.check "PR56 R2 FA11: br_table nullable funcref -> non-null (ref 0) label rejected"
+    (!(Wasm.Spec.validateWasmModule mFa11).isOk)
+
+  -- L7 FA12: br_on_null targeting [f64] label with only funcref on stack rejected
+  let mFa12 := mkMod #[{ params := #[], results := #[] }] 0 #[
+    .block (.valType .f64),
+      .refNull (-16), .brOnNull 0, .simple 0x1a, .f64Const 0,
+    .simple 0x0b, .simple 0x1a, .simple 0x0b
+  ]
+  r.check "PR56 R2 FA12: br_on_null targeting [f64] label with funcref rejected"
+    (!(Wasm.Spec.validateWasmModule mFa12).isOk)
+
+  -- L7 FA13: atomicMem i32.atomic.store (0x17) given f64 value rejected
+  let mFa13 := mkMod #[{ params := #[], results := #[] }] 0 #[
+    .i32Const 0, .f64Const 0, .atomicMem 0x17 { align := 2, offset := 0 }, .simple 0x0b
+  ]
+  r.check "PR56 R2 FA13: i32.atomic.store given f64 value rejected"
+    (!(Wasm.Spec.validateWasmModule mFa13).isOk)
+
+  -- M4: Js/Eval loop exhaustion is uncatchable by JS try/catch & while-break does not re-evaluate test
+  let evalSc ← Js.JsScope.mkRoot
+  Js.installStdJsBuiltins evalSc
+  let loopCaught ← try
+    let _ ← Js.evalJsProgramStr evalSc "try { while (true) {} } catch (e) { 'swallowed'; }"
+    pure true
+  catch _ =>
+    pure false
+  r.check "PR56 R2 M4: Js.Eval loop fuel exhaustion cannot be swallowed by JS try/catch" (!loopCaught)
+  let whileBreakVal ← Js.evalJsProgramStr evalSc
+    "var c = 0; function cond() { c++; return true; } while (cond()) { break; } c;"
+  r.check "PR56 R2 M4: Js.Eval while-break evaluates condition once without spurious throw"
+    (whileBreakVal == .num 1.0)
+
+  -- Item 8: FilePackager normalizeVirtualDstPath removes inner "." segments
+  r.checkEq "PR56 R2: normalizeVirtualDstPath strips inner dot segments (././a/ -> /a)"
+    (Tools.normalizeVirtualDstPath "././a/") "/a"
 
 def main : IO UInt32 := do
   let r : TestRunner := { passed := ← IO.mkRef 0, failed := ← IO.mkRef 0 }
