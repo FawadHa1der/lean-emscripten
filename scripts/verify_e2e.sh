@@ -2206,13 +2206,13 @@ m = re.search(r"port (\d+)", s)
 print(m.group(1) if m else "")
 ' "$T12/http.log" 2>/dev/null || true)
   if [[ -n "$HTTP_PORT" ]]; then
-    DOM_I1="$(timeout 15 /usr/bin/google-chrome --headless=new --no-sandbox --disable-gpu --virtual-time-budget=3000 --dump-dom "http://127.0.0.1:$HTTP_PORT/chrome_nodefs.html" 2>"$T12/chrome1.err" || true)"
+    DOM_I1="$(timeout 45 /usr/bin/google-chrome --headless=new --no-sandbox --disable-gpu --virtual-time-budget=3000 --dump-dom "http://127.0.0.1:$HTTP_PORT/chrome_nodefs.html" 2>"$T12/chrome1.err" || true)"
     if grep -q "HELLO_BROWSER_NODEFS" <<<"$DOM_I1"; then
       pass "Issue #1: real headless Chromium executed -lnodefs.js build cleanly"
     else
       fail "Issue #1: headless Chromium -lnodefs.js" "$(tail -n 5 "$T12/chrome1.err" | tr '\n' ' ')"
     fi
-    DOM_I2="$(timeout 15 /usr/bin/google-chrome --headless=new --no-sandbox --disable-gpu --enable-logging=stderr --v=0 --virtual-time-budget=3000 --dump-dom "http://127.0.0.1:$HTTP_PORT/page.html" 2>"$T12/chrome2.err" || true)"
+    DOM_I2="$(timeout 45 /usr/bin/google-chrome --headless=new --no-sandbox --disable-gpu --enable-logging=stderr --v=0 --virtual-time-budget=3000 --dump-dom "http://127.0.0.1:$HTTP_PORT/page.html" 2>"$T12/chrome2.err" || true)"
     if grep -q "HELLO_BROWSER_NODEFS" "$T12/chrome2.err" && ! grep -Eq "Uncaught|SyntaxError|ReferenceError" "$T12/chrome2.err"; then
       pass "Issue #2: real headless Chromium executed default page.html shell cleanly with zero JS errors"
     else

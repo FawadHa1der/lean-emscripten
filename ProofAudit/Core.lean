@@ -331,7 +331,8 @@ def auditEnvAxioms
     let mut r := { r with auditedConsts := r.auditedConsts + 1 }
     let isInductiveParent (parent : Name) : Bool :=
       match env.find? parent with
-      | some (.inductInfo _) => true
+      | some (.inductInfo iv) =>
+        iv.numCtors > 0 && env.getModuleIdxFor? parent == env.getModuleIdxFor? cn
       | _ => false
     let isLeanGeneratedCtorIdx : Bool :=
       match cn with

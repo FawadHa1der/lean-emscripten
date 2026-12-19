@@ -103,6 +103,14 @@ def isNumericOrVecVType : VType → Bool
   | .any => true
   | .known vt => isNumericOrVecValType vt
 
+/-- Strip nullability from a reference operand type (used by `br_on_null` fallthrough and `br_on_non_null` branch). -/
+def stripNullVType : VType → VType
+  | .known (.ref true ht) => .known (.ref false ht)
+  | .known .funcref => .known (.ref false (-16))
+  | .known .externref => .known (.ref false (-17))
+  | .known .exnref => .known (.ref false (-23))
+  | vt => vt
+
 /-- Mutable-free validator state for a single function body (O(1) `opdCount` tracking). -/
 structure ValState where
   opds     : List VType
@@ -205,9 +213,14 @@ structure ModuleValidationCtx where
   tblElemTys   : Array ValType
   tagTypes     : Array (Option FuncType) := #[]
   flatSubTypes : Array SubType := #[]
+  funcTypeIdxs : Array Nat := #[]
 
 /-- Build `ModuleValidationCtx` purely from `WasmModule` (`0 partial`, `0 !`). -/
 def buildValidationCtx (m : WasmModule) : ModuleValidationCtx :=
+  let impFuncTys : Array Nat := m.imports.filterMap fun imp =>
+    match imp.desc with
+    | .func ti => some ti
+    | _ => none
   let impGlobals : Array (ValType × Bool) := m.imports.filterMap fun imp =>
     match imp.desc with
     | .global vt mutFlag => some (vt, mutFlag)
@@ -242,6 +255,7 @@ def buildValidationCtx (m : WasmModule) : ModuleValidationCtx :=
     tblElemTys := (impTbls ++ defTbls).map (·.2)
     tagTypes := impTagTys ++ defTagTys
     flatSubTypes := m.flatSubTypes
+    funcTypeIdxs := impFuncTys ++ m.funcTypes
   }
 
 /-- Look up the `FuncType` of tag index `tagIdx` in O(1) (across imported + defined tags). -/
@@ -575,7 +589,11 @@ def validateInstr (ctx : ModuleValidationCtx) (locals : Array ValType) (fnResult
       .ok (pushOpd st (.known vt))
   | .refFunc fidx =>
     if fidx >= ctx.numFuncs then .error s!"ref.func index {fidx} out of bounds"
-    else .ok (pushOpd st (.known .funcref))
+    else
+      let vt : ValType := match ctx.funcTypeIdxs[fidx]? with
+        | some ti => .ref false (Int.ofNat ti)
+        | none => .funcref
+      .ok (pushOpd st (.known vt))
   | .memOp op ma =>
     let memIdx := ma.memIdx.getD 0
     match ctx.memIndexTys[memIdx]? with
@@ -877,7 +895,7 @@ def validateInstr (ctx : ModuleValidationCtx) (locals : Array ValType) (fnResult
       else do
         -- On branch (null), passes target.labelTypes; on fallthrough, leaves target.labelTypes + non-null ref (FA12!)
         let s2 ← popOpds s1 target.labelTypes
-        .ok (pushOpd (pushOpds s2 target.labelTypes) t)
+        .ok (pushOpd (pushOpds s2 target.labelTypes) (stripNullVType t))
   | .brOnNonNull depth =>
     match getCtrlAt st depth with
     | none => .error s!"br_on_non_null depth {depth} out of bounds"
@@ -888,7 +906,8 @@ def validateInstr (ctx : ModuleValidationCtx) (locals : Array ValType) (fnResult
       | some lastTy =>
         let (t, s1) ← popOpd st .any
         if !isRefVType t then .error "br_on_non_null expects a reference type"
-        else if !vtypeCompat t (.known lastTy) then .error "br_on_non_null ref incompatible with target label"
+        else if !vtypeCompat (stripNullVType t) (.known lastTy) then
+          .error "br_on_non_null ref incompatible with target label"
         else do
           let prefixTys := ts.extract 0 (ts.size - 1)
           let s2 ← popOpds s1 prefixTys
@@ -947,7 +966,10 @@ def validateConstExpr (ctx : ModuleValidationCtx) (expr : Array Instr)
       | none => throw s!"const expr global.get {g} out of bounds"
     | .refFunc f =>
       if f >= ctx.numFuncs then throw s!"const expr ref.func {f} out of bounds"
-      stk := .known .funcref :: stk
+      let vt : ValType := match ctx.funcTypeIdxs[f]? with
+        | some ti => .ref false (Int.ofNat ti)
+        | none => .funcref
+      stk := .known vt :: stk
     | .refNull ht =>
       if ht >= 0 && ht.toNat >= ctx.numTypes then throw s!"const expr ref.null {ht} out of bounds"
       let vt : ValType :=
@@ -1006,13 +1028,13 @@ def validateWasmModule (m : WasmModule) : Except String Unit := do
     if !m.isFuncTypeAt ti then
       throw s!"defined function type index {ti} out of bounds or non-func GC type"
 
-  -- 5. Defined tables & Wasm 3.0 table init exprs
+  -- 5. Defined tables & Wasm 3.0 table init exprs (section 4 precedes defined globals in section 6)
   for idx in [:m.tables.size] do
     if let some tt := m.tables[idx]? then
       if !validValType ctx.numTypes tt.elemType then throw s!"table {idx} invalid elemType"
       if !validTableLimits tt.limits then throw s!"table {idx} invalid limits"
       if let some (some initExpr) := m.tableInitExprs[idx]? then
-        validateConstExpr ctx initExpr (some tt.elemType) ctx.numGlobals
+        validateConstExpr ctx initExpr (some tt.elemType) m.numImportedGlobals
 
   -- 6. Defined memories (catches MEMORY64=2 unclamped max > 65536, #28!)
   for idx in [:m.memories.size] do

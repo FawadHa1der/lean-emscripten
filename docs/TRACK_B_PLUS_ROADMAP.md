@@ -36,10 +36,10 @@ Build a **Track B+ ("Zero-Node Verified Core")** version of `lean-emscripten` th
 | Panicking ops (`!`, `fromUTF8!`, `panic!`, `.set!`, `.pop!`, `unreachable!`) | 1,004 | **793** globally (char-literal-aware expanded scanner; **0** across all 31 verified core/spec/security/driver/JS modules) |
 | Public kernel theorems / Proof modules | 186 (11 modules, 9,344 LOC) | **246** top-level public theorems (**17** modules, 11,480 LOC; `338` non-private non-equational `thmInfo` decls, `2,766` total `thmInfo` decls; zero shadow mocks) |
 | `Proofs/ConfigAndPorts.lean` compile time | ~169s *(bottleneck)* | **~55s** (3.0× faster with zero `native_decide`; all 6 new proof modules `< 14s` each) |
-| Unit tests (`lean-emscripten-test`) | 588 / 588 | **707 / 707** |
+| Unit tests (`lean-emscripten-test`) | 588 / 588 | **710 / 710** |
 | Full E2E (`verify_e2e.sh`) | 235 / 235 | **228 / 228** (removed deleted Wasm2Js/Closure2 opt-in execution cases; added unconditional fail-closed checks) |
 | Upstream Emscripten 7.0.3 `test/core/` | 246 / 246 | **246 / 246** (100% unmodified, incl. bare `-O3 --closure 1`) |
-| Elastic Stack / Tier-1 / JS-Eval Oracle / ProofAudit | 32 / 14 / — / — | **32/32** · **14/14** · **19/19** · **22/22** |
+| Elastic Stack / Tier-1 / JS-Eval Oracle / ProofAudit | 32 / 14 / — / — | **32/32** · **14/14** · **19/19** · **23/23** |
 
 ---
 

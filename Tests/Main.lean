@@ -3464,6 +3464,35 @@ def testPr56ReviewFixes (r : TestRunner) : IO Unit := do
   r.checkEq "PR56 R2: normalizeVirtualDstPath strips inner dot segments (././a/ -> /a)"
     (Tools.normalizeVirtualDstPath "././a/") "/a"
 
+  -- Round 3 regressions: Validate.lean br_on_non_null/br_on_null nullability stripping + tableInitExprs imported-global cap
+  let mBrNonNull := mkMod #[{ params := #[], results := #[] }] 0 #[
+    .block (.valType (.ref false 0)),
+      .refNull 0, .brOnNonNull 0, .refFunc 0,
+    .simple 0x0b, .simple 0x1a, .simple 0x0b
+  ]
+  r.check "PR56 R3: br_on_non_null strips nullability (ref null 0 -> ref 0)"
+    (Wasm.Spec.validateWasmModule mBrNonNull).isOk
+
+  let mBrNullFall := mkMod #[{ params := #[], results := #[] }] 0 #[
+    .block (.valType (.ref false 0)),
+      .block .empty,
+        .refNull 0, .brOnNull 0, .br 1,
+      .simple 0x0b,
+      .refFunc 0,
+    .simple 0x0b, .simple 0x1a, .simple 0x0b
+  ]
+  r.check "PR56 R3: br_on_null fallthrough narrows nullable ref to non-null (ref 0)"
+    (Wasm.Spec.validateWasmModule mBrNullFall).isOk
+
+  let mTblInitDefGlobal : Wasm.WasmModule := {
+    (mkMod #[{ params := #[], results := #[] }] 0 #[.simple 0x0b]
+      (tables := #[{ elemType := .funcref, limits := { flags := 0, initial := 1 } }])
+      (globals := #[{ valType := .funcref, mutable := false, init := #[.refNull (-16), .simple 0x0b] }])) with
+    tableInitExprs := #[some #[.globalGet 0, .simple 0x0b]]
+  }
+  r.check "PR56 R3: tableInitExprs rejects reference to defined (non-imported) global 0"
+    (!(Wasm.Spec.validateWasmModule mTblInitDefGlobal).isOk)
+
 def main : IO UInt32 := do
   let r : TestRunner := { passed := ← IO.mkRef 0, failed := ← IO.mkRef 0 }
   testEncodings r

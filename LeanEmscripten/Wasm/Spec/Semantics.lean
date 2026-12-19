@@ -100,7 +100,11 @@ def resolveBlockType (m : WasmModule) : BlockType → Option (Array ValType × A
 def valTypeCompat (sub sup : ValType) : Bool :=
   if sub == sup then true
   else match sub, sup with
-  | .ref _ _, .funcref => true
+  | .ref _ h, .funcref => h == -16 || h >= 0
+  | .ref _ h, .ref true (-16) => h == -16 || h >= 0
+  | .ref false h, .ref false (-16) => h == -16 || h >= 0
+  | .ref _ (-17), .externref => true
+  | .ref _ (-23), .exnref => true
   | .funcref, .ref true (-16) => true
   | .externref, .ref true (-17) => true
   | .exnref, .ref true (-23) => true

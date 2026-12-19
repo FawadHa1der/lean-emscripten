@@ -94,9 +94,9 @@ Formal proofs in Lean **cannot** replace tests at external trust boundaries, bec
 4. **OS, filesystem, process, and build-system integration:** `emcmake`, `emconfigure`, `emmake`, file locking, symlinks, Windows `.cmd` wrappers, and standalone zero-`emsdk` distributions.
 
 For Tier 3, our test suites remain essential and permanently complementary to the proof suite:
-- Proof axiom, `@[implemented_by]`, & adversarial bypass audit: [`scripts/verify_proof_axioms.sh`](../scripts/verify_proof_axioms.sh) `--adversarial` (**22 / 22**; `AUDIT_OK modules=86 proofModules=17 consts=12892 publicTheorems=338 proofDecls=2766`)
+- Proof axiom, `@[implemented_by]`, & adversarial bypass audit: [`scripts/verify_proof_axioms.sh`](../scripts/verify_proof_axioms.sh) `--adversarial` (**23 / 23**; `AUDIT_OK modules=86 proofModules=17 consts=12900 publicTheorems=338 proofDecls=2766`, incl. `A20`/`A21`)
 - Hygiene ratchet: [`scripts/check_proof_hygiene.py`](../scripts/check_proof_hygiene.py) (**`files=69, proofs=17, partial=0/0, bang=793/793, strict_zero_partial=65, strict_zero_panic=31`**)
-- Unit tests: `.lake/build/bin/lean-emscripten-test` (**707 / 707**)
+- Unit tests: `.lake/build/bin/lean-emscripten-test` (**710 / 710**)
 - E2E & strict `env -i` LLVM-only isolation suite: [`scripts/verify_e2e.sh`](../scripts/verify_e2e.sh) (**228 / 228**)
 - Elastic Linear Stack, Local Coloring & Tail-Call E2E suite: [`scripts/verify_elastic_stack.sh`](../scripts/verify_elastic_stack.sh) (**32 / 32**) + headless Chrome DedicatedWorker/pthread test [`scripts/verify_chrome_worker_elastic.mjs`](../scripts/verify_chrome_worker_elastic.mjs)
 - Generic Tier-1 flags & intrinsics E2E suite: [`scripts/verify_tier1_generic.sh`](../scripts/verify_tier1_generic.sh) (**14 / 14**)

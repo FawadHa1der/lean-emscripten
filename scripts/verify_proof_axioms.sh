@@ -62,7 +62,7 @@ fi
 if [ "$RUN_ADVERSARIAL" -eq 1 ]; then
   echo ""
   echo "================================================================"
-  echo "  Adversarial Bypass Test Suite (20 Attack & Hygiene Cases)"
+  echo "  Adversarial Bypass Test Suite (21 Attack & Hygiene Cases)"
   echo "================================================================"
 
   TMP_DIR="$(mktemp -d /tmp/proof_audit_adv.XXXXXX)"
@@ -294,6 +294,16 @@ theorem verifiedSpec_eq_42 : verifiedSpec = 42 := rfl
 unsafe def evil.ctorIdx._impl : Nat := 999
 @[implemented_by evil.ctorIdx._impl] def evil.ctorIdx : Nat := 42
 theorem evil_ctorIdx_eq_42 : evil.ctorIdx = 42 := rfl
+#eval show Lean.CoreM Unit from do
+  let rep ← ProofAudit.auditEnvAxioms #[] none none false
+  if !rep.errors.isEmpty then throwError (\"\n\".intercalate rep.errors.toList)"
+
+  # A21: Forged `Empty.ctorIdx` on 0-constructor built-in inductive is caught by ProofAudit (numCtors > 0 & same-module check)
+  expect_audit_rejects "A21: forged Empty.ctorIdx on 0-constructor inductive is rejected" "implemented_by" \
+"import ProofAudit.Core
+unsafe def Empty.ctorIdx._impl : Nat := 999
+@[implemented_by Empty.ctorIdx._impl] def Empty.ctorIdx : Nat := 42
+theorem empty_ctorIdx_eq_42 : Empty.ctorIdx = 42 := rfl
 #eval show Lean.CoreM Unit from do
   let rep ← ProofAudit.auditEnvAxioms #[] none none false
   if !rep.errors.isEmpty then throwError (\"\n\".intercalate rep.errors.toList)"
