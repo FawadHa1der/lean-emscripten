@@ -3493,6 +3493,26 @@ def testPr56ReviewFixes (r : TestRunner) : IO Unit := do
   r.check "PR56 R3: tableInitExprs rejects reference to defined (non-imported) global 0"
     (!(Wasm.Spec.validateWasmModule mTblInitDefGlobal).isOk)
 
+  -- Upstream #26563: emstrip preserves dylink.0 by default and respects explicit opt-out
+  r.checkEq "emstrip#26563: preserves dylink.0 by default"
+    (Tools.finalizeEmstripArgs #["lib.wasm"])
+    #["--keep-section=dylink.0", "lib.wasm"]
+  r.checkEq "emstrip#26563: respects -R dylink.0 opt-out"
+    (Tools.finalizeEmstripArgs #["-R", "dylink.0", "lib.wasm"])
+    #["-R", "dylink.0", "lib.wasm"]
+  r.checkEq "emstrip#26563: respects --remove-section=dylink.0 opt-out"
+    (Tools.finalizeEmstripArgs #["--remove-section=dylink.0", "lib.wasm"])
+    #["--remove-section=dylink.0", "lib.wasm"]
+  r.checkEq "emstrip#26563: does not duplicate --keep-section=dylink.0"
+    (Tools.finalizeEmstripArgs #["--keep-section=dylink.0", "lib.wasm"])
+    #["--keep-section=dylink.0", "lib.wasm"]
+  r.checkEq "emstrip#26563: leaves --version untouched"
+    (Tools.finalizeEmstripArgs #["--version"])
+    #["--version"]
+  r.checkEq "emstrip#26563: leaves --only-keep-debug untouched"
+    (Tools.finalizeEmstripArgs #["--only-keep-debug", "lib.wasm"])
+    #["--only-keep-debug", "lib.wasm"]
+
 def main : IO UInt32 := do
   let r : TestRunner := { passed := ← IO.mkRef 0, failed := ← IO.mkRef 0 }
   testEncodings r
