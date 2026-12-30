@@ -691,4 +691,182 @@ theorem expandMinimalRuntimeHtml_inlined_invariant
     · cases h
     · cases h
 
+-- ============================================================================
+-- SEC-10: HTML5-Safe Binary JS String Encoding (`SINGLE_FILE_BINARY_ENCODE=1`, #27600)
+-- ============================================================================
+
+private theorem char_ofNat_toNat_uint8 (b : UInt8) : (Char.ofNat b.toNat).toNat = b.toNat := by
+  have hlt : b.toNat < 256 := b.toNat_lt
+  have hval : b.toNat.isValidChar := Or.inl (by omega)
+  unfold Char.ofNat
+  simp only [hval, ↓reduceDIte, Char.ofNatAux, Char.toNat]
+  rfl
+
+private theorem char_ofNat_uint8_ne {b : UInt8} {c : Char} (h : b.toNat ≠ c.toNat) :
+    Char.ofNat b.toNat ≠ c := by
+  intro heq
+  have htn := congrArg Char.toNat heq
+  rw [char_ofNat_toNat_uint8] at htn
+  exact h htn
+
+private theorem binaryEncodeByteChars_safe (quoteByte b : UInt8)
+    (hq : quoteByte = 0x22 ∨ quoteByte = 0x27) :
+    ∀ c ∈ binaryEncodeByteChars quoteByte b,
+      c ≠ '<' ∧ c ≠ '\x00' ∧ c ≠ '\r' ∧ c ≠ '\n' := by
+  unfold binaryEncodeByteChars
+  intro c hc
+  by_cases h1 : (b == quoteByte) = true
+  · simp only [h1, ↓reduceIte] at hc
+    rcases hq with rfl | rfl <;> simp only [List.mem_cons, List.not_mem_nil, or_false] at hc <;>
+      rcases hc with rfl | rfl <;> decide
+  · simp only [h1, Bool.false_eq_true, ↓reduceIte] at hc
+    by_cases h2 : (b == 0x00) = true
+    · simp only [h2, ↓reduceIte] at hc; simp only [List.mem_cons, List.not_mem_nil, or_false] at hc
+      rcases hc with rfl | rfl | rfl | rfl <;> decide
+    · simp only [h2, Bool.false_eq_true, ↓reduceIte] at hc
+      by_cases h3 : (b == 0x0d) = true
+      · simp only [h3, ↓reduceIte] at hc; simp only [List.mem_cons, List.not_mem_nil, or_false] at hc
+        rcases hc with rfl | rfl <;> decide
+      · simp only [h3, Bool.false_eq_true, ↓reduceIte] at hc
+        by_cases h4 : (b == 0x0a) = true
+        · simp only [h4, ↓reduceIte] at hc; simp only [List.mem_cons, List.not_mem_nil, or_false] at hc
+          rcases hc with rfl | rfl <;> decide
+        · simp only [h4, Bool.false_eq_true, ↓reduceIte] at hc
+          by_cases h5 : (b == 0x5c) = true
+          · simp only [h5, ↓reduceIte] at hc; simp only [List.mem_cons, List.not_mem_nil, or_false] at hc
+            rcases hc with rfl | rfl <;> decide
+          · simp only [h5, Bool.false_eq_true, ↓reduceIte] at hc
+            by_cases h6 : (b == 0x3c) = true
+            · simp only [h6, ↓reduceIte] at hc; simp only [List.mem_cons, List.not_mem_nil, or_false] at hc
+              rcases hc with rfl | rfl | rfl | rfl <;> decide
+            · simp only [h6, Bool.false_eq_true, ↓reduceIte, List.mem_singleton] at hc
+              subst hc
+              have hne : ∀ (x : UInt8), (b == x) ≠ true → b.toNat ≠ x.toNat := by
+                intro x hx heq
+                have hbx : b = x := UInt8.toNat_inj.mp heq
+                subst hbx; exact hx (beq_self_eq_true _)
+              exact ⟨
+                char_ofNat_uint8_ne (hne 0x3c h6),
+                char_ofNat_uint8_ne (hne 0x00 h2),
+                char_ofNat_uint8_ne (hne 0x0d h3),
+                char_ofNat_uint8_ne (hne 0x0a h4)
+              ⟩
+
+/-- **Theorem SEC-10a (`binaryEncodeBytesChars` Contains Zero `<`, NUL, CR, or LF Characters, upstream `#27600`)**:
+For EVERY quote delimiter `quoteByte ∈ {0x22 ('"'), 0x27 ('\'')}` and EVERY arbitrary Wasm byte
+sequence `bs : List UInt8`, the binary-encoded JS string body `binaryEncodeBytesChars quoteByte bs`
+NEVER contains `'<'`, NUL, `'\r'`, or `'\n'` — eliminating `</script`, `</style`, `<!--`, and
+`<script` HTML5 script-state breakouts unconditionally! -/
+theorem binaryEncodeBytesChars_html_safe (quoteByte : UInt8)
+    (hq : quoteByte = 0x22 ∨ quoteByte = 0x27) (bs : List UInt8) :
+    ∀ c ∈ binaryEncodeBytesChars quoteByte bs,
+      c ≠ '<' ∧ c ≠ '\x00' ∧ c ≠ '\r' ∧ c ≠ '\n' := by
+  intro c hc
+  unfold binaryEncodeBytesChars at hc
+  rcases List.mem_flatMap.mp hc with ⟨b, _, hcb⟩
+  exact binaryEncodeByteChars_safe quoteByte b hq c hcb
+
+private theorem decodeBinaryJsStringChars_non_bs (c : Char) (h : c ≠ '\\') (rest : List Char) :
+    decodeBinaryJsStringChars (c :: rest) = UInt8.ofNat c.toNat :: decodeBinaryJsStringChars rest := by
+  rw [decodeBinaryJsStringChars.eq_def]
+  simp [h]
+
+private theorem decodeBinaryJsStringChars_byte_step (quoteByte b : UInt8)
+    (hq : quoteByte = 0x22 ∨ quoteByte = 0x27) (rest : List Char) :
+    decodeBinaryJsStringChars (binaryEncodeByteChars quoteByte b ++ rest) =
+      b :: decodeBinaryJsStringChars rest := by
+  unfold binaryEncodeByteChars
+  by_cases h1 : (b == quoteByte) = true
+  · simp only [h1, ↓reduceIte]
+    have hbq : b = quoteByte := eq_of_beq h1
+    subst hbq
+    rcases hq with rfl | rfl <;> rfl
+  · simp only [h1, Bool.false_eq_true, ↓reduceIte]
+    by_cases h2 : (b == 0x00) = true
+    · simp only [h2, ↓reduceIte]; have hbx : b = 0x00 := eq_of_beq h2; subst hbx; rfl
+    · simp only [h2, Bool.false_eq_true, ↓reduceIte]
+      by_cases h3 : (b == 0x0d) = true
+      · simp only [h3, ↓reduceIte]; have hbx : b = 0x0d := eq_of_beq h3; subst hbx; rfl
+      · simp only [h3, Bool.false_eq_true, ↓reduceIte]
+        by_cases h4 : (b == 0x0a) = true
+        · simp only [h4, ↓reduceIte]; have hbx : b = 0x0a := eq_of_beq h4; subst hbx; rfl
+        · simp only [h4, Bool.false_eq_true, ↓reduceIte]
+          by_cases h5 : (b == 0x5c) = true
+          · simp only [h5, ↓reduceIte]; have hbx : b = 0x5c := eq_of_beq h5; subst hbx; rfl
+          · simp only [h5, Bool.false_eq_true, ↓reduceIte]
+            by_cases h6 : (b == 0x3c) = true
+            · simp only [h6, ↓reduceIte]; have hbx : b = 0x3c := eq_of_beq h6; subst hbx; rfl
+            · simp only [h6, Bool.false_eq_true, ↓reduceIte, List.singleton_append]
+              have hneBs : Char.ofNat b.toNat ≠ '\\' := by
+                apply char_ofNat_uint8_ne
+                intro heq
+                have hbx : b = 0x5c := UInt8.toNat_inj.mp heq
+                subst hbx; exact h5 (by decide)
+              rw [decodeBinaryJsStringChars_non_bs _ hneBs rest, char_ofNat_toNat_uint8, UInt8.ofNat_toNat]
+
+/-- **Theorem SEC-10b (`binaryEncodeBytesChars` Exact Byte-for-Byte Lossless Round-Trip, upstream `#27600`)**:
+For EVERY quote delimiter `quoteByte ∈ {0x22, 0x27}` and EVERY Wasm binary byte sequence
+`bs : List UInt8`, decoding the escaped JS string recovers `bs` identically! -/
+theorem binaryEncodeBytesChars_roundtrip (quoteByte : UInt8)
+    (hq : quoteByte = 0x22 ∨ quoteByte = 0x27) (bs : List UInt8) :
+    decodeBinaryJsStringChars (binaryEncodeBytesChars quoteByte bs) = bs := by
+  induction bs with
+  | nil => rfl
+  | cons b rest ih =>
+    unfold binaryEncodeBytesChars
+    simp only [List.flatMap_cons]
+    rw [decodeBinaryJsStringChars_byte_step quoteByte b hq]
+    unfold binaryEncodeBytesChars at ih
+    rw [ih]
+
+-- ============================================================================
+-- SEC-11: 3-State `Html.minifyHtml` Raw-Text Preservation (upstream `#27600`)
+-- ============================================================================
+
+/-- **Theorem SEC-11a (`minifyHtmlStep` Inside `<script>` Preserves Every Line Verbatim, upstream `#27600`)**:
+Inside `.inScript`:
+1. Every line — including blank lines (`""`) inside JS template literals and lines containing `</style>` —
+   is emitted completely unmodified (`some line`).
+2. Whenever `</script` is absent (case-insensitively), the minifier remains in `.inScript`,
+   so embedded `</style>` strings NEVER prematurely terminate `<script>` preservation! -/
+theorem minifyHtmlStep_inScript_preserves_verbatim (line : String) :
+    (minifyHtmlStep .inScript line).2 = some line ∧
+    (strContainsSubstr (strTrim line).toLower "</script" = false →
+      minifyHtmlStep .inScript line = (.inScript, some line)) := by
+  unfold minifyHtmlStep
+  constructor
+  · rfl
+  · intro hNoClose
+    simp [hNoClose]
+
+/-- **Theorem SEC-11b (`minifyHtmlStep` Inside `<style>` Preserves Every Line Verbatim)**:
+Dual guarantee for `.inStyle`: every line is emitted verbatim, and embedded `</script>` text
+never prematurely exits `.inStyle`. -/
+theorem minifyHtmlStep_inStyle_preserves_verbatim (line : String) :
+    (minifyHtmlStep .inStyle line).2 = some line ∧
+    (strContainsSubstr (strTrim line).toLower "</style" = false →
+      minifyHtmlStep .inStyle line = (.inStyle, some line)) := by
+  unfold minifyHtmlStep
+  constructor
+  · rfl
+  · intro hNoClose
+    simp [hNoClose]
+
+/-- **Theorem SEC-11c (`minifyHtmlLines` Preserves Entire `<script>` Bodies Verbatim)**:
+For ANY sequence of script body lines `body : List String` containing no `</script` tag
+(including blank lines and lines containing `</style>`), `minifyHtmlLines .inScript (body ++ rest)`
+emits `body` verbatim as an exact prefix and enters `rest` still in `.inScript`! -/
+theorem minifyHtmlLines_preserves_script_body (body rest : List String)
+    (hSafe : ∀ l ∈ body, strContainsSubstr (strTrim l).toLower "</script" = false) :
+    minifyHtmlLines .inScript (body ++ rest) = body ++ minifyHtmlLines .inScript rest := by
+  induction body with
+  | nil => rfl
+  | cons l ls ih =>
+    simp only [List.cons_append]
+    have hl := hSafe l (by simp)
+    conv => lhs; unfold minifyHtmlLines
+    rw [(minifyHtmlStep_inScript_preserves_verbatim l).2 hl]
+    simp only [List.cons.injEq, true_and]
+    exact ih fun x hx => hSafe x (by simp [hx])
+
 end LeanEmscripten.Proofs

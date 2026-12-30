@@ -404,7 +404,9 @@ def phaseLinkerSetup (s : SettingsManager) (fm : FeatureMatrix) (opts : EmccOpti
 /--
 Encode a Wasm binary as a JS string literal matching `tools/link.py:binary_encode`
 for `SINGLE_FILE && SINGLE_FILE_BINARY_ENCODE` (decoded by `src/binaryDecode.js`).
-Uses `\x00` for NUL bytes so the JS source remains NUL-free while preserving exact `.length`.
+Delegates per-byte escaping to `Js.Spec.binaryEncodeByteChars` so the JS literal is
+NUL-free, single-line, lossless, and contains zero `<` characters (preventing `</script`,
+`</style`, `<!--`, and `<script` HTML5 script-state breakouts, upstream `#27600`).
 -/
 def binaryEncodeJsString (data : ByteArray) : String := Id.run do
   let mut singleQuotes : Nat := 0
@@ -416,19 +418,8 @@ def binaryEncodeJsString (data : ByteArray) : String := Id.run do
   let quoteChar : Char := Char.ofNat quoteByte.toNat
   let mut out := String.singleton quoteChar
   for b in data.data do
-    if b == quoteByte then
-      out := out.push '\\'
-      out := out.push quoteChar
-    else if b == 0x00 then
-      out := out ++ "\\x00"
-    else if b == 0x0d then
-      out := out ++ "\\r"
-    else if b == 0x0a then
-      out := out ++ "\\n"
-    else if b == 0x5c then
-      out := out ++ "\\\\"
-    else
-      out := out.push (Char.ofNat b.toNat)
+    for c in Js.Spec.binaryEncodeByteChars quoteByte b do
+      out := out.push c
   out := out.push quoteChar
   return out
 

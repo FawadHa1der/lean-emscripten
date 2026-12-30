@@ -3493,6 +3493,21 @@ def testPr56ReviewFixes (r : TestRunner) : IO Unit := do
   r.check "PR56 R3: tableInitExprs rejects reference to defined (non-imported) global 0"
     (!(Wasm.Spec.validateWasmModule mTblInitDefGlobal).isOk)
 
+  -- Upstream #27600: HTML5-safe binaryEncodeJsString + 3-state minifyHtml
+  let trickyWasm := "</script></style><!--<script>".toUTF8
+  let binEnc := binaryEncodeJsString trickyWasm
+  r.check "html#27600: binaryEncodeJsString escapes all '<' bytes" (!binEnc.contains '<')
+  r.checkEq "html#27600: binaryEncodeBytesChars round-trips all 256 byte values"
+    (Js.Spec.decodeBinaryJsStringChars (Js.Spec.binaryEncodeBytesChars 0x22 ((List.range 256).map UInt8.ofNat)))
+    ((List.range 256).map UInt8.ofNat)
+  let htmlWithStyleInScript :=
+    "<html>\n\n  <script>\n  var s = '</style>';\n\n  var tpl = `a\n\nb`;\n  </script>\n\n  <div>hi</div>\n</html>"
+  let minified := minifyHtml htmlWithStyleInScript
+  r.check "html#27600: minifyHtml keeps blank line and indentation inside <script> after '</style>'"
+    (strContainsSubstr minified "  var s = '</style>';\n\n  var tpl = `a\n\nb`;")
+  r.check "html#27600: minifyHtml still trims outside <script>"
+    (strContainsSubstr minified "\n<div>hi</div>\n")
+
 def main : IO UInt32 := do
   let r : TestRunner := { passed := ← IO.mkRef 0, failed := ← IO.mkRef 0 }
   testEncodings r
