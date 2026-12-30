@@ -1,0 +1,959 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Breaking the Browser Stack Wall — Elastic Linear Stack in lean-emscripten</title>
+  <meta name="description" content="A deep interactive technical monograph explaining how lean-emscripten compiles arbitrarily deep WebAssembly recursion into bounded iterative segments using -sELASTIC_STACK=1, plus formal proofs and an adversarial audit.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231a1815'/%3E%3Ctext x='16' y='21.5' text-anchor='middle' font-family='monospace' font-size='15' font-weight='700' fill='%23faf8f5'%3E%CE%BBw%3C/text%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Newsreader:ital,opsz,wght@0,6..72,500;0,6..72,600;1,6..72,400&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="reading-progress" id="readingProgress" aria-hidden="true"></div>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="#top">
+        <span class="brand-mark">λw</span>
+        <span>lean-emscripten</span>
+      </a>
+      <nav class="nav-links" aria-label="Sections">
+        <a href="#problem">The Stack Cliff</a>
+        <a href="#targets">Target Selection</a>
+        <a href="#transform">Transformation</a>
+        <a href="#simulator">Live Simulator</a>
+        <a href="#subtleties">Real-World Subtleties</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="#audit">Proofs &amp; Audit</a>
+      </nav>
+      <a class="nav-gh" href="https://github.com/FawadHa1der/lean-emscripten" target="_blank" rel="noopener">
+        GitHub ↗
+      </a>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- ==================== HERO ==================== -->
+    <header class="hero">
+      <div class="prose">
+        <span class="kicker">Architecture Deep Dive · -sELASTIC_STACK=1</span>
+        <h1>Breaking the Browser Stack Wall: Compiling Recursion into Bounded Iterative Segments</h1>
+        <p class="hero-lead">
+          Desktop programs enjoy an 8 MiB native call stack. WebAssembly threads in Chromium and Safari get roughly
+          <strong>450–700 KiB</strong>—and Emscripten’s <code>-sSTACK_SIZE</code> cannot expand it. Here is how
+          <code>lean-emscripten</code> transforms arbitrary recursive Wasm binaries into a pure-Wasm, pthread-safe
+          segmented trampoline with <code>O(D_seg)</code> native stack depth, zero JavaScript glue, and zero
+          <code>memory[0]</code> pollution.
+        </p>
+        <div class="hero-meta">
+          <span>Implementation: <code>LeanEmscripten/Wasm/ElasticStack*.lean</code></span>
+          <span>Proofs: <code>Proofs/ElasticStack.lean</code> (12 theorems)</span>
+          <span>Validated on: 104 MiB Lean 4 Wasm64 + Pthreads + Wasm EH</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- ==================== SECTION 1: THE PROBLEM ==================== -->
+    <section id="problem">
+      <div class="prose">
+        <span class="section-num">01 · The Problem</span>
+        <h2>Why <code>-sSTACK_SIZE=64MB</code> Still Crashes With Stack Overflow</h2>
+        <p>
+          Every C/C++ program compiled to WebAssembly actually uses <strong>two completely separate stacks</strong> at
+          runtime—and most developers only realize this the moment a deep parser, type checker, or recursive evaluator
+          crashes in Chrome or Safari with:
+        </p>
+        <pre><code>RangeError: Maximum call stack size exceeded</code></pre>
+        <p>
+          Passing <code>-sSTACK_SIZE=64MB</code> or <code>-sDEFAULT_PTHREAD_STACK_SIZE=8MB</code> only enlarges the
+          <strong>C shadow stack</strong>—a region inside linear memory (<code>memory[0]</code>) managed by the
+          <code>__stack_pointer</code> global where LLVM spills address-taken locals (<code>&amp;x</code>) and stack
+          arrays. It does <em>nothing</em> to the browser engine’s <strong>native Wasm execution stack</strong> (where V8
+          Liftoff/TurboFan or WebKit BBQ/OMG keeps return addresses, saved CPU registers, and non-address-taken Wasm
+          locals).
+        </p>
+        <p>
+          On Linux or macOS, a thread gets 8 MiB of native stack. In a Chromium DedicatedWorker that budget drops to
+          ~500–700 KiB; in Safari WebKit it drops as low as ~450 KiB. Once recursion hits ~1,200–2,000 frames on
+          heavy C++ frames, the JS engine aborts—even if 63 MiB of your linear C stack is sitting unused.
+        </p>
+      </div>
+
+      <!-- INTERACTIVE DIAGRAM 1: THE THREE STACKS -->
+      <div class="wide">
+        <div class="stage" id="threeStacksStage">
+          <div class="stage-header">
+            <div>
+              <div class="stage-title">Interactive Architecture: The Three Memory Spaces Under Deep Recursion</div>
+              <div class="stage-subtitle">Drag the logical recursion depth slider and compare standard Emscripten vs. <code>-sELASTIC_STACK=1</code></div>
+            </div>
+            <div class="segmented" role="tablist" aria-label="Execution mode">
+              <button type="button" class="active" data-mode="standard">Standard Emscripten</button>
+              <button type="button" data-mode="elastic">-sELASTIC_STACK=1 (D_seg = 128)</button>
+            </div>
+          </div>
+          <div class="stage-body">
+            <div class="three-stacks-controls">
+              <label class="slider-control" for="depthSlider">
+                <span>Logical Recursion Depth:</span>
+                <input id="depthSlider" type="range" min="1" max="50000" value="800" step="1">
+                <span class="slider-val" id="depthSliderVal">800</span>
+              </label>
+              <div class="slider-control" id="dsegInfo" style="display:none;">
+                <span>Active Segment:</span>
+                <span class="slider-val" id="segCountVal">7</span>
+              </div>
+            </div>
+
+            <div class="three-stacks-grid">
+              <div class="stack-card" id="cardNative">
+                <div class="stack-card-head">
+                  <span class="stack-card-title">1. Engine Native Wasm Stack</span>
+                  <span class="stack-card-tag">CPU / V8 / JSC</span>
+                </div>
+                <div class="meter-track">
+                  <div class="meter-limit-line" style="bottom: 82%;">Browser Cliff (~512 KiB / ~1,200 frames)</div>
+                  <div class="meter-fill native-ok" id="fillNative" style="height: 55%;"></div>
+                </div>
+                <div class="meter-caption" id="capNative"></div>
+              </div>
+
+              <div class="stack-card" id="cardMem0">
+                <div class="stack-card-head">
+                  <span class="stack-card-title">2. Memory 0 (C Heap &amp; Shadow Stack)</span>
+                  <span class="stack-card-tag">memory[0] · Shared</span>
+                </div>
+                <div class="meter-track">
+                  <div class="meter-fill mem0" id="fillMem0" style="height: 28%;"></div>
+                </div>
+                <div class="meter-caption" id="capMem0"></div>
+              </div>
+
+              <div class="stack-card" id="cardMem1">
+                <div class="stack-card-head">
+                  <span class="stack-card-title">3. Private Spill Stack</span>
+                  <span class="stack-card-tag">memory[spillMemIdx] · Per-Thread</span>
+                </div>
+                <div class="meter-track">
+                  <div class="meter-fill mem1" id="fillMem1" style="height: 0%;"></div>
+                </div>
+                <div class="meter-caption" id="capMem1"></div>
+              </div>
+            </div>
+
+            <div class="crash-banner ok" id="threeStacksBanner"></div>
+          </div>
+          <div class="stage-footer">
+            <strong>Key insight:</strong> Instead of replacing every function call with a slow interpreter loop, Elastic Stack lets recursion run at <em>full native speed</em> for up to <code>D_seg</code> frames, then spills that entire segment into a private, non-shared Wasm Multi-Memory (<code>memory[1]</code>) and bounces off a flat iterative trampoline—capping native depth at <code>O(D_seg)</code> forever while leaving <code>memory[0]</code> byte-for-byte untouched.
+          </div>
+        </div>
+      </div>
+
+      <div class="prose">
+        <h3>Layer 1 First: Shrinking Frames Before Spilling</h3>
+        <p>
+          Before spilling a single frame, <code>lean-emscripten</code> offers composable <strong>Tier-1 stack-budget
+          flags</strong> that shrink each native Wasm frame with zero runtime overhead:
+        </p>
+        <ul>
+          <li><code>-sWASM_LOCAL_COLORING=1</code> — Liveness interference coloring packs non-overlapping Wasm locals into shared slots (verified by 64-bit word-level translation validation). Fewer locals mean both smaller V8 frames <em>and</em> smaller Elastic Stack spill records!</li>
+          <li><code>-sWASM_TAIL_CALL=1</code> + <code>-sWASM_TAIL_CALL_HOIST_SP=1</code> — Promotes tail calls to Wasm <code>return_call</code> / <code>return_call_indirect</code> and hoists <code>__stack_pointer</code> epilogues above the tail call when no local address escapes, executing tail recursion in <code>O(1)</code> native stack.</li>
+          <li><code>-sWASM_NO_INLINE_FUNCS=f1,f2,...</code> — Stops the Wasm inliner from inflating hot dispatcher frames into multi-kilobyte monsters.</li>
+        </ul>
+        <p>
+          Tier-1 buys you headroom—but it cannot turn genuine <em>non-tail</em> recursion (AST visitors, unification,
+          WHNF reduction, recursive descent parsers) into <code>O(1)</code> stack. That is where
+          <strong>Elastic Linear Stack</strong> (<code>-sELASTIC_STACK=1</code>) takes over.
+        </p>
+      </div>
+    </section>
+
+    <!-- ==================== SECTION 2: TARGET SELECTION ==================== -->
+    <section id="targets">
+      <div class="prose">
+        <span class="section-num">02 · Surgical Target Selection</span>
+        <h2>Finding Exactly Which Functions Need Transformation</h2>
+        <p>
+          A large C++ runtime like Lean 4 contains <strong>171,495 Wasm functions</strong>. Instrumenting all of them
+          would double binary size, slow V8 compilation, and penalize millions of leaf helper calls. Worse, a naïve
+          indirect call graph that connects every <code>call_indirect</code> site directly to every address-taken
+          function of matching signature creates <code>O(N²)</code> edges—hanging the linker on closure-heavy binaries.
+        </p>
+        <p>
+          <code>LeanEmscripten/Wasm/ElasticStack/Target.lean</code> solves this in three stages:
+        </p>
+        <ol>
+          <li>
+            <strong><code>O(V + E)</code> Virtual Signature Hubs:</strong> Instead of an <code>O(N²)</code> clique for
+            indirect calls, each distinct function signature gets one virtual hub node <code>nFuncs + sigId</code>.
+            Every caller executing <code>call_indirect (type $s)</code> gets a single edge to hub <code>s</code>, and
+            hub <code>s</code> gets one edge to each address-taken function of signature <code>s</code>.
+          </li>
+          <li>
+            <strong>Iterative Tarjan SCC + Bridge Closure:</strong> An iterative Tarjan algorithm finds every strongly
+            connected component (SCC) with a self-loop or ≥ 2 functions. Next, forward/backward reachability
+            (<code>reachFwd &amp;&amp; reachBwd</code>) includes any intermediate <em>bridge</em> function sitting on a
+            path <em>between</em> two recursive SCCs, while leaving pure acyclic entry points and leaf subtrees untouched.
+          </li>
+          <li>
+            <strong>Three Deployment Modes &amp; <code>canReenter</code> Pruning:</strong> Users can run full
+            indirect-SCC, direct-only SCC (<code>-sELASTIC_STACK_IGNORE_INDIRECT=1</code>), or <strong>Surgical
+            Whitelist</strong> (<code>-sELASTIC_STACK_ONLY=pat1,pat2,...</code>), which short-circuits call-graph
+            construction in <code>O(N)</code> and fails closed if any glob matches zero eligible functions (preventing
+            silent namespace drift). Any non-target callee that cannot transitively re-enter the target set
+            (<code>!canReenter[g]</code>) is left completely unwrapped with zero call overhead.
+          </li>
+        </ol>
+      </div>
+
+      <!-- INTERACTIVE DIAGRAM 2: CALL-GRAPH EXPLORER -->
+      <div class="wide">
+        <div class="stage" id="callGraphStage">
+          <div class="stage-header">
+            <div>
+              <div class="stage-title">Interactive Call-Graph &amp; Target Selection Explorer</div>
+              <div class="stage-subtitle">Switch target-selection modes and click any node to inspect its generated wrapper &amp; overhead</div>
+            </div>
+            <div class="segmented" role="tablist" aria-label="Target selection mode">
+              <button type="button" class="active" data-cg-mode="indirect">Default (Indirect SCC)</button>
+              <button type="button" data-cg-mode="ignore">IGNORE_INDIRECT=1</button>
+              <button type="button" data-cg-mode="only">ELASTIC_STACK_ONLY=eval*,apply*</button>
+            </div>
+          </div>
+          <div class="stage-body">
+            <div class="cg-layout">
+              <div>
+                <div class="cg-svg-wrap">
+                  <svg id="callGraphSvg" viewBox="0 0 680 390" role="img" aria-label="Interactive call graph showing Tarjan SCC and wrapper generation"></svg>
+                </div>
+                <div class="cg-legend">
+                  <span class="legend-item"><span class="legend-swatch" style="background:#f0fdfa;border-color:#0f766e;"></span>Instrumented Target</span>
+                  <span class="legend-item"><span class="legend-swatch" style="background:#eff6ff;border-color:#1d4ed8;"></span>Virtual Sig Hub (O(V+E))</span>
+                  <span class="legend-item"><span class="legend-swatch" style="background:#fff7ed;border-color:#c2410c;"></span>Depth-Isolated (canReenter)</span>
+                  <span class="legend-item"><span class="legend-swatch" style="background:#f8fafc;border-color:#64748b;"></span>Untouched Zero-Overhead</span>
+                  <span class="legend-item"><span class="legend-swatch" style="background:#fef2f2;border-color:#b91c1c;"></span>Dropped / Non-Storable</span>
+                </div>
+              </div>
+              <div class="cg-inspector" id="cgInspector"></div>
+            </div>
+          </div>
+          <div class="stage-footer" id="cgFooter"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== SECTION 3: CORE TRANSFORMATION ==================== -->
+    <section id="transform">
+      <div class="prose">
+        <span class="section-num">03 · How Recursion Becomes Iterative</span>
+        <h2>Inside the Bytecode Rewrite: Flattening, State Machine &amp; Trampoline</h2>
+        <p>
+          How do you pause a WebAssembly function halfway through an expression like <code>n + sum(n - 1)</code>,
+          unwind off the native stack, and later resume at the exact instruction after <code>sum(n - 1)</code>—when
+          WebAssembly has <strong>no first-class continuations, no <code>goto</code>, and no way to inspect the operand
+          stack</strong>?
+        </p>
+        <p>
+          <code>lean-emscripten</code> rewrites each targeted function in two deterministic compiler passes:
+          <strong>CFG Flattening</strong> (<code>flattenToASStmt</code> in <code>Asyncify.lean</code>) followed by
+          <strong>Segmented State-Machine Codegen</strong> (<code>Codegen.lean</code>).
+        </p>
+
+        <h3>Step 1: Eliminating the Implicit Operand Stack (<code>flattenToASStmt</code>)</h3>
+        <p>
+          In raw WebAssembly, <code>n + sum(n - 1)</code> pushes <code>n</code> onto the engine’s invisible operand
+          stack <em>before</em> calling <code>sum</code>. You cannot serialize the engine’s operand stack to memory.
+          So <code>flattenToASStmt</code> simulates the Wasm type stack abstractly and materializes every live operand
+          into an explicit typed local (<code>$slot_0</code>, <code>$slot_1</code>, …). Every structured control-flow
+          construct (<code>block</code>, <code>loop</code>, <code>if/else</code>, <code>try</code>,
+          <code>try_table</code>) is converted into a flat AST (<code>ASStmt</code>), and every potentially-spilling
+          call site inside the function receives a sequential 1-based resume ID: <code>callIdx = 1, 2, …</code>.
+        </p>
+
+        <h3>Step 2: The Four-State Runtime Protocol</h3>
+        <p>
+          Every instrumented module appends a small set of per-thread Wasm globals (zero heap lookups, zero locks) and
+          one private linear memory <code>memory[spillMemIdx]</code> (initial 0 pages, grown lazily in 1 MiB slabs up
+          to <code>ELASTIC_STACK_MAX_BYTES</code>). All control flow is governed by a 4-state global register
+          <code>$gState</code>:
+        </p>
+
+        <div class="state-grid">
+          <div class="state-pill-card s0">
+            <div class="state-code">gState = 0 · NORMAL</div>
+            <div class="state-desc">Execute code at full native speed. Increment <code>gDepth</code> on entry; restore <code>entryDepth</code> on normal return.</div>
+          </div>
+          <div class="state-pill-card s1">
+            <div class="state-code">gState = 1 · UNWIND</div>
+            <div class="state-desc"><code>gDepth ≥ D_seg</code> hit! Each returning ancestor spills <code>[callIdx | isLeaf | locals]</code> to <code>memory[1]</code> and returns dummy zeros immediately.</div>
+          </div>
+          <div class="state-pill-card s2">
+            <div class="state-code">gState = 2 · REWIND-RET</div>
+            <div class="state-desc">Trampoline finished the child segment. Ancestors pop their spilled frame, jump directly to <code>callIdx</code>, load the staged return value from <code>mem1[0]</code>, and resume normal execution!</div>
+          </div>
+          <div class="state-pill-card s3">
+            <div class="state-code">gState = 3 · REWIND-THROW</div>
+            <div class="state-desc">Child segment threw a Wasm exception! Trampoline stashed the exception in <code>gPendingTag</code>/<code>gPendingExn</code>; ancestors rewind to the leaf <code>callIdx</code> and re-throw inside the original <code>try</code> scope.</div>
+          </div>
+        </div>
+
+        <h3>Step 3: Memory Layout of Private <code>memory[spillMemIdx]</code></h3>
+        <p>
+          <code>memory[spillMemIdx]</code> is strictly partitioned into two contiguous regions:
+        </p>
+        <ul>
+          <li>
+            <strong>Staging Area — <code>mem1[0 .. argBufSize)</code></strong> (minimum 256 bytes, 16-byte aligned):
+            A fixed scratchpad used to pass arguments from the unwound leaf to the trampoline, return values back from
+            a completed segment to the rewinding caller, and Legacy EH exception payloads across segment boundaries.
+          </li>
+          <li>
+            <strong>LIFO Spill Stack — <code>mem1[argBufSize .. gSp)</code></strong> (grows upward with
+            <code>$gSp</code>, guarded by <code>$gLimit</code> and <code>$__elastic_ensure</code>):
+            Holds two kinds of tightly packed records:
+            <ol>
+              <li><strong>Segment Root Marker (4 bytes):</strong> <code>rootFnId</code> pushed by the trampoline right before dispatching a new segment so it knows which function owns the bottom of the parent segment when rewinding.</li>
+              <li><strong>Activation Frame (<code>8 + Σ sizeof(local_i)</code> bytes):</strong> <code>[callIdx: i32 | isLeaf: i32 | local_0 | local_1 | …]</code>. Reference-typed locals (<code>funcref</code>, <code>externref</code>, <code>exnref</code>) cannot live in linear memory, so each used reference type gets its own private side table (<code>RefSpillTable</code>) with its own <code>gRefSp</code>!</li>
+            </ol>
+          </li>
+        </ul>
+      </div>
+
+      <!-- INTERACTIVE DIAGRAM 3: BEFORE / AFTER WAT INSPECTOR -->
+      <div class="wide">
+        <div class="stage" id="anatomyStage">
+          <div class="stage-header">
+            <div>
+              <div class="stage-title">Anatomy of an Instrumented Wasm Function</div>
+              <div class="stage-subtitle">Step through the exact WebAssembly transformations emitted by <code>LeanEmscripten/Wasm/ElasticStack/Codegen.lean</code></div>
+            </div>
+          </div>
+          <div class="code-tabs" role="tablist">
+            <button type="button" class="code-tab active" data-tab="t-flatten">1. Original → Flattened AST</button>
+            <button type="button" class="code-tab" data-tab="t-prologue">2. Prologue (Normal vs Rewind)</button>
+            <button type="button" class="code-tab" data-tab="t-callsite">3. Guarded Call Site &amp; Unwind</button>
+            <button type="button" class="code-tab" data-tab="t-trampoline">4. Flat Trampoline &amp; 64-Way Dispatch</button>
+          </div>
+
+          <div class="code-pane active" id="t-flatten">
+            <div class="code-split">
+              <div>
+                <div class="code-box-label">Original Recursive Wasm (sum)</div>
+                <pre><code>(func $sum (param $n i32) (result i32)
+  (if (i32.eqz (local.get $n))
+    (then (return (i32.const 0))))
+  ;; $n sits on the implicit operand stack
+  ;; across the recursive call!
+  (i32.add
+    (local.get $n)
+    (call $sum
+      (i32.sub (local.get $n) (i32.const 1)))))</code></pre>
+              </div>
+              <div>
+                <div class="code-box-label">After flattenToASStmt (Explicit Slots + callIdx)</div>
+                <pre><code>// Locals: $n (param 0), $ret (1), $s0 (2), $s1 (3)
+//         $callIdx (4), $isLeaf (5), $entryDepth (6), $spTmp (7)
+if ($n == 0) {
+  $ret = 0;
+  br $normalRet;
+}
+$s0 = $n;              // materialized operand
+$s1 = $n - 1;          // call argument
+[callIdx = 1] $s1 = call $sum($s1);   // &lt;-- resumable point!
+$ret = $s0 + $s1;
+br $normalRet;</code></pre>
+              </div>
+            </div>
+          </div>
+
+          <div class="code-pane" id="t-prologue">
+            <pre><code>;; ===== PROLOGUE (Codegen.lean: buildElasticTargetBody) =====
+$entryDepth = $gDepth;
+
+if ($gState == 0) {
+  ;; --- NORMAL ENTRY ---
+  if ($entryDepth >= D_SEG) {
+    ;; Hit native ceiling! Do NOT recurse deeper:
+    call $__elastic_ensure(4);
+    mem1.i32.store(offset=0, $n);   ;; stage args in mem1[0..]
+    $gNextFn = FN_ID_SUM;           ;; tell trampoline what to run next
+    $gIsLeaf = 1;                   ;; mark caller as segment leaf!
+    $gState  = 1;                   ;; switch to UNWIND
+    return 0;                       ;; dummy zero — ancestor saves its frame!
+  }
+  $gDepth = $entryDepth + 1;
+} else {
+  ;; --- REWIND ENTRY (gState == 2 or 3) ---
+  ;; Pop our saved activation frame from private memory[1] (LIFO):
+  $spTmp   = ($gSp -= FRAME_BYTES);
+  $callIdx = mem1.i32.load($spTmp + 0);
+  $isLeaf  = mem1.i32.load($spTmp + 4);
+  $n       = mem1.i32.load($spTmp + 8);
+  $s0      = mem1.i32.load($spTmp + 12);
+  $s1      = mem1.i32.load($spTmp + 16);
+  $gDepth  = $entryDepth + 1;       ;; rebuild native segment from bottom up
+}</code></pre>
+          </div>
+
+          <div class="code-pane" id="t-callsite">
+            <pre><code>;; ===== GUARDED CALL SITE (callIdx = 1) =====
+;; Entered when NORMAL (gState == 0) OR rewinding directly to callIdx == 1:
+if ($gState == 0 || $callIdx == 1) {
+  if ($gState != 0 &amp;&amp; $isLeaf != 0) {
+    ;; WE ARE THE LEAF FRAME THAT TRIGGERED THE SPILL!
+    let wasThrow = ($gState == 3);
+    $gState = 0; $callIdx = 0; $isLeaf = 0;  ;; resume normal execution!
+    if (wasThrow) {
+      ;; Re-throw the child segment's exception RIGHT HERE (inside original try!)
+      throw_ref $gPendingExn;   ;; (or legacy tag switch + throw $tag)
+    } else {
+      $s1 = mem1.i32.load(offset=0);         ;; read child's staged return value!
+    }
+  } else {
+    ;; Either normal call (gState == 0) OR intermediate rewind frame (gState == 2/3):
+    $s1 = call $sum($s1);                    ;; recurse (normal or rewind)
+    if ($gState == 1) {
+      ;; CHILD JUST HIT D_SEG AND STARTED UNWINDING!
+      ;; Spill OUR frame onto memory[1] and pass unwind upward:
+      call $__elastic_ensure(FRAME_BYTES);
+      $spTmp = $gSp;
+      mem1.i32.store($spTmp + 0,  1);        ;; callIdx = 1
+      mem1.i32.store($spTmp + 4,  $gIsLeaf); ;; 1 if we are immediate parent of leaf
+      mem1.i32.store($spTmp + 8,  $n);
+      mem1.i32.store($spTmp + 12, $s0);
+      mem1.i32.store($spTmp + 16, $s1);
+      $gSp    = $spTmp + FRAME_BYTES;
+      $gIsLeaf = 0;                          ;; ancestors above us are NOT the leaf
+      $gDepth = $entryDepth;                 ;; restore depth as we pop native stack
+      return 0;                              ;; return immediately to our caller!
+    }
+  }
+}</code></pre>
+          </div>
+
+          <div class="code-pane" id="t-trampoline">
+            <div class="code-split">
+              <div>
+                <div class="code-box-label">Flat Iterative Trampoline (buildTrampolineBody)</div>
+                <pre><code>;; Called ONLY by export_wrap / table_wrap when root returns gState == 1
+(func $__elastic_trampoline (param $rootSegDepth i32)
+  (loop $tramp
+    ;; 1. Dispatch next segment (gState = 0, gDepth = 0)
+    $gState = 0; $gDepth = 0;
+    try {
+      call $__dispatch_root($gNextFn);  ;; loads args from mem1[0],
+                                        ;; runs segment, stores result in mem1[0]
+    } catch (exn) {
+      $gPendingExn = exn;
+      $gState = 3;                      ;; REWIND-THROW!
+    }
+
+    ;; 2. Did the child segment ALSO hit D_seg?
+    if ($gState == 1) {
+      ;; Push parent segment's rootFnId marker (4B) onto memory[1]
+      call $__elastic_ensure(4);
+      mem1.i32.store($gSp, $curRootFn);
+      $gSp += 4;
+      $gSegDepth += 1;
+      $curRootFn = $gNextFn;
+      br $tramp;                        ;; &lt;-- O(1) ITERATIVE LOOP!
+    }
+
+    ;; 3. Child segment finished (returned normally OR threw)!
+    ;;    Pop parent rootFnId marker and REWIND parent segment:
+    $gSp -= 4;
+    $curRootFn = mem1.i32.load($gSp);
+    $gSegDepth -= 1;
+    if ($gState != 3) { $gState = 2; }  ;; REWIND-RETURN
+    $gDepth = 0;
+    ;; Re-enter parent root -> pops frames down to leaf!
+    call $__dispatch_root($curRootFn);
+
+    ;; 4. Loop until all spilled segments above $rootSegDepth unwind back!
+    if ($gState == 1 || $gSegDepth > $rootSegDepth) {
+      br $tramp;
+    }
+  ))</code></pre>
+              </div>
+              <div>
+                <div class="code-box-label">Chunked 64-Way Binary-Search Dispatch</div>
+                <pre><code>;; Why not one giant br_table over 14,370 functions?
+;; V8 TurboFan compile time scales super-linearly with
+;; single-function CFG size. Instead, Codegen.lean splits
+;; targets into 64-function leaf chunks:
+
+(func $__dispatch_root (param $fnId i32)
+  ;; Binary tree over chunks [0..63], [64..127], ...
+  (if (i32.lt_u (local.get $fnId) (i32.const 64))
+    (then (call $__dispatch_chunk_0 (local.get $fnId)))
+    (else (call $__dispatch_chunk_1 (local.get $fnId)))))
+
+(func $__dispatch_chunk_0 (param $fnId i32)
+  ;; Compact 64-way br_table:
+  ;;   1. Load typed params from Staging Area mem1[0..]
+  ;;      (only when gState == 0; pass dummy 0 on rewind!)
+  ;;   2. Call target function $f
+  ;;   3. If gState == 0 (normal return), store typed
+  ;;      results into Staging Area mem1[0..]
+  (br_table $f0 $f1 ... $f63 $default (local.get $fnId)))</code></pre>
+              </div>
+            </div>
+          </div>
+          <div class="stage-footer">
+            <strong>Notice the elegance:</strong> When <code>gState == 0</code> and <code>gDepth &lt; D_seg</code>, the trampoline is <em>never even called</em>. Normal shallow recursion stays purely on the native Wasm stack with just a single <code>gDepth</code> comparison per entry.
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== SECTION 4: LIVE EXECUTION SIMULATOR ==================== -->
+    <section id="simulator">
+      <div class="prose">
+        <span class="section-num">04 · Interactive Execution Theater</span>
+        <h2>Watch Recursion Unwind into Segments and Rewind Live</h2>
+        <p>
+          Reading state-machine code only gets you halfway—watching the native stack and private spill memory dance
+          together makes the algorithm click permanently. Pick a workload below, adjust the segment ceiling
+          <code>D_seg</code>, and step through or animate every single instruction of the protocol.
+        </p>
+      </div>
+
+      <div class="wide">
+        <div class="stage" id="simStage">
+          <div class="stage-header">
+            <div>
+              <div class="stage-title">Elastic Linear Stack Live Execution Simulator</div>
+              <div class="stage-subtitle">Exact 4-state protocol simulation matching <code>Codegen.lean</code> (Native Stack + <code>memory[1]</code> + Global Registers)</div>
+            </div>
+            <div class="segmented" role="tablist" aria-label="Workload scenario">
+              <button type="button" class="active" data-scenario="sum">Direct: sum(7)</button>
+              <button type="button" data-scenario="mutual">Mutual: even(6) ↔ odd(5)</button>
+              <button type="button" data-scenario="throw">C++ Exception Across Segments</button>
+            </div>
+          </div>
+
+          <div class="sim-toolbar">
+            <div class="sim-transport">
+              <button type="button" class="btn btn-primary" id="simPlayBtn">▶ Play</button>
+              <button type="button" class="btn" id="simPrevBtn">← Step Back</button>
+              <button type="button" class="btn" id="simNextBtn">Step Forward →</button>
+              <button type="button" class="btn" id="simResetBtn">↺ Reset</button>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;align-items:center;gap:1.1rem;">
+              <label class="slider-control" for="simDseg">
+                <span><code>D_seg</code>:</span>
+                <input id="simDseg" type="range" min="2" max="4" value="3" step="1" style="width:72px;">
+                <span class="slider-val" id="simDsegVal" style="min-width:1.4rem;">3</span>
+              </label>
+              <div class="segmented" role="group" aria-label="Playback speed">
+                <button type="button" data-speed="1200">0.5×</button>
+                <button type="button" class="active" data-speed="650">1×</button>
+                <button type="button" data-speed="260">2.5×</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Narrative Banner -->
+          <div class="sim-narrative s0" id="simNarrative">
+            <span class="sim-phase-badge" id="simPhaseBadge">NORMAL</span>
+            <div class="sim-narration-text" id="simNarrationText"></div>
+            <span class="sim-step-counter" id="simStepCounter">Step 0 / 0</span>
+          </div>
+
+          <!-- Global Register Strip -->
+          <div class="reg-strip" id="simRegStrip">
+            <div class="reg-cell" data-reg="gState"><span class="reg-name">$gState</span><span class="reg-val" id="regState">0 (Norm)</span></div>
+            <div class="reg-cell" data-reg="gDepth"><span class="reg-name">$gDepth</span><span class="reg-val" id="regDepth">0 / 3</span></div>
+            <div class="reg-cell" data-reg="gSegDepth"><span class="reg-name">$gSegDepth</span><span class="reg-val" id="regSegDepth">0</span></div>
+            <div class="reg-cell" data-reg="gNextFn"><span class="reg-name">$gNextFn</span><span class="reg-val" id="regNextFn">—</span></div>
+            <div class="reg-cell" data-reg="gIsLeaf"><span class="reg-name">$gIsLeaf</span><span class="reg-val" id="regIsLeaf">0</span></div>
+            <div class="reg-cell" data-reg="gSp"><span class="reg-name">$gSp</span><span class="reg-val" id="regSp">256 B</span></div>
+            <div class="reg-cell" data-reg="gPendingExn"><span class="reg-name">$gPendingExn</span><span class="reg-val" id="regExn">null</span></div>
+          </div>
+
+          <!-- 3-Column Live State View -->
+          <div class="sim-grid">
+            <!-- Panel 1: Native Wasm Call Stack -->
+            <div class="sim-panel">
+              <div class="sim-panel-head">
+                <span>Native Wasm Call Stack</span>
+                <span style="font-family:var(--font-mono);color:var(--ink-muted);" id="simNativeCount">depth 0</span>
+              </div>
+              <div class="sim-panel-body">
+                <div class="ceiling-marker">
+                  <span>── D_seg Ceiling</span>
+                  <span id="simCeilingLabel">max target depth = 3</span>
+                </div>
+                <div class="native-stack-wrap" id="simNativeStack"></div>
+              </div>
+            </div>
+
+            <!-- Panel 2: Private memory[1] Spill Stack -->
+            <div class="sim-panel">
+              <div class="sim-panel-head">
+                <span>Private <code>memory[1]</code> (Spill Stack)</span>
+                <span style="font-family:var(--font-mono);color:var(--mem1);" id="simSpillCount">0 frames</span>
+              </div>
+              <div class="sim-panel-body">
+                <div class="staging-box">
+                  <div class="staging-title">Staging Area · mem1[0..255]</div>
+                  <div id="simStaging">empty</div>
+                </div>
+                <div class="spill-list" id="simSpillList"></div>
+              </div>
+            </div>
+
+            <!-- Panel 3: Active Machine Step -->
+            <div class="sim-panel">
+              <div class="sim-panel-head">
+                <span>Active Execution Phase</span>
+                <span style="font-family:var(--font-mono);color:var(--ink-muted);" id="simResultBadge">running…</span>
+              </div>
+              <div class="sim-panel-body">
+                <div class="code-trace" id="simCodeTrace"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Sawtooth Telemetry Sparkline -->
+          <div class="sim-spark-wrap">
+            <div class="sim-spark-head">
+              <span><strong>Live Stack Depth Telemetry:</strong> Teal solid = Native Target Depth (always <code>≤ D_seg</code>) · Dashed slate = Logical Recursion Depth</span>
+              <span style="font-family:var(--font-mono);" id="simPeakStats">Peak Native: 0 · Peak Logical: 0</span>
+            </div>
+            <svg id="simSparkSvg" viewBox="0 0 900 92" preserveAspectRatio="none" role="img" aria-label="Native vs Logical recursion depth chart"></svg>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== SECTION 5: REAL-WORLD SUBTLETIES ==================== -->
+    <section id="subtleties">
+      <div class="prose">
+        <span class="section-num">05 · Engineering Subtleties</span>
+        <h2>Making It Survive Real C++20, Pthreads, Callbacks &amp; Exceptions</h2>
+        <p>
+          Spilling a toy Fibonacci function is easy. Making the transformation sound across a 104 MiB multi-threaded
+          C++20 runtime with shared memory, function-pointer tables, JS host callbacks, and C++ RAII destructors
+          requires solving five subtle invariants:
+        </p>
+      </div>
+
+      <div class="wide">
+        <div class="subtlety-grid">
+          <div class="subtlety-card">
+            <h4>1. Pthread Safety by Construction (Zero Locks)</h4>
+            <p>
+              Under <code>-pthread</code>, <code>memory[0]</code> is an imported <code>SharedArrayBuffer</code> shared
+              across every Web Worker. If spill frames lived in <code>memory[0]</code>, threads would need TLS pointers,
+              allocator locks, or huge pre-reserved per-thread slabs.
+            </p>
+            <p>
+              Instead, Elastic Stack appends an <strong>unshared private linear memory</strong>
+              <code>memory[spillMemIdx]</code> (<code>flags=1</code>, initial 0 pages) and unshared Wasm globals. In the
+              WebAssembly Threads spec, every Worker instantiating the module gets its own completely isolated
+              <code>memory[1]</code> and its own global registers—zero locks, zero contention, zero memory used by
+              threads that never spill.
+            </p>
+          </div>
+
+          <div class="subtlety-card">
+            <h4>2. Why C/C++ <code>&amp;local</code> Pointers Never Break</h4>
+            <p>
+              A classic fear with stack copying (like Go’s segmented/contiguous stacks) is interior pointers: if a
+              function passes <code>&amp;x</code> to a callee and the stack moves, the pointer dangles.
+            </p>
+            <p>
+              In WebAssembly, <strong>Wasm locals cannot have their address taken</strong>. Clang/LLVM already places
+              every address-taken variable onto the C shadow stack in <code>memory[0]</code>. Because Elastic Stack
+              <em>never moves, copies, or touches <code>memory[0]</code></em> (verified by Theorem ES-4), every C/C++
+              pointer to a stack variable remains 100% valid across thousands of unwind/rewind cycles!
+            </p>
+          </div>
+
+          <div class="subtlety-card">
+            <h4>3. Re-entrancy &amp; <code>O(|sigs|)</code> Depth Isolation</h4>
+            <p>
+              Suppose instrumented target <code>A</code> calls an uninstrumented callback <code>cb</code> (or a JS
+              import) at <code>gDepth = 127</code>, and <code>cb</code> re-enters target <code>B</code>. If
+              <code>B</code> spilled while <code>cb</code> was on the native stack, <code>gState = 1</code> would
+              unwind right through uninstrumented <code>cb</code>, corrupting control flow!
+            </p>
+            <p>
+              <code>Codegen.lean</code> prevents this with four boundary wrappers: <code>export_wrap</code>
+              (always root), <code>table_wrap</code> (fast-path direct call if <code>gDepth ≠ 0</code>, root trampoline
+              if <code>gDepth == 0</code>), <code>depthIsoWrap</code> (saves &amp; zeroes <code>gDepth</code> around
+              direct calls to non-targets where <code>canReenter[g] == true</code>), and
+              <strong><code>depthIsoIndirect</code></strong>—one tiny call-site helper per distinct
+              <code>(typeIdx, tableIdx)</code> signature (~10–50 helpers instead of ~125,000 table wrappers!).
+            </p>
+          </div>
+
+          <div class="subtlety-card">
+            <h4>4. Legacy &amp; Modern Wasm Exceptions + RAII Cleanup</h4>
+            <p>
+              Both Legacy Wasm EH (<code>try</code>/<code>catch</code>/<code>catch_all</code>/<code>rethrow</code>,
+              including multi-tag payloads) and Modern Exnref EH (<code>try_table</code>/<code>catch_all_ref</code>/
+              <code>throw_ref</code>) are supported. When a child segment throws, the trampoline catches it, saves the
+              exception into <code>gPendingTag</code>+<code>mem1[0]</code> (or <code>gPendingExn</code>), sets
+              <code>gState = 3</code>, and rewinds the parent segment right back to the leaf <code>callIdx</code>—where
+              re-throwing triggers the exact enclosing <code>try</code> block and C++ RAII destructors!
+            </p>
+            <p>
+              Inside non-hoisted <code>catch_all + rethrow</code> arms, <code>isolateCallsForRethrow</code> tracks
+              structured block depth (including <code>delegate</code> and mixed <code>br_table</code>) so
+              <code>gDepth</code> is restored on every exit path.
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== SECTION 6: REAL-WORLD BENCHMARKS ==================== -->
+    <section id="benchmarks">
+      <div class="prose">
+        <span class="section-num">06 · Production Results</span>
+        <h2>104 MiB Lean 4 Wasm64 Runtime in Google Chrome</h2>
+        <p>
+          To stress-test Elastic Stack far beyond toy benchmarks, <code>lean-emscripten</code> compiled the full
+          multi-threaded C++20/Wasm64 Lean 4 runtime (<code>FawadHa1der/lean4@qed64-wasm64</code>: 171,495 functions,
+          <code>MEMORY64=1</code>, <code>-pthread</code>, <code>-fwasm-exceptions</code>, mimalloc) and verified it live
+          in Chrome 158 and Node 24:
+        </p>
+      </div>
+
+      <div class="wide">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Build Profile</th>
+                <th class="num">Instrumented Funcs</th>
+                <th class="num">Raw <code>.wasm</code></th>
+                <th class="num">Gzip-6</th>
+                <th class="num">V8 Compile</th>
+                <th class="num">Chrome Boot</th>
+                <th>Deep Recursion &amp; 8-Pthread Gate</th>
+                <th class="num">Warm Speed</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Tier-1 Flags Only</strong><br><span style="color:var(--ink-muted);font-size:0.78rem;">Local coloring + tail calls</span></td>
+                <td class="num">0 / 171,495</td>
+                <td class="num">104.15 MiB</td>
+                <td class="num">19.79 MiB</td>
+                <td class="num">489 ms</td>
+                <td class="num">14.1 s</td>
+                <td>Hits browser stack guard / <code>RangeError</code> on deep <code>#eval</code> &amp; pthreads</td>
+                <td class="num">1.0×</td>
+              </tr>
+              <tr class="highlight-row">
+                <td><strong>Surgical <code>-sELASTIC_STACK_ONLY</code></strong><br><span style="color:var(--state-normal);font-size:0.78rem;">2 engine namespace globs (Recommended)</span></td>
+                <td class="num"><strong>96 / 171,495</strong></td>
+                <td class="num"><strong>104.35 MiB</strong><br><span style="color:var(--state-normal);font-size:0.76rem;">+0.20 MiB (+0.19%)</span></td>
+                <td class="num"><strong>19.84 MiB</strong><br><span style="color:var(--state-normal);font-size:0.76rem;">+0.05 MiB</span></td>
+                <td class="num"><strong>503 ms</strong></td>
+                <td class="num"><strong>14.0 s</strong></td>
+                <td><strong>PASSES ALL</strong> deep kernel, <code>#eval</code> (8k), mutual (8k), C++ unwind &amp; 8-pthread tests (incl. Safari 0.45 MiB floor)</td>
+                <td class="num"><strong>~1.0×</strong></td>
+              </tr>
+              <tr>
+                <td><strong>Whole-Module <code>IGNORE_INDIRECT=1</code></strong><br><span style="color:var(--ink-muted);font-size:0.78rem;">All direct-call SCCs</span></td>
+                <td class="num">14,370 / 171,495</td>
+                <td class="num">199.82 MiB</td>
+                <td class="num">34.42 MiB</td>
+                <td class="num">959 ms</td>
+                <td class="num">21.3 s</td>
+                <td>Passes all deep kernel, <code>#eval</code>, C++ unwind &amp; 8-pthread tests</td>
+                <td class="num">1.6–2.2× slower</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="prose">
+        <div class="callout">
+          <div class="callout-title">Why Surgical <code>-sELASTIC_STACK_ONLY</code> Wins on Large Apps</div>
+          In large language runtimes, 99.9% of functions are either leaves or compiled closures dispatched through a
+          shared indirect table. Targeting only the <strong>96 core recursive engine functions</strong> adds just
+          <strong>+0.05 MiB gzipped</strong> and <strong>+14 ms</strong> compile time while eliminating stack overflows
+          even under Safari’s 450 KiB ceiling—and leaving all non-targeted code at 100% native speed.
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== SECTION 7: FORMAL PROOFS & ADVERSARIAL AUDIT ==================== -->
+    <section id="audit">
+      <div class="prose">
+        <span class="section-num">07 · Formal Proofs &amp; Honest Adversarial Audit</span>
+        <h2>What Lean 4 Proves—and Five Live Bugs Uncovered Beyond the Proof Boundary</h2>
+        <p>
+          <code>LeanEmscripten/Proofs/ElasticStack.lean</code> contains <strong>12 machine-checked Lean 4 theorems</strong>
+          (<code>ES-1</code> through <code>ES-12</code>, zero <code>sorry</code>, standard kernel axioms only). Being
+          rigorous about <em>what those theorems actually cover—and what they do not</em>—is essential for engineering
+          trust:
+        </p>
+        <ul>
+          <li>
+            <strong>Directly proved over production code (Strongest guarantees):</strong>
+            <code>ES-4</code> (Memory 0 isolation via <code>validateElasticModule</code>: every appended runtime/trampoline/wrapper instruction only touches <code>spillMemIdx</code>),
+            <code>ES-7</code> (<code>ELASTIC_STACK_MAX_TARGETS</code> fail-closed),
+            <code>ES-10</code>/<code>ES-11</code> (<code>canReenter</code> closure &amp; depth-isolation soundness on the target graph), and
+            <code>ES-12</code> (<code>ELASTIC_STACK_ONLY</code> unmatched-glob fail-closed guardrail).
+          </li>
+          <li>
+            <strong>Proved over an abstract model (Gap to production bytecode):</strong>
+            <code>ES-1</code>/<code>2</code>/<code>3</code>/<code>5</code>/<code>6</code>/<code>8</code>/<code>9</code>
+            prove LIFO frame round-trip and segmented CEK-machine equivalence on an <em>abstract</em>
+            <code>CallExpr</code> language—not a direct bytecode simulation of <code>flattenToASStmt</code>,
+            <code>emitElasticStmtsFuel</code>, <code>buildBoundaryWrapperBody</code>, or cross-pass interactions with
+            <code>Optimize.lean</code> and <code>CtorEval.lean</code>.
+          </li>
+        </ul>
+        <p>
+          To test the real implementation where the abstract model stops, we adversarially audited the entire pipeline
+          and executed live counterexamples against <code>main</code> in <strong>Lean 4 + Node.js 24 (V8)</strong>.
+          Every finding below was reproduced live on real encoded <code>.wasm</code> binaries and filed as a tracked
+          GitHub issue:
+        </p>
+
+        <div class="audit-list">
+          <!-- Issue #57 -->
+          <article class="audit-card">
+            <div class="audit-head">
+              <span class="sev-badge sev-critical">Critical</span>
+              <span class="audit-title">Stale <code>gState == 1</code> / <code>gSp</code> / <code>gSegDepth</code> after any Wasm trap silently corrupts subsequent calls</span>
+              <a class="audit-issue-link" href="https://github.com/FawadHa1der/lean-emscripten/issues/57" target="_blank" rel="noopener">Issue #57 ↗</a>
+            </div>
+            <div class="audit-body">
+              <p>
+                Wasm traps (<code>unreachable</code> when <code>ensureFn</code> hits <code>ELASTIC_STACK_MAX_BYTES</code>,
+                div-by-zero, or OOB) bypass <code>try</code>/<code>catch_all</code>/<code>try_table</code>. On the next
+                JS→Wasm call into the same instance, <code>buildBoundaryWrapperBody</code>
+                (<code>Codegen.lean:947-973</code>) zeroes <code>gDepth</code> but <strong>never resets <code>gState</code>
+                or <code>gSp</code></strong>. The target prologue sees <code>gState == 1</code>, enters the rewind
+                branch, and resumes abandoned frames from the trapped call!
+              </p>
+              <div class="audit-repro">Live V8 repro: rec(10000) traps on maxBytes=65536 → catch in JS → next call rec(3) silently returns <strong>9769</strong> (expected <strong>3</strong>)!</div>
+            </div>
+          </article>
+
+          <!-- Issue #58 -->
+          <article class="audit-card">
+            <div class="audit-head">
+              <span class="sev-badge sev-critical">Critical</span>
+              <span class="audit-title"><code>-sEVAL_CTORS=1</code> + <code>-sELASTIC_STACK=1</code> corrupts Memory 0 and causes guaranteed runtime OOB crashes</span>
+              <a class="audit-issue-link" href="https://github.com/FawadHa1der/lean-emscripten/issues/58" target="_blank" rel="noopener">Issue #58 ↗</a>
+            </div>
+            <div class="audit-body">
+              <p>
+                In <code>Link.lean:539-552</code>, <code>applyElasticStackPass</code> runs <em>before</em>
+                <code>evalCtors</code>. However, <code>CtorEval.lean:670-770</code> is strictly single-memory and
+                ignores <code>ma.memIdx</code>, <code>memory.size</code>, and <code>memory.grow</code> memory indices.
+                If <code>__wasm_call_ctors</code> calls an instrumented function that spills, <code>evalCtors</code>
+                writes <code>memory[1]</code> spill bytes directly into <strong><code>memory[0][0..N]</code></strong>,
+                grows <code>memories[0]</code> instead of <code>memories[1]</code>, and persists
+                <code>gLimit = 65536</code> while <code>memories[1].initial = 0</code>!
+              </p>
+              <div class="audit-repro">Live V8 repro: ctor writes 0x11223344 at mem0[0] → evalCtors overwrites mem0[0] with <strong>0x6</strong>, sets mem0.pages=2 &amp; mem1.pages=0 → first runtime rec(10) crashes with <strong>RuntimeError: memory access out of bounds</strong>!</div>
+            </div>
+          </article>
+
+          <!-- Issue #59 -->
+          <article class="audit-card">
+            <div class="audit-head">
+              <span class="sev-badge sev-high">High</span>
+              <span class="audit-title"><code>call_indirect</code> returning reference types emits invalid Wasm while <code>validateElasticModule</code> returns <code>true</code></span>
+              <a class="audit-issue-link" href="https://github.com/FawadHa1der/lean-emscripten/issues/59" target="_blank" rel="noopener">Issue #59 ↗</a>
+            </div>
+            <div class="audit-body">
+              <p>
+                In indirect-SCC mode, <code>flattenToASStmt</code> (<code>Asyncify.lean:960-963</code>) lowers
+                <em>every</em> <code>call_indirect</code> to <code>.asyncCall</code> even when its signature returns
+                <code>externref</code>/<code>funcref</code>/<code>exnref</code> (which can never be in
+                <code>finalTargetSet</code>). <code>emitStageLoadVal</code> (<code>Codegen.lean:52-61</code>) falls back
+                to <code>i32.load</code> into a reference-typed local—and <code>validateElasticModule</code> passes it.
+              </p>
+              <div class="audit-repro">Live V8 repro: applyElasticStackPass reports <code>validated=true err=none</code> → V8 rejects with <strong>CompileError: local.set[0] expected type externref, found i32.load of type i32</strong>!</div>
+            </div>
+          </article>
+
+          <!-- Issue #60 -->
+          <article class="audit-card">
+            <div class="audit-head">
+              <span class="sev-badge sev-high">High</span>
+              <span class="audit-title">Non-<code>.activeFuncs</code> element segments (7 of 8 Wasm forms) missed by <code>addrTaken</code> &amp; <code>depthIsoSet</code></span>
+              <a class="audit-issue-link" href="https://github.com/FawadHa1der/lean-emscripten/issues/60" target="_blank" rel="noopener">Issue #60 ↗</a>
+            </div>
+            <div class="audit-body">
+              <p>
+                Although <code>newElems</code> remaps all 8 structured <code>ElemSegment</code> forms, both
+                <code>addrTaken</code> (<code>Target.lean:318</code>) and <code>depthIsoSet</code>
+                (<code>ElasticStack.lean:322</code>) pattern-match <em>only</em> <code>.activeFuncs</code>—ignoring
+                <code>passiveFuncs</code>, <code>activeExprs</code>, <code>activeTableFuncs</code>, etc. This causes two
+                distinct bugs: (1) recursive functions registered via <code>.activeExprs</code> or
+                <code>.passiveFuncs + table.init</code> silently report <code>instrumented=0</code> and overflow;
+                (2) non-target callbacks registered via <code>.activeExprs</code> miss <code>depthIsoWrap</code>, so
+                spills unwind straight through them and <strong>execute their side effects twice on rewind</strong>!
+              </p>
+              <div class="audit-repro">Live V8 repro: activeExprs callback increments global <code>g</code> once → uninstrumented <code>g=1</code> vs Elastic Stack <strong><code>g=2</code></strong> (duplicate side-effect execution)!</div>
+            </div>
+          </article>
+
+          <!-- Issue #61 -->
+          <article class="audit-card">
+            <div class="audit-head">
+              <span class="sev-badge sev-medium">Medium</span>
+              <span class="audit-title">Pipeline &amp; completeness gaps: <code>-O2</code> inlining vs <code>ONLY/EXCLUDE</code>, broken ref-sig cycles, <code>return_call</code> demotion, mixed mem64 &amp; default drift</span>
+              <a class="audit-issue-link" href="https://github.com/FawadHa1der/lean-emscripten/issues/61" target="_blank" rel="noopener">Issue #61 ↗</a>
+            </div>
+            <div class="audit-body">
+              <p>
+                (1) <code>Optimize.lean:2061</code> runs inlining &amp; duplicate merging before Elastic Stack without
+                protecting <code>ELASTIC_STACK_ONLY</code>/<code>EXCLUDE</code> names—at <code>-O2</code>, a small
+                whitelisted function is inlined away, causing a spurious unmatched-glob link error.
+                (2) Dropping non-storable-signature (<code>externref</code>) or <code>EXCLUDE</code> functions from an
+                SCC breaks the cycle across <code>depthIsoWrap → exportWrap</code> (resetting <code>gDepth := 0</code>
+                every hop → silent native overflow with 0 spills).
+                (3) Direct <code>return_call</code> between targets is demoted to non-tail <code>.asyncCall</code>,
+                turning <code>O(1)</code> tail recursion into <code>O(N)</code> spill memory exhaustion.
+                (4) <code>memIs64</code> is a single module-wide <code>Bool</code> instead of per-memory
+                <code>Nat → Bool</code>.
+                (5) <code>Settings.lean</code> defaults (<code>SEGMENT_DEPTH=128</code>, <code>MAX_TARGETS=0</code>)
+                differ from <code>docs/STACK_OPTIMIZATION.md</code> (<code>64</code> and <code>50000</code>).
+              </p>
+            </div>
+          </article>
+        </div>
+
+        <div class="callout warn">
+          <div class="callout-title">Key Takeaway for Systems Verification</div>
+          Every single one of the five bugs above slipped past both the 12 Lean 4 theorems <em>and</em>
+          <code>validateElasticModule = true</code>—because they live at the exact seams between the abstract state
+          machine and real WebAssembly edge cases (traps bypassing EH, multi-memory pass ordering, non-standard
+          element segments, reference-typed indirect calls, and pre-pass inlining). Closing those seams alongside
+          direct bytecode validation turns Elastic Stack from a remarkable prototype into a bulletproof compiler pass.
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wide footer-inner">
+      <span><strong>lean-emscripten</strong> — Pure Lean 4 WebAssembly Toolchain &amp; Elastic Linear Stack Monograph</span>
+      <span>
+        <a href="https://github.com/FawadHa1der/lean-emscripten/blob/main/docs/STACK_OPTIMIZATION.md" target="_blank" rel="noopener">STACK_OPTIMIZATION.md</a> ·
+        <a href="https://github.com/FawadHa1der/lean-emscripten/blob/main/docs/FORMAL_VERIFICATION.md" target="_blank" rel="noopener">FORMAL_VERIFICATION.md</a> ·
+        <a href="https://github.com/FawadHa1der/lean-emscripten/issues" target="_blank" rel="noopener">Issues</a>
+      </span>
+    </div>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

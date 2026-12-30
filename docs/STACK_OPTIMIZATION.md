@@ -1,5 +1,7 @@
 # Browser WebAssembly Stack Optimization & Elastic Linear Stack Guide
 
+> **Interactive Visual Deep-Dive & Live Simulator:** See the companion GitHub Page ([`docs/index.html`](./index.html) / [live site](https://fawadha1der.github.io/lean-emscripten/)) for interactive diagrams, a step-by-step animated execution simulator (`sum`, mutual recursion, and cross-segment C++ exceptions), and our adversarial audit findings (`#57`–`#61`).
+
 Web browsers give WebAssembly threads far smaller native call stacks than desktop OSes (~500–700 KiB in Chromium DedicatedWorkers, ~450 KiB in Safari WebKit, vs. 8 MiB on Linux/macOS). Deep recursive C/C++/runtime workloads that run effortlessly natively can hit V8/JavaScriptCore `RangeError: Maximum call stack size exceeded` in the browser.
 
 `lean-emscripten` remains a **100% opt-in drop-in replacement for Emscripten** — with default flags, output matches upstream Emscripten behavior. When targeting constrained browser stacks, it provides **two composable, application-agnostic layers** that any C/C++ or language-runtime project can enable via standard `-s...` flags:
