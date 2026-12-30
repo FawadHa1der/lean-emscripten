@@ -1373,17 +1373,121 @@ private def appendFuncImport (m : WasmModule) (modName fieldName : String) (ft :
   let m3 := { m2 with imports := m2.imports.push { module := modName, field := fieldName, desc := .func tidx } }
   (m3, newImpIdx)
 
+/-- Convert unsigned 32-bit `Nat` to signed `i32` `Int` for valid SLEB32 encoding. -/
+private def safeHeapU32ToI32 (n : Nat) : Int :=
+  let v := n % 0x100000000
+  if v >= 0x80000000 then Int.ofNat v - 0x100000000 else Int.ofNat v
+
+/-- Convert unsigned 64-bit `Nat` to signed `i64` `Int` for valid SLEB64 encoding. -/
+private def safeHeapU64ToI64 (n : Nat) : Int :=
+  let v := n % 0x10000000000000000
+  if v >= 0x8000000000000000 then Int.ofNat v - 0x10000000000000000 else Int.ofNat v
+
+/-- Classify a `0xfe` atomic load/store sub-opcode `(accessBytes, storeValType?)` for `SAFE_HEAP`. -/
+def atomicMemSafeHeapInfo? (sub : Nat) : Option (Nat × Option ValType) :=
+  match sub with
+  | 0x10 => some (4, none)         -- i32.atomic.load
+  | 0x11 => some (8, none)         -- i64.atomic.load
+  | 0x12 => some (1, none)         -- i32.atomic.load8_u
+  | 0x13 => some (2, none)         -- i32.atomic.load16_u
+  | 0x14 => some (1, none)         -- i64.atomic.load8_u
+  | 0x15 => some (2, none)         -- i64.atomic.load16_u
+  | 0x16 => some (4, none)         -- i64.atomic.load32_u
+  | 0x17 => some (4, some .i32)    -- i32.atomic.store
+  | 0x18 => some (8, some .i64)    -- i64.atomic.store
+  | 0x19 => some (1, some .i32)    -- i32.atomic.store8
+  | 0x1a => some (2, some .i32)    -- i32.atomic.store16
+  | 0x1b => some (1, some .i64)    -- i64.atomic.store8
+  | 0x1c => some (2, some .i64)    -- i64.atomic.store16
+  | 0x1d => some (4, some .i64)    -- i64.atomic.store32
+  | _ => none
+
+/-- Classify a `0xfd` SIMD `simdMem` sub-opcode `(accessBytes, isStore)` for `SAFE_HEAP`. -/
+def simdMemSafeHeapInfo? (sub : Nat) : Option (Nat × Bool) :=
+  match sub with
+  | 0 => some (16, false)          -- v128.load
+  | 1 | 2 | 3 | 4 | 5 | 6 => some (8, false) -- v128.load8x8/16x4/32x2
+  | 7 => some (1, false)           -- v128.load8_splat
+  | 8 => some (2, false)           -- v128.load16_splat
+  | 9 | 92 => some (4, false)      -- v128.load32_splat / v128.load32_zero
+  | 10 | 93 => some (8, false)     -- v128.load64_splat / v128.load64_zero
+  | 11 => some (16, true)          -- v128.store
+  | _ => none
+
 /--
-Pure Lean `--safe-heap` instrumentation pass:
-Instruments BOTH loads (`0x28..0x35`) AND stores (`0x36..0x3e`) with arbitrary `MemArg.offset`,
-validating non-null pointer, upper memory bounds (including wrap-around overflow), and natural
-alignment via imported `segfault()` and `alignfault()` callbacks (auto-injected if missing!).
+Exact mathematical address-safety predicate checked by `applySafeHeapPass`'s `safe_check` helper
+for both Wasm32 (`is64 = false`, widened to `i64` so 4GB = 65536 pages never wraps!) and
+Memory64 (`is64 = true`, full 64-bit unsigned wraparound + bounds + null + alignment checks).
+Returns `(segfaultOk, alignOk)`. Directly proved in `Proofs/WasmPassValidators.lean`.
+-/
+def safeHeapAddrCheck (is64 : Bool) (ptr offset bytes alignMask memPages : Nat) : Bool × Bool :=
+  let modPow := if is64 then 2 ^ 64 else 2 ^ 32
+  let p := ptr % modPow
+  let o := offset % modPow
+  let b := bytes % modPow
+  let memBytes := memPages * 65536
+  let segfault :=
+    if is64 then
+      let ea := (p + o) % modPow
+      let endAddr := (ea + b) % modPow
+      (ea < p) || (ea == 0) || (endAddr > memBytes) || (endAddr < ea)
+    else
+      let ea := p + o
+      (ea == 0) || (ea + b > memBytes)
+  let eaForAlign := (p + o) % modPow
+  let alignfault := (eaForAlign &&& (alignMask % modPow)) != 0
+  (!segfault, !alignfault)
+
+/-- Build `safe_check` helper function body for Wasm32 (`mem0Is64 = false`) or Memory64 (`mem0Is64 = true`). -/
+def buildSafeHeapCheckBody (mem0Is64 : Bool) (segfaultIdx alignfaultIdx : Nat) : FuncType × FuncBody :=
+  if mem0Is64 then
+    let ft : FuncType := { params := #[.i64, .i64, .i64, .i64], results := #[.i64] }
+    -- local 4: i64 (ea), local 5: i64 (end = ea + bytes)
+    let instrs : Array Instr := #[
+      .localGet 0, .localGet 1, .simple 0x7c, .localTee 4, -- ea = ptr + offset
+      .localGet 0, .simple 0x54,                           -- i64.lt_u (wraparound)
+      .localGet 4, .simple 0x50,                           -- i64.eqz (null)
+      .simple 0x72,                                        -- i32.or
+      .«if» .empty, .call segfaultIdx, .simple 0x0b,
+      .localGet 4, .localGet 2, .simple 0x7c, .localTee 5, -- end = ea + bytes
+      .memorySize 0, .i64Const 16, .simple 0x86, .simple 0x56, -- end > (memory.size << 16)
+      .localGet 5, .localGet 4, .simple 0x54,              -- end < ea (u64 wraparound)
+      .simple 0x72,
+      .«if» .empty, .call segfaultIdx, .simple 0x0b,
+      .localGet 4, .localGet 3, .simple 0x83, .simple 0x50, .simple 0x45, -- (ea & alignMask) != 0
+      .«if» .empty, .call alignfaultIdx, .simple 0x0b,
+      .localGet 4, .simple 0x0b
+    ]
+    (ft, { locals := #[{ count := 2, valType := .i64 }], instrs := instrs })
+  else
+    let ft : FuncType := { params := #[.i32, .i32, .i32, .i32], results := #[.i32] }
+    -- local 4: i64 (ea64 = zext(ptr) + zext(offset)), local 5: i32 (ea32)
+    -- Using i64 prevents `memory.size << 16` from overflowing i32 to 0 at 4GB (65536 pages)!
+    let instrs : Array Instr := #[
+      .localGet 0, .simple 0xad, .localGet 1, .simple 0xad, .simple 0x7c, .localTee 4,
+      .simple 0x50,                                        -- ea64 == 0
+      .localGet 4, .localGet 2, .simple 0xad, .simple 0x7c,
+      .memorySize 0, .simple 0xad, .i64Const 16, .simple 0x86, .simple 0x56, -- ea64 + bytes > memBytes
+      .simple 0x72,                                        -- i32.or
+      .«if» .empty, .call segfaultIdx, .simple 0x0b,
+      .localGet 4, .simple 0xa7, .localTee 5,              -- ea32 = i32.wrap_i64(ea64)
+      .localGet 3, .simple 0x71, .simple 0x45, .simple 0x45, -- (ea32 & alignMask) != 0
+      .«if» .empty, .call alignfaultIdx, .simple 0x0b,
+      .localGet 5, .simple 0x0b
+    ]
+    (ft, { locals := #[{ count := 1, valType := .i64 }, { count := 1, valType := .i32 }], instrs := instrs })
+
+/--
+Pure Lean `--safe-heap` instrumentation pass (supports BOTH Wasm32 and Memory64 `#25127`,
+4GB-safe Wasm32 bounds, plus Wasm atomic `0xfe` and SIMD `0xfd` loads/stores `#22279`):
+Instruments loads and stores on memory 0 with arbitrary `MemArg.offset`, validating non-null
+pointer, upper memory bounds (including wraparound overflow), and alignment via imported
+`segfault()` and `alignfault()` callbacks (auto-injected if missing).
 -/
 def applySafeHeapPass (m : WasmModule) : WasmModule := Id.run do
   let hasMem := !m.memories.isEmpty || m.imports.any fun imp => imp.desc.kind == .memory
   if !hasMem then return m
   let mem0Is64 := (m.getMemoryLimits? 0).map (·.is64) |>.getD false
-  if mem0Is64 then return m
 
   let findImport (mod : WasmModule) (name : String) : Option Nat := Id.run do
     let mut fi := 0
@@ -1409,103 +1513,97 @@ def applySafeHeapPass (m : WasmModule) : WasmModule := Id.run do
     curMod := m'
     alignfaultIdx := idx
 
-  -- Generate helper `safe_check(ptr: i32, offset: i32, bytes: i32, alignMask: i32) -> i32`
-  -- Computes effective address `ea = ptr + offset`, checks null / overflow / OOB / alignment, returns `ea`.
-  let (mod1, chkTidx) := curMod.internFuncType { params := #[.i32, .i32, .i32, .i32], results := #[.i32] }
+  let (chkFt, chkBody) := buildSafeHeapCheckBody mem0Is64 segfaultIdx alignfaultIdx
+  let (mod1, chkTidx) := curMod.internFuncType chkFt
   let chkFnIdx := mod1.numImportedFuncs + mod1.funcTypes.size
-  let chkInstrs : Array Instr := #[
-    -- local 4 = ea = ptr + offset
-    .localGet 0, .localGet 1, .simple 0x6a, .localTee 4,
-    -- if ea < ptr (unsigned wraparound) or ea == 0 -> segfault()
-    .localGet 0, .simple 0x49, -- i32.lt_u
-    .localGet 4, .simple 0x45, -- i32.eqz
-    .simple 0x72,              -- i32.or
-    .«if» .empty, .call segfaultIdx, .simple 0x0b,
-    -- if (ea + bytes) > memory.size * 65536 or (ea + bytes) < ea -> segfault()
-    .localGet 4, .localGet 2, .simple 0x6a, .localTee 0,
-    .memorySize 0, .i32Const 16, .simple 0x74, .simple 0x4b, -- i32.gt_u
-    .localGet 0, .localGet 4, .simple 0x49,                  -- i32.lt_u (overflow)
-    .simple 0x72,
-    .«if» .empty, .call segfaultIdx, .simple 0x0b,
-    -- if (ea & alignMask) != 0 -> alignfault()
-    .localGet 4, .localGet 3, .simple 0x71, .simple 0x45, .simple 0x45,
-    .«if» .empty, .call alignfaultIdx, .simple 0x0b,
-    .localGet 4, .simple 0x0b
-  ]
+  let pushConst (out : Array Instr) (n : Nat) : Array Instr :=
+    if mem0Is64 then out.push (.i64Const (safeHeapU64ToI64 n))
+    else out.push (.i32Const (safeHeapU32ToI32 n))
+  let emitCheckCall (out : Array Instr) (offset bytes align : Nat) : Array Instr :=
+    let alignBytes := min bytes (1 <<< (min align 4))
+    let alignMask := if alignBytes > 1 then alignBytes - 1 else 0
+    pushConst (pushConst (pushConst out offset) bytes) alignMask |>.push (.call chkFnIdx)
 
   let nImp := mod1.numImportedFuncs
   let mut newCodes : Array FuncBody := Array.mkEmpty mod1.codes.size
   for ci in [:mod1.codes.size] do
-    let body := mod1.codes[ci]!
+    let body := mod1.codes.getD ci default
     let ft := mod1.getFunctionType? (nImp + ci) |>.getD { params := #[], results := #[] }
-    let hasStore := body.instrs.any fun ins =>
-      match ins with | .memOp op ma => ma.memIdx.getD 0 == 0 && op >= 0x36 && op <= 0x3e | _ => false
-    if !hasStore then
-      let mut out : Array Instr := Array.mkEmpty body.instrs.size
-      for ins in body.instrs do
-        match ins with
-        | .memOp op ma =>
-          if ma.memIdx.getD 0 == 0 && op >= 0x28 && op <= 0x35 then
-            let bytes := memOpAccessBytes op
-            let alignBytes := min bytes (1 <<< ma.align)
-            let alignMask := if alignBytes > 1 then alignBytes - 1 else 0
-            out := out.push (.i32Const (ma.offset : Int))
-              |>.push (.i32Const (bytes : Int))
-              |>.push (.i32Const (alignMask : Int))
-              |>.push (.call chkFnIdx)
+    let hasScalarStore := body.instrs.any fun ins =>
+      match ins with
+      | .memOp op ma => ma.memIdx.getD 0 == 0 && op >= 0x36 && op <= 0x3e
+      | .atomicMem sub ma => ma.memIdx.getD 0 == 0 && match atomicMemSafeHeapInfo? sub with | some (_, some _) => true | _ => false
+      | _ => false
+    let hasV128Store := body.instrs.any fun ins =>
+      match ins with
+      | .simdMem sub ma => ma.memIdx.getD 0 == 0 && sub == 11
+      | _ => false
+
+    let baseScr := totalLocalCount ft body
+    let scrI32 := baseScr
+    let scrI64 := baseScr + 1
+    let scrF32 := baseScr + 2
+    let scrF64 := baseScr + 3
+    let scrV128 := if hasScalarStore then baseScr + 4 else baseScr
+
+    let mut out : Array Instr := Array.mkEmpty body.instrs.size
+    for ins in body.instrs do
+      match ins with
+      | .memOp op ma =>
+        if ma.memIdx.getD 0 == 0 && op >= 0x28 && op <= 0x35 then
+          out := emitCheckCall out ma.offset (memOpAccessBytes op) ma.align
+            |>.push (.memOp op { align := ma.align, offset := 0, memIdx := ma.memIdx })
+        else if ma.memIdx.getD 0 == 0 then
+          if let some svt := storeValType? op then
+            let scr := match svt with | .i32 => scrI32 | .i64 => scrI64 | .f32 => scrF32 | _ => scrF64
+            out := emitCheckCall (out.push (.localSet scr)) ma.offset (memOpAccessBytes op) ma.align
+              |>.push (.localGet scr)
               |>.push (.memOp op { align := ma.align, offset := 0, memIdx := ma.memIdx })
           else
             out := out.push ins
-        | _ => out := out.push ins
-      newCodes := newCodes.push { body with instrs := out }
-    else
-      -- Allocate 4 typed scratch locals (i32, i64, f32, f64) for saving store values while checking ptr!
-      let baseScr := totalLocalCount ft body
-      let scrI32 := baseScr
-      let scrI64 := baseScr + 1
-      let scrF32 := baseScr + 2
-      let scrF64 := baseScr + 3
-      let mut out : Array Instr := Array.mkEmpty body.instrs.size
-      for ins in body.instrs do
-        match ins with
-        | .memOp op ma =>
-          if ma.memIdx.getD 0 == 0 && op >= 0x28 && op <= 0x35 then
-            let bytes := memOpAccessBytes op
-            let alignBytes := min bytes (1 <<< ma.align)
-            let alignMask := if alignBytes > 1 then alignBytes - 1 else 0
-            out := out.push (.i32Const (ma.offset : Int))
-              |>.push (.i32Const (bytes : Int))
-              |>.push (.i32Const (alignMask : Int))
-              |>.push (.call chkFnIdx)
-              |>.push (.memOp op { align := ma.align, offset := 0, memIdx := ma.memIdx })
-          else if ma.memIdx.getD 0 == 0 then
-            if let some svt := storeValType? op then
-              let scr := match svt with | .i32 => scrI32 | .i64 => scrI64 | .f32 => scrF32 | _ => scrF64
-              let bytes := memOpAccessBytes op
-              let alignBytes := min bytes (1 <<< ma.align)
-              let alignMask := if alignBytes > 1 then alignBytes - 1 else 0
-              out := out.push (.localSet scr)
-                |>.push (.i32Const (ma.offset : Int))
-                |>.push (.i32Const (bytes : Int))
-                |>.push (.i32Const (alignMask : Int))
-                |>.push (.call chkFnIdx)
-                |>.push (.localGet scr)
-                |>.push (.memOp op { align := ma.align, offset := 0, memIdx := ma.memIdx })
-            else
-              out := out.push ins
-          else
-            out := out.push ins
-        | _ => out := out.push ins
-      let extraLocals : Array LocalDecl := #[
+        else
+          out := out.push ins
+      | .atomicMem sub ma =>
+        if ma.memIdx.getD 0 == 0 then
+          match atomicMemSafeHeapInfo? sub with
+          | some (bytes, none) =>
+            out := emitCheckCall out ma.offset bytes ma.align
+              |>.push (.atomicMem sub { align := ma.align, offset := 0, memIdx := ma.memIdx })
+          | some (bytes, some svt) =>
+            let scr := match svt with | .i32 => scrI32 | _ => scrI64
+            out := emitCheckCall (out.push (.localSet scr)) ma.offset bytes ma.align
+              |>.push (.localGet scr)
+              |>.push (.atomicMem sub { align := ma.align, offset := 0, memIdx := ma.memIdx })
+          | none => out := out.push ins
+        else
+          out := out.push ins
+      | .simdMem sub ma =>
+        if ma.memIdx.getD 0 == 0 then
+          match simdMemSafeHeapInfo? sub with
+          | some (bytes, false) =>
+            out := emitCheckCall out ma.offset bytes ma.align
+              |>.push (.simdMem sub { align := ma.align, offset := 0, memIdx := ma.memIdx })
+          | some (bytes, true) =>
+            out := emitCheckCall (out.push (.localSet scrV128)) ma.offset bytes ma.align
+              |>.push (.localGet scrV128)
+              |>.push (.simdMem sub { align := ma.align, offset := 0, memIdx := ma.memIdx })
+          | none => out := out.push ins
+        else
+          out := out.push ins
+      | _ => out := out.push ins
+
+    let extraLocals : Array LocalDecl :=
+      (if hasScalarStore then #[
         { count := 1, valType := .i32 }, { count := 1, valType := .i64 },
         { count := 1, valType := .f32 }, { count := 1, valType := .f64 }
-      ]
-      newCodes := newCodes.push { body with locals := body.locals ++ extraLocals, instrs := out }
+      ] else #[]) ++
+      (if hasV128Store then #[{ count := 1, valType := .v128 }] else #[])
+    newCodes := newCodes.push { body with locals := body.locals ++ extraLocals, instrs := out }
 
   return {
     mod1 with
     funcTypes := mod1.funcTypes.push chkTidx
-    codes := newCodes.push { locals := #[{ count := 1, valType := .i32 }], instrs := chkInstrs }
+    codes := newCodes.push chkBody
   }
 
 /--

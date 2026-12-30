@@ -283,4 +283,84 @@ theorem applyFullAsyncifyPassChecked_idempotent_when_instrumented (m : WasmModul
   unfold applyFullAsyncifyPassChecked
   simp [hExp]
 
+-- ============================================================================
+-- WP-10: `SAFE_HEAP` Memory64 & 4GB-Safe Wasm32 Address Safety (`#25127`, `#22279`)
+-- ============================================================================
+
+/-- **Theorem WP-10a (`safeHeapAddrCheck` Always Traps Null Effective Address, `#25127`)**:
+For BOTH Wasm32 (`is64 = false`) and Memory64 (`is64 = true`), and ANY `bytes`, `alignMask`,
+`memPages`, dereferencing `ptr = 0, offset = 0` ALWAYS reports a segfault (`segfaultOk = false`). -/
+theorem safeHeapAddrCheck_null_segfaults (is64 : Bool) (bytes alignMask memPages : Nat) :
+    (safeHeapAddrCheck is64 0 0 bytes alignMask memPages).1 = false := by
+  cases is64 <;> simp [safeHeapAddrCheck]
+
+/-- **Theorem WP-10b (`safeHeapAddrCheck` Has ZERO 4GB Wraparound False Positives on Wasm32)**:
+At full 4GB Wasm32 memory (`memPages = 65536`, `memBytes = 2^32`), EVERY non-null in-bounds
+access (`0 < ptr + offset` and `ptr + offset + bytes ≤ 65536 * 65536`) passes the segfault
+check (`segfaultOk = true`), eliminating the `65536 << 16 ≡ 0 (mod 2^32)` overflow bug! -/
+theorem safeHeapAddrCheck_wasm32_4gb_no_wraparound (ptr offset bytes alignMask : Nat)
+    (hPtr : ptr < 2 ^ 32) (hOff : offset < 2 ^ 32) (hBytes : bytes < 2 ^ 32)
+    (hNonNull : 0 < ptr + offset) (hInBounds : ptr + offset + bytes ≤ 65536 * 65536) :
+    (safeHeapAddrCheck false ptr offset bytes alignMask 65536).1 = true := by
+  unfold safeHeapAddrCheck
+  simp only [Bool.false_eq_true, ↓reduceIte, Nat.mod_eq_of_lt hPtr, Nat.mod_eq_of_lt hOff,
+             Nat.mod_eq_of_lt hBytes]
+  have hNe : (ptr + offset == 0) = false := by
+    simp [beq_eq_false_iff_ne]; omega
+  have hNotGt : ¬ (65536 * 65536 < ptr + offset + bytes) := by omega
+  simp [hNe, hNotGt]
+
+/-- **Theorem WP-10c (`safeHeapAddrCheck` Traps 64-bit Effective-Address Wraparound, `#25127`)**:
+On Memory64 (`is64 = true`), whenever `ptr < 2^64`, `offset < 2^64`, and `ptr + offset ≥ 2^64`,
+the wrapped effective address `(ptr + offset) % 2^64 < ptr`, so `safeHeapAddrCheck` ALWAYS
+reports a segfault (`segfaultOk = false`). -/
+theorem safeHeapAddrCheck_mem64_add_overflow_segfaults (ptr offset bytes alignMask memPages : Nat)
+    (hPtr : ptr < 2 ^ 64) (hOff : offset < 2 ^ 64) (hWrap : 2 ^ 64 ≤ ptr + offset) :
+    (safeHeapAddrCheck true ptr offset bytes alignMask memPages).1 = false := by
+  unfold safeHeapAddrCheck
+  simp only [↓reduceIte, Nat.mod_eq_of_lt hPtr, Nat.mod_eq_of_lt hOff]
+  have hLt : (ptr + offset) % 2 ^ 64 < ptr := by
+    have hMod : (ptr + offset) % 2 ^ 64 = ptr + offset - 2 ^ 64 := by
+      have hSub : ptr + offset - 2 ^ 64 < 2 ^ 64 := by omega
+      have hEq : ptr + offset = (ptr + offset - 2 ^ 64) + 2 ^ 64 := by omega
+      calc (ptr + offset) % 2 ^ 64
+          = ((ptr + offset - 2 ^ 64) + 2 ^ 64) % 2 ^ 64 := congrArg (· % 2 ^ 64) hEq
+        _ = (ptr + offset - 2 ^ 64) % 2 ^ 64 := Nat.add_mod_right _ _
+        _ = ptr + offset - 2 ^ 64 := Nat.mod_eq_of_lt hSub
+    omega
+  simp [hLt]
+
+/-- **Theorem WP-10d (`safeHeapAddrCheck` Traps Out-of-Bounds Accesses for Wasm32 & Memory64)**:
+For BOTH `is64 = false` and `is64 = true`, whenever `ptr + offset + bytes < modPow` and
+`ptr + offset + bytes > memPages * 65536`, `safeHeapAddrCheck` ALWAYS reports a segfault. -/
+theorem safeHeapAddrCheck_oob_segfaults (is64 : Bool) (ptr offset bytes alignMask memPages : Nat)
+    (hNoWrap : ptr + offset + bytes < (if is64 then 2 ^ 64 else 2 ^ 32))
+    (hOob : memPages * 65536 < ptr + offset + bytes) :
+    (safeHeapAddrCheck is64 ptr offset bytes alignMask memPages).1 = false := by
+  cases is64
+  · simp only [Bool.false_eq_true, ↓reduceIte] at hNoWrap
+    unfold safeHeapAddrCheck
+    have hPtr : ptr < 2 ^ 32 := by omega
+    have hOff : offset < 2 ^ 32 := by omega
+    have hB : bytes < 2 ^ 32 := by omega
+    simp [Nat.mod_eq_of_lt hPtr, Nat.mod_eq_of_lt hOff, Nat.mod_eq_of_lt hB, hOob]
+  · simp only [↓reduceIte] at hNoWrap
+    unfold safeHeapAddrCheck
+    have hPtr : ptr < 2 ^ 64 := by omega
+    have hOff : offset < 2 ^ 64 := by omega
+    have hB : bytes < 2 ^ 64 := by omega
+    have hEa : ptr + offset < 2 ^ 64 := by omega
+    simp [Nat.mod_eq_of_lt hPtr, Nat.mod_eq_of_lt hOff, Nat.mod_eq_of_lt hB,
+          Nat.mod_eq_of_lt hEa, Nat.mod_eq_of_lt hNoWrap, hOob]
+
+/-- **Theorem WP-10e (`buildSafeHeapCheckBody` Pointer-Width ABI Soundness, `#25127`)**:
+`buildSafeHeapCheckBody` emits exact `(i64,i64,i64,i64) -> i64` ABI for Memory64 and
+`(i32,i32,i32,i32) -> i32` ABI for Wasm32 for EVERY `(segIdx, alignIdx)`. -/
+theorem buildSafeHeapCheckBody_signature (segIdx alignIdx : Nat) :
+    (buildSafeHeapCheckBody true segIdx alignIdx).1 =
+      { params := #[.i64, .i64, .i64, .i64], results := #[.i64] } ∧
+    (buildSafeHeapCheckBody false segIdx alignIdx).1 =
+      { params := #[.i32, .i32, .i32, .i32], results := #[.i32] } := by
+  simp [buildSafeHeapCheckBody]
+
 end LeanEmscripten.Proofs
