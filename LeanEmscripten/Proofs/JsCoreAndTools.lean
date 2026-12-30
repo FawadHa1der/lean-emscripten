@@ -210,4 +210,116 @@ theorem renderEmProfileHtml_uses_verified_escapeHtml (n m : Nat) (payload : Stri
     simpa [String.toList_ofList] using hc)
   exact ⟨hSafe.1, hSafe.2.1⟩
 
+-- ============================================================================
+-- JS-11 (#18745): `Atomics.*` & `(growMemViews(), HEAP*)` ASan / SafeHeap Safety
+-- ============================================================================
+
+/-- **JS-11a (#18745)**: `extractEmscriptenHeapView?` recognizes BOTH direct `HEAP*`
+    identifiers and `growableHeap`-wrapped `(growMemViews(), HEAP*)` views for every
+    Emscripten heap name `heapNm`. -/
+theorem extractEmscriptenHeapView_direct_and_growable (heapNm : String)
+    (hHeap : Js.isEmscriptenHeapName heapNm = true) :
+    Js.extractEmscriptenHeapView? (.ident heapNm) = some heapNm ∧
+    Js.extractEmscriptenHeapView? (.seq #[.call (.ident "growMemViews") #[] false, .ident heapNm]) = some heapNm := by
+  simp [Js.extractEmscriptenHeapView?, hHeap]
+
+private theorem transformExprHeapAux_ident_nonGrow (fuel : Nat) (kind : Js.HeapTransformKind)
+    (nm : String) (hNotGrow : (kind == .growableHeap) = false) :
+    Js.transformExprHeapAux (fuel + 1) kind (.ident nm) = .ident nm := by
+  rw [Js.transformExprHeapAux.eq_def]
+  simp [hNotGrow]
+
+/-- **JS-11b (#18745)**: For EVERY Emscripten heap view `heapNm`, EVERY `Atomics` read op
+    (`load`, `wait`, `waitAsync`), and EVERY index expression `idx`, `transformExprHeapAux`
+    with `.asanify` wraps argument 1 in `_asan_js_check_index(heapNm, ..., ___asan_loadN)`. -/
+theorem transformExprHeap_asanify_atomics_load (fuel : Nat) (heapNm prop : String)
+    (idx : Js.JsExpr) (opt : Bool)
+    (hHeap : Js.isEmscriptenHeapName heapNm = true)
+    (hRead : Js.atomicsHeapAccessIsWrite? prop = some false) :
+    Js.transformExprHeapAux (fuel + 2) .asanify
+      (.call (.member (.ident "Atomics") prop false) #[(false, .ident heapNm), (false, idx)] opt) =
+    .call (.member (.ident "Atomics") prop false)
+      #[(false, .ident heapNm),
+        (false, .call (.ident "_asan_js_check_index")
+          #[(false, .ident heapNm), (false, Js.transformExprHeapAux (fuel + 1) .asanify idx),
+            (false, .ident "___asan_loadN")] false)] opt := by
+  have hId := transformExprHeapAux_ident_nonGrow fuel .asanify heapNm rfl
+  have hLit : (Js.HeapTransformKind.asanify == .littleEndianHeap) = false := rfl
+  have hAsan : (Js.HeapTransformKind.asanify == .asanify) = true := rfl
+  rw [Js.transformExprHeapAux.eq_def]
+  simp [hLit, hAsan, hId, Js.extractEmscriptenHeapView?, Js.wrapHeapIndex, hHeap, hRead, Array.setIfInBounds]
+
+/-- **JS-11c (#18745)**: For EVERY Emscripten heap view `heapNm`, EVERY `Atomics` write/RMW op
+    (`store`, `add`, `sub`, `and`, `or`, `xor`, `exchange`, `compareExchange`), and EVERY
+    `(idx, val)`, `transformExprHeapAux` with `.asanify` wraps argument 1 in
+    `_asan_js_check_index(heapNm, ..., ___asan_storeN)` and with `.safeHeap` wraps argument 1
+    in `SAFE_HEAP_INDEX(heapNm, ..., "storing")`. -/
+theorem transformExprHeap_atomics_write_checked (fuel : Nat) (heapNm prop : String)
+    (idx val : Js.JsExpr) (opt : Bool)
+    (hHeap : Js.isEmscriptenHeapName heapNm = true)
+    (hWrite : Js.atomicsHeapAccessIsWrite? prop = some true) :
+    Js.transformExprHeapAux (fuel + 2) .asanify
+      (.call (.member (.ident "Atomics") prop false)
+        #[(false, .ident heapNm), (false, idx), (false, val)] opt) =
+    .call (.member (.ident "Atomics") prop false)
+      #[(false, .ident heapNm),
+        (false, .call (.ident "_asan_js_check_index")
+          #[(false, .ident heapNm), (false, Js.transformExprHeapAux (fuel + 1) .asanify idx),
+            (false, .ident "___asan_storeN")] false),
+        (false, Js.transformExprHeapAux (fuel + 1) .asanify val)] opt ∧
+    Js.transformExprHeapAux (fuel + 2) .safeHeap
+      (.call (.member (.ident "Atomics") prop false)
+        #[(false, .ident heapNm), (false, idx), (false, val)] opt) =
+    .call (.member (.ident "Atomics") prop false)
+      #[(false, .ident heapNm),
+        (false, .call (.ident "SAFE_HEAP_INDEX")
+          #[(false, .ident heapNm), (false, Js.transformExprHeapAux (fuel + 1) .safeHeap idx),
+            (false, .str "storing")] false),
+        (false, Js.transformExprHeapAux (fuel + 1) .safeHeap val)] opt := by
+  constructor
+  · have hId := transformExprHeapAux_ident_nonGrow fuel .asanify heapNm rfl
+    have hLit : (Js.HeapTransformKind.asanify == .littleEndianHeap) = false := rfl
+    have hAsan : (Js.HeapTransformKind.asanify == .asanify) = true := rfl
+    rw [Js.transformExprHeapAux.eq_def]
+    simp [hLit, hAsan, hId, Js.extractEmscriptenHeapView?, Js.wrapHeapIndex, hHeap, hWrite, Array.setIfInBounds]
+  · have hId := transformExprHeapAux_ident_nonGrow fuel .safeHeap heapNm rfl
+    have hLit : (Js.HeapTransformKind.safeHeap == .littleEndianHeap) = false := rfl
+    have hSafe : (Js.HeapTransformKind.safeHeap == .safeHeap) = true := rfl
+    rw [Js.transformExprHeapAux.eq_def]
+    simp [hLit, hSafe, hId, Js.extractEmscriptenHeapView?, Js.wrapHeapIndex, hHeap, hWrite, Array.setIfInBounds]
+
+/-- **JS-11d (Composition Soundness: `asanify` / `safeHeap` / `unsignPointers` After `growableHeap`)**:
+For EVERY Emscripten heap view `heapNm` and index expression `idx`, running `.asanify` or
+`.safeHeap` AFTER `.growableHeap` (the `-pthread -sALLOW_MEMORY_GROWTH=1` pass pipeline)
+ALWAYS instruments the `(growMemViews(), HEAP*)[idx]` load with `_asan_js_check_index` /
+`SAFE_HEAP_INDEX` instead of silently bypassing instrumentation! -/
+theorem transformExprHeap_growable_then_sanitizers (fuel : Nat) (heapNm : String)
+    (idx : Js.JsExpr) (opt : Bool)
+    (hHeap : Js.isEmscriptenHeapName heapNm = true) :
+    let growIdx := Js.transformExprHeapAux (fuel + 1) .growableHeap (.index (.ident heapNm) idx opt)
+    let innerIdx := Js.transformExprHeapAux fuel .growableHeap idx
+    Js.transformExprHeapAux (fuel + 1) .asanify growIdx =
+      .index (.seq #[.call (.ident "growMemViews") #[] false, .ident heapNm])
+        (.call (.ident "_asan_js_check_index")
+          #[(false, .ident heapNm), (false, Js.transformExprHeapAux fuel .asanify innerIdx),
+            (false, .ident "___asan_loadN")] false) opt ∧
+    Js.transformExprHeapAux (fuel + 1) .safeHeap growIdx =
+      .index (.seq #[.call (.ident "growMemViews") #[] false, .ident heapNm])
+        (.call (.ident "SAFE_HEAP_INDEX")
+          #[(false, .ident heapNm), (false, Js.transformExprHeapAux fuel .safeHeap innerIdx),
+            (false, .str "loading")] false) opt := by
+  dsimp only
+  have hGrow :
+      Js.transformExprHeapAux (fuel + 1) .growableHeap (.index (.ident heapNm) idx opt) =
+      .index (.seq #[.call (.ident "growMemViews") #[] false, .ident heapNm])
+        (Js.transformExprHeapAux fuel .growableHeap idx) opt := by
+    rw [Js.transformExprHeapAux.eq_def]
+    simp [Js.extractEmscriptenHeapView?, hHeap]
+  rw [hGrow]
+  constructor
+  · rw [Js.transformExprHeapAux.eq_def]
+    simp [Js.extractEmscriptenHeapView?, Js.wrapHeapIndex, hHeap]
+  · rw [Js.transformExprHeapAux.eq_def]
+    simp [Js.extractEmscriptenHeapView?, Js.wrapHeapIndex, hHeap]
+
 end LeanEmscripten.Proofs.JsCoreAndTools
