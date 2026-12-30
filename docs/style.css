@@ -374,6 +374,12 @@ pre code {
   border-color: var(--danger-bd);
 }
 
+.callout.ok {
+  border-left-color: var(--state-normal);
+  background: var(--state-normal-bg);
+  border-color: var(--state-normal-bd);
+}
+
 .callout-title {
   font-weight: 600;
   margin-bottom: 0.35rem;
@@ -1280,6 +1286,12 @@ tr.highlight-row {
   border: 1px solid var(--warn-bd);
 }
 
+.sev-fixed {
+  background: var(--state-normal-bg);
+  color: var(--state-normal);
+  border: 1px solid var(--state-normal-bd);
+}
+
 .audit-title {
   font-weight: 600;
   font-size: 0.96rem;
@@ -1327,6 +1339,21 @@ tr.highlight-row {
   font-size: 0.76rem;
   color: var(--ink-primary);
   overflow-x: auto;
+}
+
+.audit-fix {
+  margin-top: 0.55rem;
+  padding: 0.6rem 0.85rem;
+  background: var(--state-normal-bg);
+  border: 1px solid var(--state-normal-bd);
+  border-left: 3px solid var(--state-normal);
+  border-radius: var(--radius-sm);
+  font-size: 0.83rem;
+  color: var(--ink-primary);
+}
+
+.audit-fix strong {
+  color: var(--state-normal);
 }
 
 /* ---------- Footer ---------- */

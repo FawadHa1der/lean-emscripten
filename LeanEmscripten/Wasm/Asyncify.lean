@@ -66,11 +66,11 @@ def getTagParamTypes (m : WasmModule) (tagIdx : Nat) : Array ValType := Id.run d
     return (m.types[tt.typeIdx]?.map (·.params)).getD #[]
   return #[]
 
-/-- Compute exact `(popTypes, pushTypes)` for non-control Wasm instructions. -/
+/-- Compute exact `(popTypes, pushTypes)` for non-control Wasm instructions (multi-memory 32/64-bit safe, `#61`). -/
 private def instrStackSig (_m : WasmModule) (localTypes : Array ValType) (globalTypes : Array ValType)
-    (memIs64 : Bool) (tbl64 : Nat → Bool) (tblElem : Nat → ValType) (opStack : Array (Nat × ValType))
+    (mem64 : Nat → Bool) (tbl64 : Nat → Bool) (tblElem : Nat → ValType) (opStack : Array (Nat × ValType))
     (ins : Instr) : Option (Array ValType × Array ValType) :=
-  let ptrT : ValType := if memIs64 then .i64 else .i32
+  let ptrT (mi : Nat) : ValType := if mem64 mi then .i64 else .i32
   match ins with
   | .simple 0x01 => some (#[], #[]) -- nop
   | .simple 0x1a => -- drop
@@ -79,8 +79,9 @@ private def instrStackSig (_m : WasmModule) (localTypes : Array ValType) (global
     | none => none
   | .simple 0x1b => -- polymorphic select: [t, t, i32] -> [t]
     if opStack.size >= 3 then
-      let vt := opStack[opStack.size - 2]!.2
-      some (#[vt, vt, .i32], #[vt])
+      match opStack[opStack.size - 2]? with
+      | some (_, vt) => some (#[vt, vt, .i32], #[vt])
+      | none => none
     else none
   | .selectT ts =>
     let vt := ts[0]?.getD .i32
@@ -112,22 +113,29 @@ private def instrStackSig (_m : WasmModule) (localTypes : Array ValType) (global
     let idxT := if tbl64 t then .i64 else .i32
     some (#[idxT, .i32, .i32], #[])
   | .elemDrop _ => some (#[], #[])
-  | .memOp op _ =>
+  | .memOp op ma =>
+    let pT := ptrT (ma.memIdx.getD 0)
     match op with
-    | 0x28 | 0x2c | 0x2d | 0x2e | 0x2f => some (#[ptrT], #[.i32])
-    | 0x29 | 0x30 | 0x31 | 0x32 | 0x33 | 0x34 | 0x35 => some (#[ptrT], #[.i64])
-    | 0x2a => some (#[ptrT], #[.f32])
-    | 0x2b => some (#[ptrT], #[.f64])
-    | 0x36 | 0x3a | 0x3b => some (#[ptrT, .i32], #[])
-    | 0x37 | 0x3c | 0x3d | 0x3e => some (#[ptrT, .i64], #[])
-    | 0x38 => some (#[ptrT, .f32], #[])
-    | 0x39 => some (#[ptrT, .f64], #[])
+    | 0x28 | 0x2c | 0x2d | 0x2e | 0x2f => some (#[pT], #[.i32])
+    | 0x29 | 0x30 | 0x31 | 0x32 | 0x33 | 0x34 | 0x35 => some (#[pT], #[.i64])
+    | 0x2a => some (#[pT], #[.f32])
+    | 0x2b => some (#[pT], #[.f64])
+    | 0x36 | 0x3a | 0x3b => some (#[pT, .i32], #[])
+    | 0x37 | 0x3c | 0x3d | 0x3e => some (#[pT, .i64], #[])
+    | 0x38 => some (#[pT, .f32], #[])
+    | 0x39 => some (#[pT, .f64], #[])
     | _ => none
-  | .memorySize _ => some (#[], #[ptrT])
-  | .memoryGrow _ => some (#[ptrT], #[ptrT])
-  | .memoryCopy _ _ => some (#[ptrT, ptrT, ptrT], #[])
-  | .memoryFill _ => some (#[ptrT, .i32, ptrT], #[])
-  | .memoryInit _ _ => some (#[ptrT, .i32, .i32], #[])
+  | .memorySize mi => some (#[], #[ptrT mi])
+  | .memoryGrow mi => some (#[ptrT mi], #[ptrT mi])
+  | .memoryCopy d s =>
+    let dT := ptrT d
+    let sT := ptrT s
+    let nT := if mem64 d && mem64 s then .i64 else .i32
+    some (#[dT, sT, nT], #[])
+  | .memoryFill mi =>
+    let pT := ptrT mi
+    some (#[pT, .i32, pT], #[])
+  | .memoryInit _ mi => some (#[ptrT mi, .i32, .i32], #[])
   | .dataDrop _ => some (#[], #[])
   | .i32Const _ => some (#[], #[.i32])
   | .i64Const _ => some (#[], #[.i64])
@@ -148,12 +156,14 @@ private def instrStackSig (_m : WasmModule) (localTypes : Array ValType) (global
     if sub == 12 then some (#[], #[.v128])
     else if sub == 13 then some (#[.v128, .v128], #[.v128])
     else none
-  | .simdMem sub _ =>
-    if sub == 11 then some (#[ptrT, .v128], #[])
-    else some (#[ptrT], #[.v128])
-  | .simdMemLane sub _ _ =>
-    if sub >= 84 && sub <= 87 then some (#[ptrT, .v128], #[.v128])
-    else if sub >= 88 && sub <= 91 then some (#[ptrT, .v128], #[])
+  | .simdMem sub ma =>
+    let pT := ptrT (ma.memIdx.getD 0)
+    if sub == 11 then some (#[pT, .v128], #[])
+    else some (#[pT], #[.v128])
+  | .simdMemLane sub ma _ =>
+    let pT := ptrT (ma.memIdx.getD 0)
+    if sub >= 84 && sub <= 87 then some (#[pT, .v128], #[.v128])
+    else if sub >= 88 && sub <= 91 then some (#[pT, .v128], #[])
     else none
   | .simdLane sub _ =>
     match sub with
@@ -188,22 +198,23 @@ private def instrStackSig (_m : WasmModule) (localTypes : Array ValType) (global
       some (#[.v128], #[.v128])
     | _ => some (#[.v128, .v128], #[.v128])
   | .atomicFence => some (#[], #[])
-  | .atomicMem sub _ =>
+  | .atomicMem sub ma =>
+    let pT := ptrT (ma.memIdx.getD 0)
     match sub with
-    | 0x00 => some (#[ptrT, .i32], #[.i32])
-    | 0x01 => some (#[ptrT, .i32, .i64], #[.i32])
-    | 0x02 => some (#[ptrT, .i64, .i64], #[.i32])
-    | 0x10 | 0x12 | 0x13 => some (#[ptrT], #[.i32])
-    | 0x11 | 0x14 | 0x15 | 0x16 => some (#[ptrT], #[.i64])
-    | 0x17 | 0x19 | 0x1a => some (#[ptrT, .i32], #[])
-    | 0x18 | 0x1b | 0x1c | 0x1d => some (#[ptrT, .i64], #[])
-    | 0x48 | 0x4a | 0x4b => some (#[ptrT, .i32, .i32], #[.i32])
-    | 0x49 | 0x4c | 0x4d | 0x4e => some (#[ptrT, .i64, .i64], #[.i64])
+    | 0x00 => some (#[pT, .i32], #[.i32])
+    | 0x01 => some (#[pT, .i32, .i64], #[.i32])
+    | 0x02 => some (#[pT, .i64, .i64], #[.i32])
+    | 0x10 | 0x12 | 0x13 => some (#[pT], #[.i32])
+    | 0x11 | 0x14 | 0x15 | 0x16 => some (#[pT], #[.i64])
+    | 0x17 | 0x19 | 0x1a => some (#[pT, .i32], #[])
+    | 0x18 | 0x1b | 0x1c | 0x1d => some (#[pT, .i64], #[])
+    | 0x48 | 0x4a | 0x4b => some (#[pT, .i32, .i32], #[.i32])
+    | 0x49 | 0x4c | 0x4d | 0x4e => some (#[pT, .i64, .i64], #[.i64])
     | _ =>
       if sub >= 0x1e && sub <= 0x47 then
         let off := (sub - 0x1e) % 7
-        if off == 0 || off == 2 || off == 3 then some (#[ptrT, .i32], #[.i32])
-        else some (#[ptrT, .i64], #[.i64])
+        if off == 0 || off == 2 || off == 3 then some (#[pT, .i32], #[.i32])
+        else some (#[pT, .i64], #[.i64])
       else none
   | .simple op =>
     if op == 0x45 then some (#[.i32], #[.i32])
@@ -367,8 +378,10 @@ Supports full structured control flow, Wasm EH (`try`/`catch`/`catch_all`/`deleg
 and reference-typed locals.
 -/
 def flattenToASStmt (m : WasmModule) (ft : FuncType) (body : FuncBody)
-    (globalTypes : Array ValType) (memIs64 : Bool) (tbl64 : Nat → Bool) (tblElem : Nat → ValType)
+    (globalTypes : Array ValType) (mem64 : Nat → Bool) (tbl64 : Nat → Bool) (tblElem : Nat → ValType)
     (asyncFuncs : Std.HashSet Nat) (ignoreIndirect : Bool)
+    (isAsyncIndirectType : FuncType → Bool := fun _ => true)
+    (preserveTargetTailCalls : Bool := false)
     : Option (Array ASStmt × Array (Nat × ValType) × Array ValType × Nat) := Id.run do
   let mut initLocals : Array ValType := ft.params
   for ld in body.locals do
@@ -890,14 +903,15 @@ def flattenToASStmt (m : WasmModule) (ft : FuncType) (body : FuncBody)
       let isTail := match ins with | .returnCall _ => true | _ => false
       let inActiveTry := frames.any fun f => (f.kind == 4 && !f.inCatch) || f.kind == 5
       -- Fix #38(c): converting `return_call` to `call; br 0` inside an active `try`/`try_table` would catch
-      -- exceptions thrown by the tail callee (violating Wasm tail-call frame-pop semantics) -> fail closed!
-      if isTail && inActiveTry && asyncFuncs.contains callee then return none
+      -- exceptions thrown by the tail callee (violating Wasm tail-call frame-pop semantics) -> fail closed
+      -- unless `preserveTargetTailCalls` emits a genuine `return_call` / tail-hop (`#61`).
+      if isTail && inActiveTry && asyncFuncs.contains callee && !preserveTargetTailCalls then return none
       let some cft := m.getFunctionType? callee | return none
       if opStack.size < cft.params.size then return none
       let pStart := opStack.size - cft.params.size
       let args := opStack.extract pStart opStack.size
       opStack := opStack.extract 0 pStart
-      if isTail && !asyncFuncs.contains callee then
+      if isTail && (!asyncFuncs.contains callee || preserveTargetTailCalls) then
         let mut argsIns : Array Instr := Array.mkEmpty args.size
         for a in args do argsIns := argsIns.push (.localGet a.1)
         frames := pushStmt frames (.tailCall argsIns (.returnCall callee))
@@ -933,15 +947,16 @@ def flattenToASStmt (m : WasmModule) (ft : FuncType) (body : FuncBody)
     | .callIndirect tidx tblIdx | .returnCallIndirect tidx tblIdx =>
       let isTail := match ins with | .returnCallIndirect _ _ => true | _ => false
       let inActiveTry := frames.any fun f => (f.kind == 4 && !f.inCatch) || f.kind == 5
-      -- Fix #38(c): never demote `return_call_indirect` to `call_indirect` inside an active `try`/`try_table`
-      if isTail && inActiveTry && !ignoreIndirect then return none
       let some cft := m.types[tidx]? | return none
+      let isAsyncIndirect := !ignoreIndirect && isAsyncIndirectType cft
+      -- Fix #38(c): never demote `return_call_indirect` to `call_indirect` inside an active `try`/`try_table`
+      if isTail && inActiveTry && isAsyncIndirect then return none
       let totalPop := cft.params.size + 1
       if opStack.size < totalPop then return none
       let pStart := opStack.size - totalPop
       let popped := opStack.extract pStart opStack.size
       opStack := opStack.extract 0 pStart
-      if isTail && ignoreIndirect then
+      if isTail && !isAsyncIndirect then
         let mut argsIns : Array Instr := Array.mkEmpty popped.size
         for p in popped do argsIns := argsIns.push (.localGet p.1)
         frames := pushStmt frames (.tailCall argsIns (.returnCallIndirect tidx tblIdx))
@@ -957,7 +972,7 @@ def flattenToASStmt (m : WasmModule) (ft : FuncType) (body : FuncBody)
           lst := lst'
           retLocs := retLocs.push (sl, rt)
           opStack := opStack.push (sl, rt)
-        if !ignoreIndirect then
+        if isAsyncIndirect then
           let cid := lst.nextCallId
           lst := { lst with nextCallId := cid + 1 }
           frames := pushStmt frames (.asyncCall cid callIns retLocs)
@@ -976,7 +991,7 @@ def flattenToASStmt (m : WasmModule) (ft : FuncType) (body : FuncBody)
 
     | other =>
       let some (popTs, pushTs) :=
-        instrStackSig m lst.localTypes globalTypes memIs64 tbl64 tblElem opStack other
+        instrStackSig m lst.localTypes globalTypes mem64 tbl64 tblElem opStack other
         | return none
       if opStack.size < popTs.size then return none
       let pStart := opStack.size - popTs.size
@@ -1700,8 +1715,9 @@ def applyFullAsyncifyPassChecked (m : WasmModule)
     if !asyncFuncs.contains fIdx || isExcluded fIdx then continue
     let some ft := m.getFunctionType? fIdx | continue
     let body := newCodes[ci]!
+    let mem64 (mi : Nat) : Bool := (m.getMemoryLimits? mi |>.map (·.is64)).getD false
     let some (stmts, funcRetLocals, flatLocalTypes, totalAsyncCalls) :=
-      flattenToASStmt m ft body globalTypes memIs64 tbl64 tblElem asyncFuncs asyncifyIgnoreIndirect
+      flattenToASStmt m ft body globalTypes mem64 tbl64 tblElem asyncFuncs asyncifyIgnoreIndirect
       | let fnLabel := (funcNameOf fIdx).getD s!"func#{fIdx}"
         return .error s!"ASYNCIFY=1 failed closed: could not flatten async function '{fnLabel}' (unsupported opcode or return_call inside active try/try_table)"
     if totalAsyncCalls == 0 then continue

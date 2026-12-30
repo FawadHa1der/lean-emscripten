@@ -8,6 +8,7 @@ import LeanEmscripten.Wasm.Asyncify
 import LeanEmscripten.Wasm.SizePasses
 import LeanEmscripten.Wasm.LocalColoring
 import LeanEmscripten.Wasm.TailCallOpt
+import LeanEmscripten.Wasm.CtorEval
 import LeanEmscripten.Wasm.ElasticStack
 
 namespace LeanEmscripten.Wasm
@@ -37,6 +38,7 @@ structure WasmOptOptions where
   tailCallHoistSp         : Bool := false
   elasticStack            : Bool := false
   elasticStackConfig      : ElasticStackConfig := {}
+  evalCtorsNames          : Array String := #[]
   noInlineFuncs           : Array String := #[]
   minifyImports           : Bool := false
   minifyExports           : Bool := false
@@ -829,16 +831,33 @@ def elasticStackIntrinsicNames : Array String := #[
   "__lean_emscripten_elastic_stack_depth"
 ]
 
-/-- Resolve function indices matching any pattern in `pats` via the `name` section and exports. -/
+/--
+Compute the exact list of symbol/glob patterns protected from pre-pass function inlining and
+duplicate-function merging (`#61(1)`): when `opts.elasticStack` is enabled, protects Elastic Stack
+introspection intrinsics AND every pattern in `ELASTIC_STACK_ONLY` and `ELASTIC_STACK_EXCLUDE`
+so `-O2`/`-O3`/`-Os` cannot inline away user-pinned targets before `applyElasticStackPass` runs!
+-/
+def elasticProtectedNames (opts : WasmOptOptions) : Array String :=
+  if opts.elasticStack then
+    opts.noInlineFuncs ++ elasticStackIntrinsicNames ++
+      opts.elasticStackConfig.onlyList ++ opts.elasticStackConfig.excludeList
+  else
+    opts.noInlineFuncs
+
+/-- Match a function-name or glob pattern against a Wasm function/export name (`#61(1)`). -/
+def matchesFuncNameOrGlob (pat name : String) : Bool :=
+  matchesFuncNamePattern pat name || (pat.contains '*' && globMatch pat name)
+
+/-- Resolve function indices matching any exact name or `*`-glob pattern in `pats` via the `name` section and exports. -/
 def resolveFuncIndicesByNames (m : WasmModule) (pats : Array String) : Std.HashSet Nat := Id.run do
   if pats.isEmpty then return {}
   let ns := parseNameSection m
   let mut out : Std.HashSet Nat := {}
   for (fIdx, nm) in ns.funcNames.toList do
-    if pats.any (fun p => matchesFuncNamePattern p nm) then
+    if pats.any (fun p => matchesFuncNameOrGlob p nm) then
       out := out.insert fIdx
   for ex in m.exports do
-    if ex.kind == .func && pats.any (fun p => matchesFuncNamePattern p ex.name) then
+    if ex.kind == .func && pats.any (fun p => matchesFuncNameOrGlob p ex.name) then
       out := out.insert ex.index
   return out
 
@@ -865,23 +884,18 @@ def inlineSmallFunctionsTracked (m : WasmModule) (maxSingleCallerInstrs : Nat :=
     | .f64 => .f64Const 0
     | _ => .i32Const 0
 
-  -- Count direct call sites and identify address-taken / exported functions
+  -- Count direct call sites and identify address-taken / exported functions (all 8 ElemSegment forms + tableInitExprs)
   let mut callCount : Std.HashMap Nat Nat := {}
   let mut addrTaken : Std.HashSet Nat := {}
   for ex in m.exports do
     if ex.kind == .func then addrTaken := addrTaken.insert ex.index
   if let some s := m.start then addrTaken := addrTaken.insert s
-  for el in m.elements do
-    if let .activeFuncs _ fidxs := el then
-      for f in fidxs do addrTaken := addrTaken.insert f
-  for g in m.globals do
-    for ins in g.init do
-      if let .refFunc f := ins then addrTaken := addrTaken.insert f
+  for f in collectAddressTakenFuncs m do
+    addrTaken := addrTaken.insert f
   for body in m.codes do
     for ins in body.instrs do
       match ins with
       | .call c | .returnCall c => callCount := callCount.insert c (callCount.getD c 0 + 1)
-      | .refFunc f => addrTaken := addrTaken.insert f
       | _ => pure ()
 
   let mut exportedFuncs : Std.HashSet Nat := {}
@@ -2058,9 +2072,7 @@ private def optimizeWasmModuleAux (m : WasmModule) (opts : WasmOptOptions)
       newCodes := newCodes.push (optOneBody ar1 ft mod.codes[ci]!)
     mod := { mod with codes := newCodes }
 
-    let protectedNames : Array String :=
-      if opts.elasticStack then opts.noInlineFuncs ++ elasticStackIntrinsicNames
-      else opts.noInlineFuncs
+    let protectedNames : Array String := elasticProtectedNames opts
 
     -- Whole-module dead-code GC + fixed-point duplicate merging BEFORE inlining so identical
     -- single-caller helpers unify into a shared callee rather than duplicating into callers
@@ -2107,7 +2119,13 @@ private def optimizeWasmModuleAux (m : WasmModule) (opts : WasmOptOptions)
   if (opts.tailCallOpt || opts.tailCallHoistSp) && !opts.asyncify then
     mod := applyTailCallOptPass mod opts.tailCallHoistSp
 
-  -- Pure-Wasm Pthread-Safe Elastic Linear Stack (runs AFTER optional local coloring so spill frames are minimal,
+  -- Pure Lean `wasm-ctor-eval` (`-sEVAL_CTORS`): MUST run BEFORE `applyElasticStackPass` (`#58`)
+  -- so constructor evaluation sees the original single-memory module before Elastic Stack adds
+  -- `memory[1]` and wraps exports!
+  if !opts.evalCtorsNames.isEmpty then
+    mod := (evalCtors mod opts.evalCtorsNames).wasmModule
+
+  -- Pure-Wasm Pthread-Safe Elastic Linear Stack (runs AFTER optional local coloring and `evalCtors`,
   -- and BEFORE `stripOptSections` so `name` section is available for `ELASTIC_STACK_ONLY`/`EXCLUDE`!)
   let mut elasticErr? : Option String := none
   let mut elasticStats? : Option String := none

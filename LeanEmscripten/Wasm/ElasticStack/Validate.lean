@@ -1,4 +1,5 @@
 import LeanEmscripten.Wasm.Types
+import LeanEmscripten.Wasm.Spec.Validate
 import LeanEmscripten.Wasm.ElasticStack.Target
 
 namespace LeanEmscripten.Wasm
@@ -15,6 +16,9 @@ Mechanically checks every Elastic Stack transformation before module emission:
 5. SCC boundary completeness: no uninstrumented original function directly calls an unwrapped target.
 6. Hardware/spec-enforced Memory 0 isolation: every instruction in every generated runtime/trampoline/wrapper
    function only touches `spillMemIdx` (never Memory 0).
+7. Direct Wasm 3.0 bytecode & type validation (`Spec.validateFuncBody`, `#59`): every instrumented target
+   body (`ci ∈ targetSet`) and every appended helper/trampoline/wrapper body (`ci ≥ orig.codes.size`)
+   passes full stack/control/type validation against `Spec.buildValidationCtx out`!
 -/
 
 /-- Pure helper checking whether a generated helper instruction obeys Memory 0 isolation. -/
@@ -57,10 +61,31 @@ def validateElasticStructural (orig out : WasmModule) : Bool :=
       (decide (e1.index < out.numImportedFuncs + out.codes.size) &&
        orig.getFunctionType? e0.index == out.getFunctionType? e1.index)))
 
+/-- Validate a single defined function body `ci` in `out` with the certified Wasm 3.0 type checker (`Spec.validateFuncBody`). -/
+def validateElasticBodyAt (out : WasmModule) (ctx : Spec.ModuleValidationCtx) (ci : Nat) : Bool :=
+  match out.funcTypes[ci]?, out.codes[ci]? with
+  | some tidx, some body =>
+    match out.types[tidx]? with
+    | some ft => (Spec.validateFuncBody ctx ft body).isOk
+    | none => false
+  | _, _ => false
+
 /--
-Runtime translation validator verifying critical structural & Memory 0 isolation invariants
-of `applyElasticStackPass` on the transformed module `out` (written purely so `Proofs/ElasticStack.lean`
-proves soundness properties directly over this exact production function!).
+Pure Wasm 3.0 bytecode & type validation over every instrumented target function (`ci ∈ targetSet`)
+and every appended Elastic Stack runtime/trampoline/wrapper/helper function (`ci ≥ orig.codes.size`).
+Closes the bytecode validation gap (`#59`) directly inside `validateElasticModule` with zero `!` panics.
+-/
+def validateElasticBodies (orig out : WasmModule) (targetSet : Std.HashSet Nat) : Bool :=
+  let ctx := Spec.buildValidationCtx out
+  let nImp := orig.numImportedFuncs
+  Nat.all out.codes.size fun ci _ =>
+    if ci < orig.codes.size && !targetSet.contains (nImp + ci) then true
+    else validateElasticBodyAt out ctx ci
+
+/--
+Runtime translation validator verifying critical structural, Memory 0 isolation, AND direct Wasm 3.0
+bytecode type-safety invariants of `applyElasticStackPass` on the transformed module `out`
+(written purely so `Proofs/ElasticStack.lean` proves soundness directly over this exact production function!).
 -/
 def validateElasticModule (orig out : WasmModule) (targetSet : Std.HashSet Nat) (spillMemIdx : Nat) : Bool :=
   if targetSet.isEmpty then
@@ -78,6 +103,8 @@ def validateElasticModule (orig out : WasmModule) (targetSet : Std.HashSet Nat) 
          | _ => true)) &&
     -- 5. Memory 0 isolation: generated runtime/trampoline/wrapper functions ONLY access `spillMemIdx`
     (Nat.all (out.codes.size - orig.codes.size) fun j _ =>
-      out.codes[orig.codes.size + j]!.instrs.all (instrOnlyTouchesSpillMem spillMemIdx))
+      out.codes[orig.codes.size + j]!.instrs.all (instrOnlyTouchesSpillMem spillMemIdx)) &&
+    -- 6. Direct Wasm 3.0 bytecode & type validation of all instrumented targets + generated helpers (#59)
+    validateElasticBodies orig out targetSet
 
 end LeanEmscripten.Wasm

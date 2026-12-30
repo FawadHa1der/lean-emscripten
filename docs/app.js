@@ -197,7 +197,7 @@
       { id: "closure", label: "user_closure", sub: "in elem table",   x: 595, y: 195, kind: "fn" },
       { id: "leaf",    label: "hash_u64",     sub: "pure leaf",       x: 85,  y: 320, kind: "fn" },
       { id: "cb",      label: "js_callback",  sub: "import / cb",     x: 280, y: 320, kind: "fn" },
-      { id: "refFn",   label: "js_box_ref",   sub: "(externref)→i32", x: 525, y: 320, kind: "fn" }
+      { id: "refFn",   label: "gc_node_ref",  sub: "((ref $node))→i32", x: 525, y: 320, kind: "fn" }
     ];
 
     const edges = [
@@ -311,11 +311,18 @@
         };
       }
 
-      // refFn — sits in cycle {apply_fn ↔ js_box_ref} but dropped by isStorableFunc!
+      // refFn — concrete WasmGC typed ref ((ref $node)) in cycle {apply_fn ↔ gc_node_ref}
+      if (mode === "only") {
+        return {
+          role: "depthIso",
+          badge: "Depth-Isolated Outside Whitelist (depthIsoWrap)",
+          detail: "Excluded from <code>ELASTIC_STACK_ONLY=eval*,apply*</code>. <code>apply_fn → gc_node_ref</code> gets <code>depthIsoWrap</code> and <code>gc_node_ref → apply_fn</code> enters via <code>export_wrap</code>. (Note: standard <code>funcref</code>/<code>externref</code>/<code>exnref</code> signatures are now <strong>fully spillable</strong> via <code>RefSpillTable</code> staging; only concrete WasmGC <code>(ref $t)</code> cycles cannot be spilled.)"
+        };
+      }
       return {
         role: "dropped",
-        badge: "Dropped from Cycle (Non-Storable + depthIsoWrap)",
-        detail: "Sits in the cycle <code>apply_fn ↔ js_box_ref</code>, but takes an <code>externref</code> parameter so <code>isStorableFunc</code> drops it from <code>finalTargetSet</code>. <code>apply_fn → js_box_ref</code> gets <code>depthIsoWrap</code> (zeroing <code>gDepth</code>) and <code>js_box_ref → apply_fn</code> hits <code>export_wrap</code>—breaking spilling across this cycle (see Audit Issue #61)!"
+        badge: "Fail-Closed Auto-SCC Cycle (WasmGC (ref $node))",
+        detail: "Takes a concrete WasmGC typed ref <code>(ref $node)</code> (which has no default null value for a side table) inside cycle <code>apply_fn ↔ gc_node_ref</code>. Instead of silently dropping it and breaking spilling, <code>findUnspillableCycleFuncs</code> now <strong>fails closed at link time</strong> (Theorem <code>ES-17</code>), directing users to <code>ELASTIC_STACK_EXCLUDE</code> or <code>ELASTIC_STACK_ONLY</code>. By contrast, <code>funcref</code>, <code>externref</code>, and <code>exnref</code> cycles are now <strong>fully spillable</strong> via <code>RefSpillTable</code> staging (Issues #59 &amp; #61)!"
       };
     }
 
@@ -427,9 +434,9 @@
 
       // Mode summary footer
       const modeSummaries = {
-        indirect: "<strong>Default Indirect-SCC Mode:</strong> 4 targets instrumented (<code>eval_expr</code>, <code>apply_fn</code>, <code>dispatch</code>, <code>user_closure</code>). <code>js_callback</code> &amp; dropped <code>js_box_ref</code> get <code>depthIsoWrap</code>; pure leaf <code>hash_u64</code> gets zero wrappers.",
-        ignore: "<strong><code>-sELASTIC_STACK_IGNORE_INDIRECT=1</code>:</strong> 2 direct-SCC targets instrumented (<code>eval_expr</code>, <code>apply_fn</code>). <code>user_closure</code> stays 100% untouched; <code>dispatch</code> gets <code>depthIsoWrap</code> (already isolating <code>js_callback</code>); <code>hash_u64</code> gets zero wrappers.",
-        only: "<strong><code>-sELASTIC_STACK_ONLY=eval*,apply*</code>:</strong> O(N) surgical selection—exact 2 targets instrumented, zero call-graph blowup, <code>return_call_indirect</code> tail calls preserved, and link fails closed if any glob matches 0 functions."
+        indirect: "<strong>Default Indirect-SCC Mode:</strong> 4 spillable targets (<code>eval_expr</code>, <code>apply_fn</code>, <code>dispatch</code>, <code>user_closure</code>); <code>js_callback</code> gets <code>depthIsoWrap</code>; pure leaf <code>hash_u64</code> gets zero wrappers. Concrete WasmGC cycle <code>gc_node_ref</code> fails closed (Theorem <code>ES-17</code>) unless excluded; standard <code>funcref</code>/<code>externref</code>/<code>exnref</code> cycles spill cleanly via <code>RefSpillTable</code>.",
+        ignore: "<strong><code>-sELASTIC_STACK_IGNORE_INDIRECT=1</code>:</strong> 2 direct-SCC targets (<code>eval_expr</code>, <code>apply_fn</code>). <code>user_closure</code> stays 100% untouched; <code>dispatch</code> gets <code>depthIsoWrap</code> (already isolating <code>js_callback</code>); <code>hash_u64</code> gets zero wrappers. Concrete WasmGC cycle <code>gc_node_ref</code> fails closed unless excluded.",
+        only: "<strong><code>-sELASTIC_STACK_ONLY=eval*,apply*</code>:</strong> O(N) surgical selection—exact 2 targets instrumented (protected from <code>-O2</code> inlining by <code>ES-19</code>), zero call-graph blowup, <code>gc_node_ref</code> &amp; <code>dispatch</code> safely depth-isolated, <code>return_call_indirect</code> preserved, and link fails closed if any glob matches 0 functions."
       };
       footer.innerHTML = modeSummaries[mode];
     }
