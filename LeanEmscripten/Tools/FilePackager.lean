@@ -1,3 +1,4 @@
+import Std.Data.HashMap
 import Std.Data.HashSet
 import Lean.Data.Json
 import LeanEmscripten.Utils
@@ -40,6 +41,7 @@ structure FilePackagerOptions where
   separateMetadata  : Bool := false
   wasm64            : Bool := false
   fromEmcc          : Bool := false
+  caseInsensitive   : Bool := false
   deriving Repr, Inhabited
 
 /-- Simple wildcard matcher supporting `*` and `?` for `--exclude` (total, proved terminating). -/
@@ -76,6 +78,65 @@ def normalizeVirtualDstPath (dStr : String) : String :=
   let segs := (dStr.splitOn "/").filter (fun s => !s.isEmpty && s != ".")
   if segs.isEmpty then "/"
   else "/" ++ "/".intercalate segs
+
+/-- Canonical collision key for a normalized virtual destination path (`upstream #26327`).
+    When `caseInsensitive = true` (`-sCASE_INSENSITIVE_FS=1` / `--case-insensitive`),
+    folds case via `String.toLower`. -/
+def virtualPathCollisionKey (caseInsensitive : Bool) (dst : String) : String :=
+  let norm := normalizeVirtualDstPath dst
+  if caseInsensitive then norm.toLower else norm
+
+/-- Strict ancestor directory keys of a virtual file path (excluding `"/"`).
+    For `"/a/b/c.txt"` returns `["/a", "/a/b"]` (case-folded when `caseInsensitive = true`). -/
+def virtualParentDirKeys (caseInsensitive : Bool) (dst : String) : List String :=
+  let norm := normalizeVirtualDstPath dst
+  let segs := (norm.splitOn "/").filter (!·.isEmpty)
+  let rec go (prefixStr : String) : List String → List String
+    | [] | [_] => []
+    | seg :: rest =>
+      let next := prefixStr ++ "/" ++ seg
+      (if caseInsensitive then next.toLower else next) :: go next rest
+  go "" segs
+
+/-- Total O(N) structural accumulator for `validatePackagedFileCollisions`, directly proved
+    in `Proofs/JsCoreAndTools.lean` to guarantee pairwise-distinct canonical file keys and
+    absence of file-vs-parent-directory path collisions. -/
+def validatePackagedFileCollisionsAux (caseInsensitive : Bool)
+    (seenFiles seenDirs : Std.HashMap String PackagedFile) :
+    List PackagedFile → Except String Unit
+  | [] => .ok ()
+  | f :: rest =>
+    let key := virtualPathCollisionKey caseInsensitive f.dstPath
+    match seenFiles.get? key with
+    | some prev =>
+      let modeHint :=
+        if caseInsensitive && normalizeVirtualDstPath prev.dstPath != normalizeVirtualDstPath f.dstPath then
+          " (case-insensitive collision under CASE_INSENSITIVE_FS)"
+        else ""
+      .error s!"file_packager: virtual path collision{modeHint}: '{prev.srcPath}' ('{prev.dstPath}') and '{f.srcPath}' ('{f.dstPath}')"
+    | none =>
+      match seenDirs.get? key with
+      | some child =>
+        .error s!"file_packager: virtual file path '{f.dstPath}' ('{f.srcPath}') collides with parent directory of '{child.dstPath}' ('{child.srcPath}')"
+      | none =>
+        let parentKeys := virtualParentDirKeys caseInsensitive f.dstPath
+        match parentKeys.find? (fun pk => seenFiles.contains pk) with
+        | some pk =>
+          let prevDesc := match seenFiles.get? pk with
+            | some prev => s!"'{prev.dstPath}' ('{prev.srcPath}')"
+            | none => s!"'{pk}'"
+          .error s!"file_packager: parent directory of '{f.dstPath}' ('{f.srcPath}') collides with virtual file {prevDesc}"
+        | none =>
+          let seenFiles' := seenFiles.insert key f
+          let seenDirs' := parentKeys.foldl (fun m pk => if m.contains pk then m else m.insert pk f) seenDirs
+          validatePackagedFileCollisionsAux caseInsensitive seenFiles' seenDirs' rest
+
+/-- Reject duplicate virtual file paths (always for exact duplicates; case-insensitively
+    when `caseInsensitive = true`) and file-vs-parent-directory collisions at build time
+    instead of silently packing colliding entries that fail with `EEXIST` at runtime. -/
+def validatePackagedFileCollisions (caseInsensitive : Bool) (files : Array PackagedFile) :
+    Except String Unit :=
+  validatePackagedFileCollisionsAux caseInsensitive {} {} files.toList
 
 /-- Parse `src@dst` (handling `@@` literal `@` escaping) with normalized virtual destination (`#43`). -/
 def parseSrcDstSpec (spec : String) : String × String := Id.run do
@@ -192,6 +253,8 @@ def parseFilePackagerArgs (rawArgs : Array String) : IO FilePackagerOptions := d
       opts := { opts with wasm64 := true }; mode := ""; i := i + 1
     else if a == "--from-emcc" then
       opts := { opts with fromEmcc := true }; mode := ""; i := i + 1
+    else if a == "--case-insensitive" then
+      opts := { opts with caseInsensitive := true }; mode := ""; i := i + 1
     else if a.startsWith "-" then
       mode := ""; i := i + 1
     else
@@ -220,6 +283,10 @@ def runFilePackager (cfg : Config) (opts : FilePackagerOptions) : IO String := d
     let (src, dst) := parseSrcDstSpec sp
     let collected ← collectSpecFiles (System.FilePath.mk src) dst "embed" opts.excludes
     allFiles := allFiles ++ collected
+
+  -- Fail closed on exact, case-insensitive (CASE_INSENSITIVE_FS), or file-vs-directory virtual path collisions (#26327)
+  if let .error err := validatePackagedFileCollisions opts.caseInsensitive allFiles then
+    throw (IO.userError err)
 
   let preloadFiles := allFiles.filter fun f => f.mode == "preload"
   let embedFiles := allFiles.filter fun f => f.mode == "embed"

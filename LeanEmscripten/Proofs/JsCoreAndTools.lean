@@ -210,4 +210,155 @@ theorem renderEmProfileHtml_uses_verified_escapeHtml (n m : Nat) (payload : Stri
     simpa [String.toList_ofList] using hc)
   exact ⟨hSafe.1, hSafe.2.1⟩
 
+-- ============================================================================
+-- JS-11 (upstream #26327): `FilePackager.validatePackagedFileCollisions`
+-- ============================================================================
+
+private theorem hashMap_contains_eq_false_of_get?_none {α : Type}
+    (m : Std.HashMap String α) (k : String) (h : m.get? k = none) :
+    m.contains k = false := by
+  have h1 : m[k]? = none := by simpa [Std.HashMap.get?_eq_getElem?] using h
+  rw [Std.HashMap.contains_eq_isSome_getElem?, h1]
+  rfl
+
+private theorem foldl_insert_dirs_contains {α : Type} (v : α)
+    (pks : List String) (m : Std.HashMap String α) (q : String) :
+    (pks.foldl (fun acc pk => if acc.contains pk then acc else acc.insert pk v) m).contains q =
+      (m.contains q || pks.any (· == q)) := by
+  induction pks generalizing m with
+  | nil => simp
+  | cons pk rest ih =>
+    simp only [List.foldl_cons, List.any_cons, ih]
+    split
+    · rename_i hhas
+      by_cases heq : (pk == q) = true
+      · have hpk : pk = q := eq_of_beq heq
+        subst hpk
+        simp [hhas]
+      · simp [heq]
+    · rw [Std.HashMap.contains_insert]
+      cases (pk == q) <;> cases (m.contains q) <;> cases (rest.any (· == q)) <;> rfl
+
+private theorem validatePackagedFileCollisionsAux_inv
+    (ci : Bool) (seenFiles seenDirs : Std.HashMap String Tools.PackagedFile)
+    (xs : List Tools.PackagedFile)
+    (hok : Tools.validatePackagedFileCollisionsAux ci seenFiles seenDirs xs = .ok ()) :
+    (∀ x ∈ xs,
+      seenFiles.contains (Tools.virtualPathCollisionKey ci x.dstPath) = false ∧
+      seenDirs.contains (Tools.virtualPathCollisionKey ci x.dstPath) = false ∧
+      ∀ pk ∈ Tools.virtualParentDirKeys ci x.dstPath, seenFiles.contains pk = false) ∧
+    xs.Pairwise (fun a b =>
+      Tools.virtualPathCollisionKey ci a.dstPath ≠ Tools.virtualPathCollisionKey ci b.dstPath ∧
+      Tools.virtualPathCollisionKey ci a.dstPath ∉ Tools.virtualParentDirKeys ci b.dstPath ∧
+      Tools.virtualPathCollisionKey ci b.dstPath ∉ Tools.virtualParentDirKeys ci a.dstPath) := by
+  induction xs generalizing seenFiles seenDirs with
+  | nil => exact ⟨(by intro x hx; cases hx), List.Pairwise.nil⟩
+  | cons f rest ih =>
+    unfold Tools.validatePackagedFileCollisionsAux at hok
+    dsimp only at hok
+    cases hsf : seenFiles.get? (Tools.virtualPathCollisionKey ci f.dstPath) with
+    | some _ => rw [hsf] at hok; cases hok
+    | none =>
+      rw [hsf] at hok
+      cases hsd : seenDirs.get? (Tools.virtualPathCollisionKey ci f.dstPath) with
+      | some _ => rw [hsd] at hok; cases hok
+      | none =>
+        rw [hsd] at hok
+        cases hpf : (Tools.virtualParentDirKeys ci f.dstPath).find? (fun pk => seenFiles.contains pk) with
+        | some _ => rw [hpf] at hok; cases hok
+        | none =>
+          rw [hpf] at hok
+          have ⟨hRestSeen, hRestPairwise⟩ := ih _ _ hok
+          have hfNotFiles : seenFiles.contains (Tools.virtualPathCollisionKey ci f.dstPath) = false :=
+            hashMap_contains_eq_false_of_get?_none seenFiles _ hsf
+          have hfNotDirs : seenDirs.contains (Tools.virtualPathCollisionKey ci f.dstPath) = false :=
+            hashMap_contains_eq_false_of_get?_none seenDirs _ hsd
+          have hfParentsNotFiles : ∀ pk ∈ Tools.virtualParentDirKeys ci f.dstPath, seenFiles.contains pk = false := by
+            intro pk hpk
+            have h := List.find?_eq_none.mp hpf pk hpk
+            cases hcont : seenFiles.contains pk with
+            | false => rfl
+            | true => exact absurd hcont h
+          constructor
+          · intro x hx
+            simp only [List.mem_cons] at hx
+            rcases hx with rfl | hxRest
+            · exact ⟨hfNotFiles, hfNotDirs, hfParentsNotFiles⟩
+            · have ⟨hxF, hxD, hxP⟩ := hRestSeen x hxRest
+              rw [Std.HashMap.contains_insert, Bool.or_eq_false_iff] at hxF
+              rw [foldl_insert_dirs_contains, Bool.or_eq_false_iff] at hxD
+              refine ⟨hxF.2, hxD.1, ?_⟩
+              intro pk hpk
+              have hpk' := hxP pk hpk
+              rw [Std.HashMap.contains_insert, Bool.or_eq_false_iff] at hpk'
+              exact hpk'.2
+          · refine List.Pairwise.cons ?_ hRestPairwise
+            intro b hb
+            have ⟨hbF, hbD, hbP⟩ := hRestSeen b hb
+            rw [Std.HashMap.contains_insert, Bool.or_eq_false_iff] at hbF
+            rw [foldl_insert_dirs_contains, Bool.or_eq_false_iff] at hbD
+            refine ⟨?_, ?_, ?_⟩
+            · intro heq
+              have hbeq : (Tools.virtualPathCollisionKey ci f.dstPath == Tools.virtualPathCollisionKey ci b.dstPath) = true := by
+                rw [heq]; exact beq_self_eq_true _
+              rw [hbeq] at hbF
+              exact Bool.noConfusion hbF.1
+            · intro hmem
+              have hpk' := hbP _ hmem
+              rw [Std.HashMap.contains_insert, beq_self_eq_true, Bool.true_or] at hpk'
+              exact Bool.noConfusion hpk'
+            · intro hmem
+              have hany : (Tools.virtualParentDirKeys ci f.dstPath).any (· == Tools.virtualPathCollisionKey ci b.dstPath) = true :=
+                List.any_eq_true.mpr ⟨Tools.virtualPathCollisionKey ci b.dstPath, hmem, beq_self_eq_true _⟩
+              rw [hany] at hbD
+              exact Bool.noConfusion hbD.2
+
+/-- **Theorem JS-11a (`FilePackager.validatePackagedFileCollisions` Guarantees Pairwise-Distinct Virtual Paths, upstream `#26327`)**:
+For EVERY `caseInsensitive : Bool` and EVERY `files : Array PackagedFile`, if
+`validatePackagedFileCollisions caseInsensitive files = .ok ()`, then every pair of entries
+in `files` has distinct canonical keys (`virtualPathCollisionKey caseInsensitive a.dstPath ≠ ...`),
+preventing both exact duplicate paths and case-folding collisions under `-sCASE_INSENSITIVE_FS=1`. -/
+theorem validatePackagedFileCollisions_ok_pairwise_distinct
+    (caseInsensitive : Bool) (files : Array Tools.PackagedFile)
+    (hok : Tools.validatePackagedFileCollisions caseInsensitive files = .ok ()) :
+    files.toList.Pairwise (fun a b =>
+      Tools.virtualPathCollisionKey caseInsensitive a.dstPath ≠
+      Tools.virtualPathCollisionKey caseInsensitive b.dstPath) := by
+  have h := (validatePackagedFileCollisionsAux_inv caseInsensitive {} {} files.toList hok).2
+  exact h.imp fun hab => hab.1
+
+/-- **Theorem JS-11b (`FilePackager.validatePackagedFileCollisions` Guarantees No File-vs-Directory Collisions, upstream `#26327`)**:
+For EVERY `caseInsensitive : Bool` and EVERY `files : Array PackagedFile`, if
+`validatePackagedFileCollisions caseInsensitive files = .ok ()`, then NO entry's canonical file
+path collides with ANY ancestor directory of ANY other entry in `files` (in either order!). -/
+theorem validatePackagedFileCollisions_ok_no_file_dir_collision
+    (caseInsensitive : Bool) (files : Array Tools.PackagedFile)
+    (hok : Tools.validatePackagedFileCollisions caseInsensitive files = .ok ()) :
+    files.toList.Pairwise (fun a b =>
+      Tools.virtualPathCollisionKey caseInsensitive a.dstPath ∉
+        Tools.virtualParentDirKeys caseInsensitive b.dstPath ∧
+      Tools.virtualPathCollisionKey caseInsensitive b.dstPath ∉
+        Tools.virtualParentDirKeys caseInsensitive a.dstPath) := by
+  have h := (validatePackagedFileCollisionsAux_inv caseInsensitive {} {} files.toList hok).2
+  exact h.imp fun hab => ⟨hab.2.1, hab.2.2⟩
+
+/-- **Theorem JS-11c (`FilePackager.validatePackagedFileCollisions` Rejects Duplicate Canonical Keys)**:
+For EVERY `caseInsensitive : Bool` and ANY two entries `a b : PackagedFile` whose canonical
+collision keys coincide (for instance `"/Hello.txt"` and `"/hello.txt"` under `caseInsensitive = true`),
+`validatePackagedFileCollisions caseInsensitive #[a, b]` ALWAYS fails closed (`.isOk = false`)! -/
+theorem validatePackagedFileCollisions_rejects_dup_key
+    (caseInsensitive : Bool) (a b : Tools.PackagedFile)
+    (hSame : Tools.virtualPathCollisionKey caseInsensitive a.dstPath =
+             Tools.virtualPathCollisionKey caseInsensitive b.dstPath) :
+    (Tools.validatePackagedFileCollisions caseInsensitive #[a, b]).isOk = false := by
+  cases h : Tools.validatePackagedFileCollisions caseInsensitive #[a, b] with
+  | error _ => rfl
+  | ok u =>
+    cases u
+    have hpw := validatePackagedFileCollisions_ok_pairwise_distinct caseInsensitive #[a, b] h
+    have hne : Tools.virtualPathCollisionKey caseInsensitive a.dstPath ≠
+               Tools.virtualPathCollisionKey caseInsensitive b.dstPath := by
+      simpa using hpw
+    exact absurd hSame hne
+
 end LeanEmscripten.Proofs.JsCoreAndTools

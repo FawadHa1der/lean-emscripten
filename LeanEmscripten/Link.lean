@@ -813,6 +813,7 @@ def runLink (cfg : Config) (cache : Cache) (tf : TempFiles) (s0 : SettingsManage
       exportEs6 := s.getBool "EXPORT_ES6"
       wasm64 := s.getBool "MEMORY64"
       fromEmcc := true
+      caseInsensitive := s.getBool "CASE_INSENSITIVE_FS"
     }
     let _ ← Tools.runFilePackager cfg fpOpts
     if let some objP := embedObjPath then

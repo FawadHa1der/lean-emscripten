@@ -3493,6 +3493,24 @@ def testPr56ReviewFixes (r : TestRunner) : IO Unit := do
   r.check "PR56 R3: tableInitExprs rejects reference to defined (non-imported) global 0"
     (!(Wasm.Spec.validateWasmModule mTblInitDefGlobal).isOk)
 
+  -- Upstream #26327: FilePackager exact, CASE_INSENSITIVE_FS, and file-vs-dir collision checks
+  let pfHelloLower : Tools.PackagedFile := { srcPath := "a.txt", dstPath := "/hello.txt", mode := "preload" }
+  let pfHelloUpper : Tools.PackagedFile := { srcPath := "b.txt", dstPath := "/HeLLo.TxT", mode := "preload" }
+  let pfExactDup : Tools.PackagedFile := { srcPath := "c.txt", dstPath := "./hello.txt", mode := "embed" }
+  let pfDirChild : Tools.PackagedFile := { srcPath := "d.txt", dstPath := "/hello.txt/sub.txt", mode := "preload" }
+  let pfDistinct : Tools.PackagedFile := { srcPath := "e.txt", dstPath := "/other.txt", mode := "preload" }
+  r.check "file_packager#26327: distinct files accepted"
+    ((Tools.validatePackagedFileCollisions true #[pfHelloLower, pfDistinct]).isOk)
+  r.check "file_packager#26327: case-differing files accepted when case-sensitive"
+    ((Tools.validatePackagedFileCollisions false #[pfHelloLower, pfHelloUpper]).isOk)
+  r.check "file_packager#26327: case-differing files rejected when CASE_INSENSITIVE_FS=1"
+    (!(Tools.validatePackagedFileCollisions true #[pfHelloLower, pfHelloUpper]).isOk)
+  r.check "file_packager#26327: exact normalized duplicate rejected across preload/embed"
+    (!(Tools.validatePackagedFileCollisions false #[pfHelloLower, pfExactDup]).isOk)
+  r.check "file_packager#26327: file-vs-parent-directory collision rejected (both orders)"
+    (!(Tools.validatePackagedFileCollisions false #[pfHelloLower, pfDirChild]).isOk &&
+     !(Tools.validatePackagedFileCollisions false #[pfDirChild, pfHelloLower]).isOk)
+
 def main : IO UInt32 := do
   let r : TestRunner := { passed := ← IO.mkRef 0, failed := ← IO.mkRef 0 }
   testEncodings r
