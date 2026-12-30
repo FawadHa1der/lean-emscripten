@@ -116,12 +116,33 @@ def resolveUserJsLibrary (sysLibDir : System.FilePath) (userLib : String) : Syst
     else fp
   else fp
 
+/-- Pure user JS library path selector (`upstream #26577` + local `--js-library lib*.js` fix):
+    When `localExists = true` (the path exists as a regular file on disk, e.g. `--js-library liba.js`
+    in CWD), ALWAYS prefers the local file `System.FilePath.mk userLib` instead of redirecting
+    `lib*`/`library_*` into `EMSCRIPTEN_ROOT/src/lib/`. Otherwise falls back to `resolveUserJsLibrary`.
+    Directly proved in `Proofs/JsCoreAndTools.lean`. -/
+def selectUserJsLibraryPath (sysLibDir : System.FilePath) (userLib : String) (localExists : Bool) :
+    System.FilePath :=
+  if localExists then System.FilePath.mk userLib
+  else resolveUserJsLibrary sysLibDir userLib
+
 /-- Compute exact ordered list of JS library files to load (port of `src/modules.mjs:calculateLibraries`). -/
 def calculateLibraries (s : SettingsManager) (srcDir : System.FilePath) : Array System.FilePath :=
   let sysLibDir := srcDir / "lib"
   let basePaths := (defaultJsLibraryNames s).map fun (f : String) => sysLibDir / f
   let userPaths := (s.getList "JS_LIBRARIES").map (resolveUserJsLibrary sysLibDir)
   dedupPreserveOrder (basePaths ++ userPaths)
+
+/-- IO-aware `calculateLibraries` that checks whether each user `JS_LIBRARIES` entry exists as a
+    local regular file (e.g. `--js-library liba.js` in CWD) before falling back to `src/lib/`. -/
+def calculateLibrariesIO (s : SettingsManager) (srcDir : System.FilePath) : IO (Array System.FilePath) := do
+  let sysLibDir := srcDir / "lib"
+  let basePaths := (defaultJsLibraryNames s).map fun (f : String) => sysLibDir / f
+  let mut userPaths : Array System.FilePath := #[]
+  for userLib in s.getList "JS_LIBRARIES" do
+    let localExists ← isRegularFile (System.FilePath.mk userLib)
+    userPaths := userPaths.push (selectUserJsLibraryPath sysLibDir userLib localExists)
+  return dedupPreserveOrder (basePaths ++ userPaths)
 
 /-- Split a JS library property key like `foo__deps` into `("foo", some "deps")`. -/
 def splitDecorator (key : String) : String × Option String :=
@@ -270,7 +291,7 @@ def loadAllLibraries (env : JsScope) (cts : CompileTimeState)
     if !(← isRegularFile libPath) then
       throw (IO.userError s!"JS library file not found: {libPath0}")
     try
-      let mut pre ← preprocessFile env cts.srcDir libPath
+      let mut pre ← preprocessFile env cts.srcDir libPath (emitWarnings := cts.emitWarnings)
       let base := pathBasename libPath.toString
       if base == "libnodefs.js" then
         -- QED64 upstream patch: split >2^31-1 transfers & never turn unmapped Node error into 0
@@ -300,7 +321,7 @@ def loadAllLibraries (env : JsScope) (cts : CompileTimeState)
                "    mount(mount) {")
             pre := pre.replace a3 "NODEFS.doChunkedIO(fs.readSync, stream.nfd, buffer, offset, length, position)"
             pre := pre.replace a4 "NODEFS.doChunkedIO(fs.writeSync, stream.nfd, buffer, offset, length, position)"
-          else
+          else if cts.emitWarnings then
             IO.eprintln s!"warning: built-in chunked-IO patch anchors did not match '{libPath}' (check Emscripten asset version)"
           let _ := before
       else if base == "libnoderawfs.js" then
@@ -312,7 +333,7 @@ def loadAllLibraries (env : JsScope) (cts : CompileTimeState)
             pre := pre.replace a1 "throw new FS.ErrnoError(ERRNO_CODES[e.code] ?? ERRNO_CODES['EIO']);"
             pre := pre.replace a2 "NODEFS.doChunkedIO(fs.readSync, stream.nfd, buffer, offset, length, position)"
             pre := pre.replace a3 "NODEFS.doChunkedIO(fs.writeSync, stream.nfd, buffer, offset, length, position)"
-          else
+          else if cts.emitWarnings then
             IO.eprintln s!"warning: built-in chunked-IO patch anchors did not match '{libPath}' (check Emscripten asset version)"
       else if base == "libpthread.js" then
         -- QED64 Patch 0020: hold keepalive across checkMailbox callback so EXIT_RUNTIME=1 doesn't tear down on proxied work
@@ -324,7 +345,7 @@ def loadAllLibraries (env : JsScope) (cts : CompileTimeState)
               "    var pthread_ptr = _pthread_self();\n    if (!pthread_ptr) return;\n    {{{ runtimeKeepalivePush() }}}\n    callUserCallback(() => {"
             pre := pre.replace mbTail
               "      __emscripten_check_mailbox();\n    });\n    {{{ runtimeKeepalivePop() }}}\n  },"
-          else
+          else if cts.emitWarnings then
             IO.eprintln s!"warning: built-in checkMailbox keepalive patch anchors did not match '{libPath}' (check Emscripten asset version)"
       let mac ← processMacros env cts.settings pre libPath.toString
       let _ ← evalJsProgramStr env mac libPath.toString

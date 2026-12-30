@@ -78,13 +78,20 @@ private inductive ShowState where
   | ignoreAll
   deriving BEq, Inhabited
 
+/-- Pure predicate governing whether a `#warning` directive emits a diagnostic (`upstream #26577`).
+    Disabled (`emitWarnings = false`) during `--symbols-only` discovery so JS library `#warning`s
+    are emitted once during final `runJsify` instead of twice. -/
+def shouldEmitPreprocessorWarning (inActiveBranch emitWarnings : Bool) : Bool :=
+  inActiveBranch && emitWarnings
+
 /--
 Total fuel-bounded preprocessor (fail-closed on `#include` cycles, zero panics).
 Handles `#if`, `#elif`, `#else`, `#endif`, `#include`, `#error`, `#warning`, `#preprocess`,
 and preserves CSS `<style>...</style>` blocks inside `.html`/`.htm` files.
 -/
 def preprocessTextAux (includeFuel : Nat) (env : JsScope) (srcDir : System.FilePath)
-    (text : String) (filename : String) (currentDir : System.FilePath) : IO String := do
+    (text : String) (filename : String) (currentDir : System.FilePath)
+    (emitWarnings : Bool := true) : IO String := do
   match includeFuel with
   | 0 => throw (IO.userError s!"{filename}: #include recursion limit exceeded")
   | includeFuel + 1 =>
@@ -162,7 +169,7 @@ def preprocessTextAux (includeFuel : Nat) (env : JsScope) (srcDir : System.FileP
             | some fullPath =>
               let incText ← IO.FS.readFile fullPath
               let incDir := System.FilePath.mk (pathDirname fullPath.toString)
-              let processed ← preprocessTextAux includeFuel env srcDir incText fullPath.toString incDir
+              let processed ← preprocessTextAux includeFuel env srcDir incText fullPath.toString incDir emitWarnings
               outLines := outLines.push processed
             | none =>
               throw (IO.userError s!"{filename}:{lineNum}: #include file not found: '{incName}'")
@@ -170,7 +177,7 @@ def preprocessTextAux (includeFuel : Nat) (env : JsScope) (srcDir : System.FileP
           if showCurrent stack then
             throw (IO.userError s!"{filename}:{lineNum}: #error {arg}")
         | "#warning" =>
-          if showCurrent stack then
+          if shouldEmitPreprocessorWarning (showCurrent stack) emitWarnings then
             IO.eprintln s!"warning: {filename}:{lineNum}: {arg}"
         | "#preprocess" =>
           pure ()
@@ -184,13 +191,15 @@ def preprocessTextAux (includeFuel : Nat) (env : JsScope) (srcDir : System.FileP
     return "\n".intercalate outLines.toList ++ (if outLines.isEmpty then "" else "\n")
 
 def preprocessText (env : JsScope) (srcDir : System.FilePath)
-    (text : String) (filename : String) (currentDir : System.FilePath) : IO String :=
-  preprocessTextAux 64 env srcDir text filename currentDir
+    (text : String) (filename : String) (currentDir : System.FilePath)
+    (emitWarnings : Bool := true) : IO String :=
+  preprocessTextAux 64 env srcDir text filename currentDir emitWarnings
 
 /-- Preprocess a file from disk using `preprocessText`. -/
-def preprocessFile (env : JsScope) (srcDir : System.FilePath) (path : System.FilePath) : IO String := do
+def preprocessFile (env : JsScope) (srcDir : System.FilePath) (path : System.FilePath)
+    (emitWarnings : Bool := true) : IO String := do
   let text ← IO.FS.readFile path
   let dir := System.FilePath.mk (pathDirname path.toString)
-  preprocessText env srcDir text path.toString dir
+  preprocessText env srcDir text path.toString dir emitWarnings
 
 end LeanEmscripten.Js

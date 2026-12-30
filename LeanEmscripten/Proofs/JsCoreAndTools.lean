@@ -210,4 +210,54 @@ theorem renderEmProfileHtml_uses_verified_escapeHtml (n m : Nat) (payload : Stri
     simpa [String.toList_ofList] using hc)
   exact ⟨hSafe.1, hSafe.2.1⟩
 
+-- ============================================================================
+-- JS-11 (upstream #26577): Local `--js-library lib*.js` Resolution & Warning Gating
+-- ============================================================================
+
+/-- **Theorem JS-11a (`selectUserJsLibraryPath` Always Prefers Existing Local Files)**:
+For EVERY `sysLibDir : System.FilePath` and EVERY `userLib : String` (including local files
+named `"liba.js"`, `"library_custom.js"`, or `"nodefs.js"` in CWD!), whenever `localExists = true`,
+`Js.selectUserJsLibraryPath sysLibDir userLib true = System.FilePath.mk userLib`. -/
+theorem selectUserJsLibraryPath_prefers_existing_local
+    (sysLibDir : System.FilePath) (userLib : String) :
+    Js.selectUserJsLibraryPath sysLibDir userLib true = System.FilePath.mk userLib := by
+  rfl
+
+/-- **Theorem JS-11b (`selectUserJsLibraryPath` Falls Back to System Libraries When Absent Locally)**:
+When `localExists = false`, `Js.selectUserJsLibraryPath` delegates identically to
+`Js.resolveUserJsLibrary`, mapping any relative non-slash `lib*` or `shortSysJsLibNames` entry
+into `sysLibDir` while leaving local files untouched when `localExists = true` (`JS-11a`)! -/
+theorem selectUserJsLibraryPath_fallback_when_absent
+    (sysLibDir : System.FilePath) (userLib : String) :
+    Js.selectUserJsLibraryPath sysLibDir userLib false = Js.resolveUserJsLibrary sysLibDir userLib ∧
+    ((System.FilePath.mk userLib).isAbsolute = false →
+      userLib.contains '/' = false →
+      userLib.startsWith "library_" = false →
+      userLib.startsWith "lib" = true →
+      Js.selectUserJsLibraryPath sysLibDir userLib false = sysLibDir / userLib) ∧
+    ((System.FilePath.mk userLib).isAbsolute = false →
+      userLib.contains '/' = false →
+      userLib.startsWith "library_" = false →
+      userLib.startsWith "lib" = false →
+      Js.shortSysJsLibNames.contains userLib = true →
+      Js.selectUserJsLibraryPath sysLibDir userLib false = sysLibDir / ("lib" ++ userLib)) := by
+  refine ⟨rfl, ?_, ?_⟩
+  · intro hAbs hSlash hNoLib_ hLib
+    unfold Js.selectUserJsLibraryPath Js.resolveUserJsLibrary
+    simp [hAbs, hSlash, hNoLib_, hLib]
+  · intro hAbs hSlash hNoLib_ hNoLib hShort
+    unfold Js.selectUserJsLibraryPath Js.resolveUserJsLibrary
+    simp [hAbs, hSlash, hNoLib_, hNoLib, List.contains_iff_mem.mp hShort]
+
+/-- **Theorem JS-11c (`shouldEmitPreprocessorWarning` Suppresses Duplicate Warnings in `--symbols-only`, upstream `#26577`)**:
+For EVERY `inActiveBranch emitWarnings : Bool`:
+1. When `emitWarnings = false` (during `runJsSymbolsOnly`), `#warning` NEVER emits!
+2. When `inActiveBranch = false` (inside `#if 0`), `#warning` NEVER emits!
+3. When `inActiveBranch = true` and `emitWarnings = true` (during `runJsify`), `#warning` emits! -/
+theorem shouldEmitPreprocessorWarning_exact (inActiveBranch emitWarnings : Bool) :
+    Js.shouldEmitPreprocessorWarning inActiveBranch false = false ∧
+    Js.shouldEmitPreprocessorWarning false emitWarnings = false ∧
+    Js.shouldEmitPreprocessorWarning true true = true := by
+  cases inActiveBranch <;> cases emitWarnings <;> exact ⟨rfl, rfl, rfl⟩
+
 end LeanEmscripten.Proofs.JsCoreAndTools

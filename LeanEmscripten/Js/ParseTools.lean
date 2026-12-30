@@ -10,20 +10,23 @@ namespace LeanEmscripten.Js
 
 /-- Mutable state collected during JS library compilation (static hooks, warnings, aliases). -/
 structure CompileTimeState where
-  srcDir        : System.FilePath
-  settings      : SettingsManager
-  atModules     : IO.Ref (Array String)
-  atPreRuns     : IO.Ref (Array String)
-  atInits       : IO.Ref (Array String)
-  atPostCtors   : IO.Ref (Array String)
-  atMains       : IO.Ref (Array String)
-  atPostRuns    : IO.Ref (Array String)
-  atExits       : IO.Ref (Array String)
-  warningsRef   : IO.Ref Bool
-  nativeAliases : IO.Ref (Std.HashMap String String)
-  extraLibFuncs : IO.Ref (Array String)
+  srcDir          : System.FilePath
+  settings        : SettingsManager
+  atModules       : IO.Ref (Array String)
+  atPreRuns       : IO.Ref (Array String)
+  atInits         : IO.Ref (Array String)
+  atPostCtors     : IO.Ref (Array String)
+  atMains         : IO.Ref (Array String)
+  atPostRuns      : IO.Ref (Array String)
+  atExits         : IO.Ref (Array String)
+  warningsRef     : IO.Ref Bool
+  nativeAliases   : IO.Ref (Std.HashMap String String)
+  extraLibFuncs   : IO.Ref (Array String)
+  emitWarnings    : Bool := true
+  emittedWarnings : IO.Ref (Std.HashSet String)
 
-def CompileTimeState.init (srcDir : System.FilePath) (s : SettingsManager) : IO CompileTimeState := do
+def CompileTimeState.init (srcDir : System.FilePath) (s : SettingsManager)
+    (emitWarnings : Bool := true) : IO CompileTimeState := do
   return {
     srcDir := srcDir
     settings := s
@@ -37,6 +40,8 @@ def CompileTimeState.init (srcDir : System.FilePath) (s : SettingsManager) : IO 
     warningsRef := ← IO.mkRef false
     nativeAliases := ← IO.mkRef {}
     extraLibFuncs := ← IO.mkRef #[]
+    emitWarnings := emitWarnings
+    emittedWarnings := ← IO.mkRef {}
   }
 
 /-- Settings that `compiler.mjs` exposes as JavaScript `Set` objects (instead of Arrays). -/
@@ -292,13 +297,18 @@ def installParseTools (env : JsScope) (cts : CompileTimeState) : IO Unit := do
     return .undef
   let _ ← env.defineNative "warn" fun sc _ args => do
     cts.warningsRef.set true
-    let msg ← sc.toJsString (args.getD 0 (.str ""))
-    IO.eprintln s!"warning: {msg}"
+    if cts.emitWarnings then
+      let msg ← sc.toJsString (args.getD 0 (.str ""))
+      IO.eprintln s!"warning: {msg}"
     return .undef
   let _ ← env.defineNative "warnOnce" fun sc _ args => do
     cts.warningsRef.set true
-    let msg ← sc.toJsString (args.getD 0 (.str ""))
-    IO.eprintln s!"warning: {msg}"
+    if cts.emitWarnings then
+      let msg ← sc.toJsString (args.getD 0 (.str ""))
+      let seen ← cts.emittedWarnings.get
+      if !seen.contains msg then
+        cts.emittedWarnings.set (seen.insert msg)
+        IO.eprintln s!"warning: {msg}"
     return .undef
   let _ ← env.defineNative "error" fun sc _ args => do
     let msg ← sc.toJsString (args.getD 0 (.str ""))
@@ -317,7 +327,7 @@ def installParseTools (env : JsScope) (cts : CompileTimeState) : IO Unit := do
     let fname ← sc.toJsString (args.getD 0 (.str ""))
     match ← findIncludeFile fname cts.srcDir cts.srcDir with
     | some p =>
-      let raw ← preprocessFile sc cts.srcDir p
+      let raw ← preprocessFile sc cts.srcDir p (emitWarnings := cts.emitWarnings)
       let mac ← processMacros sc s raw p.toString
       return .str mac
     | none => return .str ""
