@@ -1,6 +1,7 @@
 import LeanEmscripten.Wasm.Types
 import LeanEmscripten.Wasm.Encoder
 import LeanEmscripten.Wasm.Parser
+import LeanEmscripten.Wasm.Metadata
 import LeanEmscripten.Proofs.Encodings
 
 namespace LeanEmscripten.Proofs
@@ -1280,6 +1281,52 @@ theorem readString_pushString (pre suf : ByteArray) (s : String) :
   rw [bind_ok hlen]
   rw [bind_ok (readBytes_append (pushUleb pre s.toUTF8.size) s.toUTF8 suf), pure_ok]
   rw [ByteArray.size_append]
+
+-- ============================================================================
+-- Theorem 50c / 50d: Production `Wasm.evalConstExpr` Extended-Const Soundness
+-- ============================================================================
+
+/-- **Theorem 50c (`Wasm.evalConstExpr` Exact MVP + Extended-Const Semantics, upstream `#28658` / `#28644`)**:
+Directly proves over production `Wasm.evalConstExpr` that for ALL `a b : Int` and ALL global indices `g : Nat`:
+1. Single `i32.const`, `i64.const`, and `global.get g` evaluate to exact unsigned 32-bit, 64-bit, and `0`.
+2. Extended-const `i32.add` (`0x6a`), `i32.sub` (`0x6b`), `i32.mul` (`0x6c`) compute exact 32-bit
+   two's-complement wrapping arithmetic (`UInt32`).
+3. Extended-const `i64.add` (`0x7c`), `i64.sub` (`0x7d`), `i64.mul` (`0x7e`) compute exact 64-bit
+   two's-complement wrapping arithmetic (`UInt64`).
+4. Nested PIC relocation expressions `(global.get g + a) + b` evaluate identically to `a + b`
+   for BOTH Wasm32 (`i32.add`) and Wasm64 (`i64.add`)! -/
+theorem evalConstExpr_extended_const_sound (a b : Int) (g : Nat) :
+    evalConstExpr #[.i32Const a, .simple 0x0b] = some (Int.ofNat (UInt32.ofInt a).toNat) ∧
+    evalConstExpr #[.i64Const a, .simple 0x0b] = some (Int.ofNat (UInt64.ofInt a).toNat) ∧
+    evalConstExpr #[.globalGet g, .simple 0x0b] = some 0 ∧
+    evalConstExpr #[.i32Const a, .i32Const b, .simple 0x6a, .simple 0x0b] =
+      some (Int.ofNat (UInt32.ofInt a + UInt32.ofInt b).toNat) ∧
+    evalConstExpr #[.i32Const a, .i32Const b, .simple 0x6b, .simple 0x0b] =
+      some (Int.ofNat (UInt32.ofInt a - UInt32.ofInt b).toNat) ∧
+    evalConstExpr #[.i32Const a, .i32Const b, .simple 0x6c, .simple 0x0b] =
+      some (Int.ofNat (UInt32.ofInt a * UInt32.ofInt b).toNat) ∧
+    evalConstExpr #[.i64Const a, .i64Const b, .simple 0x7c, .simple 0x0b] =
+      some (Int.ofNat (UInt64.ofInt a + UInt64.ofInt b).toNat) ∧
+    evalConstExpr #[.i64Const a, .i64Const b, .simple 0x7d, .simple 0x0b] =
+      some (Int.ofNat (UInt64.ofInt a - UInt64.ofInt b).toNat) ∧
+    evalConstExpr #[.i64Const a, .i64Const b, .simple 0x7e, .simple 0x0b] =
+      some (Int.ofNat (UInt64.ofInt a * UInt64.ofInt b).toNat) ∧
+    evalConstExpr #[.globalGet g, .i32Const a, .simple 0x6a, .i32Const b, .simple 0x6a, .simple 0x0b] =
+      some (Int.ofNat ((0 + UInt32.ofInt a) + UInt32.ofInt b).toNat) ∧
+    evalConstExpr #[.globalGet g, .i64Const a, .simple 0x7c, .i64Const b, .simple 0x7c, .simple 0x0b] =
+      some (Int.ofNat ((0 + UInt64.ofInt a) + UInt64.ofInt b).toNat) := by
+  refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- **Theorem 50d (`Wasm.evalConstExpr` Fail-Closed on Type Mismatch, Underflow, or Residual Stack)**:
+For ALL `a b : Int`, `evalConstExpr` fails closed (`none`) on cross-width `i32`/`i64` arithmetic,
+stack underflow, extra unconsumed operands at `end`, or missing `end` terminator! -/
+theorem evalConstExpr_fail_closed (a b : Int) :
+    evalConstExpr #[.i32Const a, .i64Const b, .simple 0x6a, .simple 0x0b] = none ∧
+    evalConstExpr #[.i64Const a, .i32Const b, .simple 0x7c, .simple 0x0b] = none ∧
+    evalConstExpr #[.simple 0x6a, .simple 0x0b] = none ∧
+    evalConstExpr #[.i32Const a, .i32Const b, .simple 0x0b] = none ∧
+    evalConstExpr #[.i32Const a] = none := by
+  refine ⟨rfl, rfl, rfl, rfl, rfl⟩
 
 end LeanEmscripten.Proofs
 

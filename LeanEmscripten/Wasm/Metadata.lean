@@ -48,22 +48,123 @@ private def toUnsigned32 (val : Int) : Nat :=
   else
     val.toNat
 
-/-- Evaluate a simple Wasm constant expression (`i32.const` / `i64.const` / `global.get` / `end`). -/
-def evalConstExpr (expr : Array Instr) : Option Int := Id.run do
-  for ins in expr do
+/-- Typed stack value for Wasm MVP + Extended Constant Expression evaluation (`upstream #28658`, `#28644`).
+    `.zero` represents an imported relocation base global (e.g. `__memory_base`) and adapts to
+    either `0 : UInt32` or `0 : UInt64` when combined with `i32`/`i64` extended-const ops. -/
+inductive ConstExprVal where
+  | i32 (v : UInt32)
+  | i64 (v : UInt64)
+  | zero
+  deriving BEq, DecidableEq, Repr, Inhabited
+
+private def ConstExprVal.asUInt32? : ConstExprVal → Option UInt32
+  | .i32 v => some v
+  | .zero  => some 0
+  | .i64 _ => none
+
+private def ConstExprVal.asUInt64? : ConstExprVal → Option UInt64
+  | .i64 v => some v
+  | .zero  => some 0
+  | .i32 _ => none
+
+/-- Pure structural stack evaluator for Wasm MVP + Extended Constant Expressions
+    (`i32.const`, `i64.const`, `global.get`, `i32.{add,sub,mul}`, `i64.{add,sub,mul}`, `end`).
+    Directly proved in `Proofs/WasmBinary.lean` (`Theorem 50c`). -/
+def evalConstExprList (resolveGlobal : Nat → Option ConstExprVal) :
+    List Instr → List ConstExprVal → Option Int
+  | [], _ => none
+  | ins :: rest, stk =>
     match ins with
-    | .i32Const v => return some v
-    | .i64Const v => return some v
-    | .globalGet _ => continue
-    | .simple 0x0b => return some 0
-    | _ => return none
-  return none
+    | .simple 0x0b => -- end
+      match stk with
+      | [.i32 v] => some (Int.ofNat v.toNat)
+      | [.i64 v] => some (Int.ofNat v.toNat)
+      | [.zero]  => some 0
+      | _ => none
+    | .i32Const v => evalConstExprList resolveGlobal rest (.i32 (UInt32.ofInt v) :: stk)
+    | .i64Const v => evalConstExprList resolveGlobal rest (.i64 (UInt64.ofInt v) :: stk)
+    | .globalGet gIdx =>
+      match resolveGlobal gIdx with
+      | some v => evalConstExprList resolveGlobal rest (v :: stk)
+      | none => none
+    | .simple 0x6a => -- i32.add
+      match stk with
+      | b :: a :: tl =>
+        match a.asUInt32?, b.asUInt32? with
+        | some va, some vb => evalConstExprList resolveGlobal rest (.i32 (va + vb) :: tl)
+        | _, _ => none
+      | _ => none
+    | .simple 0x6b => -- i32.sub
+      match stk with
+      | b :: a :: tl =>
+        match a.asUInt32?, b.asUInt32? with
+        | some va, some vb => evalConstExprList resolveGlobal rest (.i32 (va - vb) :: tl)
+        | _, _ => none
+      | _ => none
+    | .simple 0x6c => -- i32.mul
+      match stk with
+      | b :: a :: tl =>
+        match a.asUInt32?, b.asUInt32? with
+        | some va, some vb => evalConstExprList resolveGlobal rest (.i32 (va * vb) :: tl)
+        | _, _ => none
+      | _ => none
+    | .simple 0x7c => -- i64.add
+      match stk with
+      | b :: a :: tl =>
+        match a.asUInt64?, b.asUInt64? with
+        | some va, some vb => evalConstExprList resolveGlobal rest (.i64 (va + vb) :: tl)
+        | _, _ => none
+      | _ => none
+    | .simple 0x7d => -- i64.sub
+      match stk with
+      | b :: a :: tl =>
+        match a.asUInt64?, b.asUInt64? with
+        | some va, some vb => evalConstExprList resolveGlobal rest (.i64 (va - vb) :: tl)
+        | _, _ => none
+      | _ => none
+    | .simple 0x7e => -- i64.mul
+      match stk with
+      | b :: a :: tl =>
+        match a.asUInt64?, b.asUInt64? with
+        | some va, some vb => evalConstExprList resolveGlobal rest (.i64 (va * vb) :: tl)
+        | _, _ => none
+      | _ => none
+    | _ => none
+
+/-- Evaluate a Wasm MVP or Extended Constant Expression (`i32/i64` const, `global.get`,
+    `i32.{add,sub,mul}`, `i64.{add,sub,mul}`, `end`). Imported relocation base globals
+    (e.g. `__memory_base`) evaluate as `0`. -/
+def evalConstExpr (expr : Array Instr) : Option Int :=
+  evalConstExprList (fun _ => some .zero) expr.toList []
+
+/-- Evaluate a constant expression within `m` (total, fuel-bounded), resolving defined immutable
+    globals recursively and imported relocation globals as `0`. -/
+def evalConstExprInModuleAux (fuel : Nat) (m : WasmModule) (expr : Array Instr) : Option Int :=
+  match fuel with
+  | 0 => evalConstExpr expr
+  | fuel' + 1 =>
+    let resolve (gIdx : Nat) : Option ConstExprVal :=
+      match m.getDefinedGlobal? gIdx with
+      | none => some .zero
+      | some g =>
+        if g.mutable then none
+        else
+          match evalConstExprInModuleAux fuel' m g.init with
+          | some v =>
+            match g.valType with
+            | .i64 => some (.i64 (UInt64.ofInt v))
+            | _    => some (.i32 (UInt32.ofInt v))
+          | none => none
+    evalConstExprList resolve expr.toList []
+
+def evalConstExprInModule (m : WasmModule) (expr : Array Instr) : Option Int :=
+  evalConstExprInModuleAux 8 m expr
 
 /-- Resolve exported global address as unsigned linear address. -/
 def getAddrFromExport (m : WasmModule) (exp : Export) : Option Nat := do
   if exp.kind != .global then none
   let g ← m.getDefinedGlobal? exp.index
-  let v ← evalConstExpr g.init
+  let v ← evalConstExprInModule m g.init
   return toUnsigned32 v
 
 /--
@@ -106,7 +207,7 @@ def findSegmentWithAddress (m : WasmModule) (passiveOffsets : Std.HashMap Nat Na
   -- Search active segments first
   for seg in m.datas do
     if let some offExpr := seg.offsetExpr then
-      if let some v := evalConstExpr offExpr then
+      if let some v := evalConstExprInModule m offExpr then
         let start := toUnsigned32 v
         if address >= start && address < start + seg.data.size then
           return some (seg, address - start)
