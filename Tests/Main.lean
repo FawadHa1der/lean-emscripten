@@ -3493,6 +3493,20 @@ def testPr56ReviewFixes (r : TestRunner) : IO Unit := do
   r.check "PR56 R3: tableInitExprs rejects reference to defined (non-imported) global 0"
     (!(Wasm.Spec.validateWasmModule mTblInitDefGlobal).isOk)
 
+  -- Upstream #28305: reproducible system-library prefix maps & root relativization
+  let reproFs := syslibReproducibleFlags ⟨"/opt/sdk/emscripten"⟩ ⟨"/tmp/alt/cache"⟩ (some ⟨"/tmp/build_123"⟩)
+  r.check "syslib#28305: includes -fdebug-compilation-dir=/emsdk/emscripten"
+    (reproFs.contains "-fdebug-compilation-dir=/emsdk/emscripten")
+  r.check "syslib#28305: remaps emscriptenRoot"
+    (reproFs.contains "-ffile-prefix-map=/opt/sdk/emscripten=/emsdk/emscripten")
+  r.check "syslib#28305: remaps secondary cacheRoot"
+    (reproFs.contains "-ffile-prefix-map=/tmp/alt/cache=/emsdk/cache")
+  r.check "syslib#28305: remaps temp patch dir"
+    (reproFs.contains "-ffile-prefix-map=/tmp/build_123=/emsdk/emscripten")
+  r.checkEq "syslib#28305: relativizeUnderRoot strips host SDK prefix"
+    (relativizeUnderRoot "/opt/sdk/emscripten" "/opt/sdk/emscripten/system/lib/stubs/stubs.c")
+    "system/lib/stubs/stubs.c"
+
 def main : IO UInt32 := do
   let r : TestRunner := { passed := ← IO.mkRef 0, failed := ← IO.mkRef 0 }
   testEncodings r

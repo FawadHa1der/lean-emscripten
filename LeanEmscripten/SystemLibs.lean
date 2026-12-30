@@ -881,6 +881,28 @@ def patchMimallocAllocOverride (rawTxt : String) : Except String String :=
       .error "MIMALLOC_NEW_THROWS=1: expected C++ operator new override anchor not found in mimalloc alloc-override.c"
 
 /--
+Canonical compiler flags ensuring byte-for-byte reproducible system-library objects and LTO
+bitcode across differing host working directories, SDK paths, secondary caches, and temp dirs
+(fixes upstream `emscripten#28305`). Directly proved in `Proofs/ConfigAndPorts.lean`.
+-/
+def syslibReproducibleFlags (emscriptenRoot cacheRoot : System.FilePath)
+    (tmpDir? : Option System.FilePath := none) : Array String :=
+  #[
+    "-fdebug-compilation-dir=/emsdk/emscripten",
+    s!"-ffile-prefix-map={emscriptenRoot}=/emsdk/emscripten",
+    s!"-ffile-prefix-map={cacheRoot}=/emsdk/cache"
+  ] ++
+  match tmpDir? with
+  | some td => #[s!"-ffile-prefix-map={td}=/emsdk/emscripten"]
+  | none => #[]
+
+/-- Strip a leading `root/` prefix from `path` so Clang receives canonical relative source paths
+    when invoked with `cwd := some root` (keeping LTO bitcode `ModuleID` host-independent). -/
+def relativizeUnderRoot (root path : String) : String :=
+  let pfx := if root.endsWith "/" then root else root ++ "/"
+  if path.startsWith pfx then strDrop path pfx.length else path
+
+/--
 Ensure a single `SysLibSpec` exists in `cache`, building it on-demand from `system/` C/C++
 sources with LLVM `clang`/`clang++` + `llvm-ar` if not already cached!
 -/
@@ -896,8 +918,8 @@ def buildSystemLib (cfg : Config) (cache : Cache) (s : SettingsManager) (opts : 
     let targetTriple := if s.getBool "MEMORY64" then "wasm64-unknown-emscripten" else "wasm32-unknown-emscripten"
     let mut baseFlags : Array String := #[
       "-target", targetTriple,
-      "--sysroot=" ++ cache.getSysroot.toString,
-      s!"-ffile-prefix-map={cfg.emscriptenRoot}=/emsdk/emscripten",
+      "--sysroot=" ++ cache.getSysroot.toString
+    ] ++ syslibReproducibleFlags cfg.emscriptenRoot cache.rootDir ++ #[
       "-DEMSCRIPTEN", "-D__EMSCRIPTEN__",
       "-Xclang", "-iwithsysroot/include/compat",
       "-mllvm", "-disable-lsr",
@@ -916,10 +938,13 @@ def buildSystemLib (cfg : Config) (cache : Cache) (s : SettingsManager) (opts : 
       let some src := sources[0]?
         | throw (IO.userError s!"no source file found for system object '{spec.name}'")
       let compiler := cfg.clangTool spec.isCxx
-      checkCall cfg compiler (baseFlags ++ #["-c", src.toString, "-o", outPath.toString]) none cleanBuildEnv
+      let srcArg := relativizeUnderRoot cfg.emscriptenRoot.toString src.toString
+      checkCall cfg compiler (baseFlags ++ #["-c", srcArg, "-o", outPath.toString]) (some cfg.emscriptenRoot) cleanBuildEnv
     else
       let tmpDir ← IO.FS.createTempDir
       try
+        let tmpReproFlag := s!"-ffile-prefix-map={tmpDir}=/emsdk/emscripten"
+        let baseFlagsWithTmp := baseFlags.push tmpReproFlag
         let mut jobs : Array SubprocJob := Array.mkEmpty sources.size
         let mut objs : Array String := Array.mkEmpty sources.size
         let mut idx : Nat := 0
@@ -975,20 +1000,23 @@ def buildSystemLib (cfg : Config) (cache : Cache) (s : SettingsManager) (opts : 
               actualSrc := patchDir / "alloc.c"
               perFileFlags := perFileFlags.push ("-I" ++ origDir.toString)
           idx := idx + 1
+          let srcArg := relativizeUnderRoot cfg.emscriptenRoot.toString actualSrc.toString
           jobs := jobs.push {
             cmd := compiler
-            args := baseFlags ++ perFileFlags ++ #["-c", actualSrc.toString, "-o", objPath.toString]
-            cwd := none
+            args := baseFlagsWithTmp ++ perFileFlags ++ #["-c", srcArg, "-o", objPath.toString]
+            cwd := some cfg.emscriptenRoot
             env := cleanBuildEnv
           }
           objs := objs.push objPath.toString
         runCommandsParallel cfg jobs (← getNumCores)
-        -- Sort object files with `vmlock` first (matching upstream `objectfile_sort_key`!)
+        -- Sort object files deterministically by basename with `vmlock` first (matching upstream `objectfile_sort_key`!)
         let sortedObjs := objs.qsort fun a b =>
-          let ka := if pathBasename a |>.startsWith "vmlock" then "AAA_" ++ a else a
-          let kb := if pathBasename b |>.startsWith "vmlock" then "AAA_" ++ b else b
+          let ba := pathBasename a
+          let bb := pathBasename b
+          let ka := if ba.startsWith "vmlock" then "AAA_" ++ ba else ba
+          let kb := if bb.startsWith "vmlock" then "AAA_" ++ bb else bb
           ka < kb
-        checkCall cfg (cfg.llvmTool "llvm-ar") (#["crs", outPath.toString] ++ sortedObjs) none cleanBuildEnv
+        checkCall cfg (cfg.llvmTool "llvm-ar") (#["crsD", outPath.toString] ++ sortedObjs) none cleanBuildEnv
       finally
         removeRecursive tmpDir
 
@@ -1011,11 +1039,13 @@ def ensureElasticStackIntrinsicsLib (cfg : Config) (cache : Cache) (s : Settings
   let libRel := Cache.getLibDirRelative s opts ++ "/" ++ fileName
   cache.get libRel (what := s!"system library: {fileName}") fun outPath => do
     let targetTriple := if s.getBool "MEMORY64" then "wasm64-unknown-emscripten" else "wasm32-unknown-emscripten"
-    let mut baseFlags : Array String := #["-target", targetTriple, "-O2", "-fno-lto"] ++ mtFlags
-    if s.getBool "MAIN_MODULE" || s.getBool "SIDE_MODULE" || s.getBool "RELOCATABLE" || s.getBool "PIC" then
-      baseFlags := baseFlags.push "-fPIC"
     let tmpDir ← IO.FS.createTempDir
     try
+      let mut baseFlags : Array String :=
+        #["-target", targetTriple, "-O2", "-fno-lto"] ++
+        syslibReproducibleFlags cfg.emscriptenRoot cache.rootDir (some tmpDir) ++ mtFlags
+      if s.getBool "MAIN_MODULE" || s.getBool "SIDE_MODULE" || s.getBool "RELOCATABLE" || s.getBool "PIC" then
+        baseFlags := baseFlags.push "-fPIC"
       let mut jobs : Array SubprocJob := Array.mkEmpty elasticStackIntrinsicsSources.size
       let mut objs : Array String := Array.mkEmpty elasticStackIntrinsicsSources.size
       for (stem, src) in elasticStackIntrinsicsSources do
@@ -1024,14 +1054,14 @@ def ensureElasticStackIntrinsicsLib (cfg : Config) (cache : Cache) (s : Settings
         IO.FS.writeFile cPath src
         jobs := jobs.push {
           cmd := cfg.clangTool false
-          args := baseFlags ++ #["-c", cPath.toString, "-o", oPath.toString]
-          cwd := none
+          args := baseFlags ++ #["-c", s!"elastic_{stem}.c", "-o", oPath.toString]
+          cwd := some tmpDir
           env := cleanBuildEnv
         }
         objs := objs.push oPath.toString
       runCommandsParallel cfg jobs (← getNumCores)
       let tmpArc := tmpDir / fileName
-      checkCall cfg (cfg.llvmTool "llvm-ar") (#["crs", tmpArc.toString] ++ objs) none cleanBuildEnv
+      checkCall cfg (cfg.llvmTool "llvm-ar") (#["crsD", tmpArc.toString] ++ objs) none cleanBuildEnv
       let arcBytes ← IO.FS.readBinFile tmpArc
       let stagePath := System.FilePath.mk (outPath.toString ++ s!".tmp.{← IO.Process.getPID}")
       IO.FS.writeBinFile stagePath arcBytes
