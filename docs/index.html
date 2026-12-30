@@ -50,7 +50,7 @@
         </p>
         <div class="hero-meta">
           <span>Implementation: <code>LeanEmscripten/Wasm/ElasticStack*.lean</code></span>
-          <span>Proofs: <code>Proofs/ElasticStack.lean</code> (12 theorems)</span>
+          <span>Proofs: <code>Proofs/ElasticStack.lean</code> (18 theorems: 9 direct + 9 model)</span>
           <span>Validated on: 104 MiB Lean 4 Wasm64 + Pthreads + Wasm EH</span>
         </div>
       </div>
@@ -91,8 +91,8 @@
               <div class="stage-subtitle">Drag the logical recursion depth slider and compare standard Emscripten vs. <code>-sELASTIC_STACK=1</code></div>
             </div>
             <div class="segmented" role="tablist" aria-label="Execution mode">
-              <button type="button" class="active" data-mode="standard">Standard Emscripten</button>
-              <button type="button" data-mode="elastic">-sELASTIC_STACK=1 (D_seg = 128)</button>
+              <button type="button" role="tab" aria-selected="true" class="active" data-mode="standard">Standard Emscripten</button>
+              <button type="button" role="tab" aria-selected="false" data-mode="elastic">-sELASTIC_STACK=1 (D_seg = 128)</button>
             </div>
           </div>
           <div class="stage-body">
@@ -188,9 +188,10 @@
         <ol>
           <li>
             <strong><code>O(V + E)</code> Virtual Signature Hubs:</strong> Instead of an <code>O(N²)</code> clique for
-            indirect calls, each distinct function signature gets one virtual hub node <code>nFuncs + sigId</code>.
-            Every caller executing <code>call_indirect (type $s)</code> gets a single edge to hub <code>s</code>, and
-            hub <code>s</code> gets one edge to each address-taken function of signature <code>s</code>.
+            indirect calls, each distinct function signature gets one virtual hub node <code>nDef + sigId</code> (where
+            <code>nDef = m.codes.size</code>). Every caller executing <code>call_indirect (type $s)</code> gets a single
+            edge to hub <code>s</code>, and hub <code>s</code> gets one edge to each address-taken function of signature
+            <code>s</code>.
           </li>
           <li>
             <strong>Iterative Tarjan SCC + Bridge Closure:</strong> An iterative Tarjan algorithm finds every strongly
@@ -218,9 +219,9 @@
               <div class="stage-subtitle">Switch target-selection modes and click any node to inspect its generated wrapper &amp; overhead</div>
             </div>
             <div class="segmented" role="tablist" aria-label="Target selection mode">
-              <button type="button" class="active" data-cg-mode="indirect">Default (Indirect SCC)</button>
-              <button type="button" data-cg-mode="ignore">IGNORE_INDIRECT=1</button>
-              <button type="button" data-cg-mode="only">ELASTIC_STACK_ONLY=eval*,apply*</button>
+              <button type="button" role="tab" aria-selected="true" class="active" data-cg-mode="indirect">Default (Indirect SCC)</button>
+              <button type="button" role="tab" aria-selected="false" data-cg-mode="ignore">IGNORE_INDIRECT=1</button>
+              <button type="button" role="tab" aria-selected="false" data-cg-mode="only">ELASTIC_STACK_ONLY=eval*,apply*</button>
             </div>
           </div>
           <div class="stage-body">
@@ -331,11 +332,11 @@
               <div class="stage-subtitle">Step through the exact WebAssembly transformations emitted by <code>LeanEmscripten/Wasm/ElasticStack/Codegen.lean</code></div>
             </div>
           </div>
-          <div class="code-tabs" role="tablist">
-            <button type="button" class="code-tab active" data-tab="t-flatten">1. Original → Flattened AST</button>
-            <button type="button" class="code-tab" data-tab="t-prologue">2. Prologue (Normal vs Rewind)</button>
-            <button type="button" class="code-tab" data-tab="t-callsite">3. Guarded Call Site &amp; Unwind</button>
-            <button type="button" class="code-tab" data-tab="t-trampoline">4. Flat Trampoline &amp; 64-Way Dispatch</button>
+          <div class="code-tabs" role="tablist" aria-label="Transformation stages">
+            <button type="button" role="tab" aria-selected="true" class="code-tab active" data-tab="t-flatten">1. Original → Flattened AST</button>
+            <button type="button" role="tab" aria-selected="false" class="code-tab" data-tab="t-prologue">2. Prologue (Normal vs Rewind)</button>
+            <button type="button" role="tab" aria-selected="false" class="code-tab" data-tab="t-callsite">3. Guarded Call Site &amp; Shared Epilogue</button>
+            <button type="button" role="tab" aria-selected="false" class="code-tab" data-tab="t-trampoline">4. Flat Trampoline &amp; 64-Way Dispatch</button>
           </div>
 
           <div class="code-pane active" id="t-flatten">
@@ -354,8 +355,9 @@
               </div>
               <div>
                 <div class="code-box-label">After flattenToASStmt (Explicit Slots + callIdx)</div>
-                <pre><code>// Locals: $n (param 0), $ret (1), $s0 (2), $s1 (3)
-//         $callIdx (4), $isLeaf (5), $entryDepth (6), $spTmp (7)
+                <pre><code>// Saved flatLocalTypes: $n (0), $ret (1), $s0 (2), $s1 (3)
+// Appended locals:      $callIdx (4), $isLeaf (5),
+//                       $entryDepth (6), $savePtr (7), $retTmp (8)
 if ($n == 0) {
   $ret = 0;
   br $normalRet;
@@ -370,16 +372,16 @@ br $normalRet;</code></pre>
           </div>
 
           <div class="code-pane" id="t-prologue">
-            <pre><code>;; ===== PROLOGUE (Codegen.lean: buildElasticTargetBody) =====
+            <pre><code>;; ===== PROLOGUE (ElasticStack.lean:533-556) =====
 $entryDepth = $gDepth;
 
 if ($gState == 0) {
   ;; --- NORMAL ENTRY ---
   if ($entryDepth >= D_SEG) {
-    ;; Hit native ceiling! Do NOT recurse deeper:
+    ;; Hit native ceiling! Ensure staging memory[1] exists (gSp >= argBufSize):
     call $__elastic_ensure(4);
     mem1.i32.store(offset=0, $n);   ;; stage args in mem1[0..]
-    $gNextFn = FN_ID_SUM;           ;; tell trampoline what to run next
+    $gNextFn = FN_ID_SUM;           ;; compact target ID for trampoline
     $gIsLeaf = 1;                   ;; mark caller as segment leaf!
     $gState  = 1;                   ;; switch to UNWIND
     return 0;                       ;; dummy zero — ancestor saves its frame!
@@ -388,117 +390,136 @@ if ($gState == 0) {
 } else {
   ;; --- REWIND ENTRY (gState == 2 or 3) ---
   ;; Pop our saved activation frame from private memory[1] (LIFO):
-  $spTmp   = ($gSp -= FRAME_BYTES);
-  $callIdx = mem1.i32.load($spTmp + 0);
-  $isLeaf  = mem1.i32.load($spTmp + 4);
-  $n       = mem1.i32.load($spTmp + 8);
-  $s0      = mem1.i32.load($spTmp + 12);
-  $s1      = mem1.i32.load($spTmp + 16);
+  $savePtr = ($gSp -= FRAME_BYTES); ;; 8 + Σ sizeof(flatLocalTypes)
+  $callIdx = mem1.i32.load($savePtr + 0);
+  $isLeaf  = mem1.i32.load($savePtr + 4);
+  $n       = mem1.i32.load($savePtr + 8);
+  $ret     = mem1.i32.load($savePtr + 12);
+  $s0      = mem1.i32.load($savePtr + 16);
+  $s1      = mem1.i32.load($savePtr + 20);
+  ;; (Reference locals, if any, are popped from their private RefSpillTable and nulled!)
   $gDepth  = $entryDepth + 1;       ;; rebuild native segment from bottom up
 }</code></pre>
           </div>
 
           <div class="code-pane" id="t-callsite">
-            <pre><code>;; ===== GUARDED CALL SITE (callIdx = 1) =====
-;; Entered when NORMAL (gState == 0) OR rewinding directly to callIdx == 1:
+            <div class="code-split">
+              <div>
+                <div class="code-box-label">Guarded Call Site (Codegen.lean:380-448)</div>
+                <pre><code>;; Entered when NORMAL (gState == 0) OR rewinding to callIdx == 1:
 if ($gState == 0 || $callIdx == 1) {
   if ($gState != 0 &amp;&amp; $isLeaf != 0) {
     ;; WE ARE THE LEAF FRAME THAT TRIGGERED THE SPILL!
     let wasThrow = ($gState == 3);
-    $gState = 0; $callIdx = 0; $isLeaf = 0;  ;; resume normal execution!
+    $gState = 0; $callIdx = 0; $isLeaf = 0;
     if (wasThrow) {
-      ;; Re-throw the child segment's exception RIGHT HERE (inside original try!)
-      throw_ref $gPendingExn;   ;; (or legacy tag switch + throw $tag)
-    } else {
-      $s1 = mem1.i32.load(offset=0);         ;; read child's staged return value!
+      call $__rethrow_pending();      ;; throw_ref / legacy tag switch
     }
+    $s1 = mem1.i32.load(offset=0);    ;; read staged child return!
   } else {
-    ;; Either normal call (gState == 0) OR intermediate rewind frame (gState == 2/3):
-    $s1 = call $sum($s1);                    ;; recurse (normal or rewind)
+    ;; Normal call (gState == 0) OR intermediate rewind (gState == 2/3):
+    ;; Save into scratch $retTmp FIRST so unwinding dummy 0 does NOT
+    ;; clobber live local $s1 before the epilogue spills it!
+    $retTmp = call $sum($s1);
     if ($gState == 1) {
-      ;; CHILD JUST HIT D_SEG AND STARTED UNWINDING!
-      ;; Spill OUR frame onto memory[1] and pass unwind upward:
-      call $__elastic_ensure(FRAME_BYTES);
-      $spTmp = $gSp;
-      mem1.i32.store($spTmp + 0,  1);        ;; callIdx = 1
-      mem1.i32.store($spTmp + 4,  $gIsLeaf); ;; 1 if we are immediate parent of leaf
-      mem1.i32.store($spTmp + 8,  $n);
-      mem1.i32.store($spTmp + 12, $s0);
-      mem1.i32.store($spTmp + 16, $s1);
-      $gSp    = $spTmp + FRAME_BYTES;
-      $gIsLeaf = 0;                          ;; ancestors above us are NOT the leaf
-      $gDepth = $entryDepth;                 ;; restore depth as we pop native stack
-      return 0;                              ;; return immediately to our caller!
+      $callIdx = 1;
+      $isLeaf  = $gIsLeaf;            ;; 1 if immediate parent of leaf
+      $gIsLeaf = 0;                   ;; ancestors above are NOT leaf
+      br $unwindEpilogue;             ;; jump to ONE shared epilogue!
     }
+    $callIdx = 0; $isLeaf = 0;
+    $s1 = $retTmp;                    ;; commit result after no unwind
   }
 }</code></pre>
+              </div>
+              <div>
+                <div class="code-box-label">Single Shared Epilogue (ElasticStack.lean:620-636)</div>
+                <pre><code>;; Placed ONCE at function end (avoids O(callSites × locals) bloat):
+(block $unwindEpilogue
+  (block $normalRet
+    ... loweredBody ...
+  )
+  ;; --- NORMAL RETURN ---
+  $gDepth = $entryDepth;
+  return $ret;
+)
+;; --- SHARED UNWIND EPILOGUE ---
+call $__elastic_ensure(FRAME_BYTES);
+$savePtr = $gSp;
+mem1.i32.store($savePtr + 0,  $callIdx);
+mem1.i32.store($savePtr + 4,  $isLeaf);
+mem1.i32.store($savePtr + 8,  $n);
+mem1.i32.store($savePtr + 12, $ret);
+mem1.i32.store($savePtr + 16, $s0);
+mem1.i32.store($savePtr + 20, $s1);
+$gSp    = $savePtr + FRAME_BYTES;
+;; (Reference locals pushed onto their RefSpillTable here)
+$gDepth = $entryDepth;
+return 0;                             ;; dummy zero up to caller</code></pre>
+              </div>
+            </div>
           </div>
 
           <div class="code-pane" id="t-trampoline">
             <div class="code-split">
               <div>
-                <div class="code-box-label">Flat Iterative Trampoline (buildTrampolineBody)</div>
+                <div class="code-box-label">Flat Iterative Trampoline (Codegen.lean:795-913)</div>
                 <pre><code>;; Called ONLY by export_wrap / table_wrap when root returns gState == 1
-(func $__elastic_trampoline (param $rootSegDepth i32)
+;; Caller already pushed rootFnId onto mem1 and did gSegDepth += 1!
+(func $__elastic_trampoline (param $initNextFn i32)
+  $baseSegDepth = $gSegDepth - 1;
+  $curFn = $initNextFn;  $curState = 0;
   (loop $tramp
-    ;; 1. Dispatch next segment (gState = 0, gDepth = 0)
-    $gState = 0; $gDepth = 0;
+    ;; 1. Single unified dispatch site for BOTH normal &amp; rewind segments:
+    $gDepth = 0; $gState = $curState; $threw = 0;
+    $chunkIdx = $curFn >>> 6; $localIdx = $curFn &amp; 63;
     try {
-      call $__dispatch_root($gNextFn);  ;; loads args from mem1[0],
-                                        ;; runs segment, stores result in mem1[0]
+      ;; Inlined binary search over 64-target chunk functions:
+      call $__dispatch_chunk_k($localIdx, $curState);
     } catch (exn) {
-      $gPendingExn = exn;
-      $gState = 3;                      ;; REWIND-THROW!
+      $gPendingExn = exn; $threw = 1; $gState = 0;
     }
 
-    ;; 2. Did the child segment ALSO hit D_seg?
+    ;; 2. Did the dispatched segment hit D_seg again?
     if ($gState == 1) {
-      ;; Push parent segment's rootFnId marker (4B) onto memory[1]
       call $__elastic_ensure(4);
-      mem1.i32.store($gSp, $curRootFn);
-      $gSp += 4;
+      mem1.i32.store($gSp, $curFn);  $gSp += 4;
       $gSegDepth += 1;
-      $curRootFn = $gNextFn;
-      br $tramp;                        ;; &lt;-- O(1) ITERATIVE LOOP!
-    }
-
-    ;; 3. Child segment finished (returned normally OR threw)!
-    ;;    Pop parent rootFnId marker and REWIND parent segment:
-    $gSp -= 4;
-    $curRootFn = mem1.i32.load($gSp);
-    $gSegDepth -= 1;
-    if ($gState != 3) { $gState = 2; }  ;; REWIND-RETURN
-    $gDepth = 0;
-    ;; Re-enter parent root -> pops frames down to leaf!
-    call $__dispatch_root($curRootFn);
-
-    ;; 4. Loop until all spilled segments above $rootSegDepth unwind back!
-    if ($gState == 1 || $gSegDepth > $rootSegDepth) {
+      $curFn = $gNextFn;  $curState = 0;
+      br $tramp;                       ;; &lt;-- O(1) ITERATIVE LOOP!
+    } else if ($gSegDepth > $baseSegDepth) {
+      ;; 3. Finished (returned or threw): pop parent rootFnId &amp; rewind!
+      $gSp -= 4;  $curFn = mem1.i32.load($gSp);
+      $gSegDepth -= 1;
+      $curState = ($threw ? 3 : 2);    ;; REWIND-THROW or REWIND-RET
       br $tramp;
     }
-  ))</code></pre>
+  )
+  $gState = 0;
+  if ($threw) { call $__rethrow_pending(); })</code></pre>
               </div>
               <div>
-                <div class="code-box-label">Chunked 64-Way Binary-Search Dispatch</div>
+                <div class="code-box-label">Chunked 64-Way br_table (Codegen.lean:697-776)</div>
                 <pre><code>;; Why not one giant br_table over 14,370 functions?
 ;; V8 TurboFan compile time scales super-linearly with
-;; single-function CFG size. Instead, Codegen.lean splits
-;; targets into 64-function leaf chunks:
+;; single-function CFG size. Codegen.lean splits targets
+;; into 64-function leaf chunks and inlines a binary-search
+;; tree over chunkIdx (max nesting ≤ log2(numChunks)):
 
-(func $__dispatch_root (param $fnId i32)
-  ;; Binary tree over chunks [0..63], [64..127], ...
-  (if (i32.lt_u (local.get $fnId) (i32.const 64))
-    (then (call $__dispatch_chunk_0 (local.get $fnId)))
-    (else (call $__dispatch_chunk_1 (local.get $fnId)))))
+(if (i32.lt_u $chunkIdx 2)
+  (then (if (i32.lt_u $chunkIdx 1)
+    (then (call $__dispatch_chunk_0 $localIdx $curState))
+    (else (call $__dispatch_chunk_1 $localIdx $curState))))
+  (else ...))
 
-(func $__dispatch_chunk_0 (param $fnId i32)
-  ;; Compact 64-way br_table:
-  ;;   1. Load typed params from Staging Area mem1[0..]
-  ;;      (only when gState == 0; pass dummy 0 on rewind!)
+(func $__dispatch_chunk_0 (param $localIdx i32) (param $curState i32)
+  ;; Compact 64-way br_table (max block nesting ≤ 65):
+  ;;   1. If $curState == 0, load typed params from Staging Area mem1[0..]
+  ;;      (on rewind, pass dummy zeros — prologue pops real locals!)
   ;;   2. Call target function $f
-  ;;   3. If gState == 0 (normal return), store typed
-  ;;      results into Staging Area mem1[0..]
-  (br_table $f0 $f1 ... $f63 $default (local.get $fnId)))</code></pre>
+  ;;   3. If $gState == 0 (normal return), store typed results
+  ;;      into Staging Area mem1[0..] (via per-type scratch locals)
+  (br_table $f0 $f1 ... $f63 $default (local.get $localIdx)))</code></pre>
               </div>
             </div>
           </div>
@@ -526,12 +547,12 @@ if ($gState == 0 || $callIdx == 1) {
           <div class="stage-header">
             <div>
               <div class="stage-title">Elastic Linear Stack Live Execution Simulator</div>
-              <div class="stage-subtitle">Exact 4-state protocol simulation matching <code>Codegen.lean</code> (Native Stack + <code>memory[1]</code> + Global Registers)</div>
+              <div class="stage-subtitle" id="simScenarioFormula"><code>sum(n) = n ? n + sum(n - 1) : 0</code> → <code>sum(7) = 28</code> · Modern Exnref EH mode</div>
             </div>
             <div class="segmented" role="tablist" aria-label="Workload scenario">
-              <button type="button" class="active" data-scenario="sum">Direct: sum(7)</button>
-              <button type="button" data-scenario="mutual">Mutual: even(6) ↔ odd(5)</button>
-              <button type="button" data-scenario="throw">C++ Exception Across Segments</button>
+              <button type="button" role="tab" aria-selected="true" class="active" data-scenario="sum">Direct: sum(7)</button>
+              <button type="button" role="tab" aria-selected="false" data-scenario="mutual">Mutual: even_sum(6) ↔ odd_sum(5)</button>
+              <button type="button" role="tab" aria-selected="false" data-scenario="throw">C++ Exception Across Segments</button>
             </div>
           </div>
 
@@ -638,7 +659,7 @@ if ($gState == 0 || $callIdx == 1) {
         <p>
           Spilling a toy Fibonacci function is easy. Making the transformation sound across a 104 MiB multi-threaded
           C++20 runtime with shared memory, function-pointer tables, JS host callbacks, and C++ RAII destructors
-          requires solving five subtle invariants:
+          requires solving four core invariants:
         </p>
       </div>
 
@@ -669,8 +690,9 @@ if ($gState == 0 || $callIdx == 1) {
             <p>
               In WebAssembly, <strong>Wasm locals cannot have their address taken</strong>. Clang/LLVM already places
               every address-taken variable onto the C shadow stack in <code>memory[0]</code>. Because Elastic Stack
-              <em>never moves, copies, or touches <code>memory[0]</code></em> (verified by Theorem ES-4), every C/C++
-              pointer to a stack variable remains 100% valid across thousands of unwind/rewind cycles!
+              <em>never moves, copies, or touches <code>memory[0]</code></em> (verified by Theorem <code>ES-5</code>,
+              <code>validateElasticModule_mem0_isolation</code>), every C/C++ pointer to a stack variable remains 100%
+              valid across thousands of unwind/rewind cycles!
             </p>
           </div>
 
@@ -698,14 +720,20 @@ if ($gState == 0 || $callIdx == 1) {
               Both Legacy Wasm EH (<code>try</code>/<code>catch</code>/<code>catch_all</code>/<code>rethrow</code>,
               including multi-tag payloads) and Modern Exnref EH (<code>try_table</code>/<code>catch_all_ref</code>/
               <code>throw_ref</code>) are supported. When a child segment throws, the trampoline catches it, saves the
-              exception into <code>gPendingTag</code>+<code>mem1[0]</code> (or <code>gPendingExn</code>), sets
-              <code>gState = 3</code>, and rewinds the parent segment right back to the leaf <code>callIdx</code>—where
-              re-throwing triggers the exact enclosing <code>try</code> block and C++ RAII destructors!
+              exception into <code>gPendingTag</code>+<code>mem1[0]</code> (Legacy) or <code>gPendingExn</code>
+              (Modern), sets <code>gState = 3</code>, and rewinds the parent segment right back to the leaf
+              <code>callIdx</code>—where re-throwing triggers the exact enclosing <code>try</code> block and C++ RAII
+              destructors!
             </p>
             <p>
-              Inside non-hoisted <code>catch_all + rethrow</code> arms, <code>isolateCallsForRethrow</code> tracks
-              structured block depth (including <code>delegate</code> and mixed <code>br_table</code>) so
-              <code>gDepth</code> is restored on every exit path.
+              <em>Important ABI nuance</em> (<code>Codegen.lean:787-793</code>): under Legacy Wasm EH
+              (<code>-sWASM_LEGACY_EXCEPTIONS=1</code>), the trampoline catches all declared Wasm tags
+              (<code>__cpp_exception</code>, <code>__c_longjmp</code>), whereas foreign JS exceptions bypass the
+              trampoline straight to <code>export_wrap</code>; unwinding foreign JS exceptions through parent-segment
+              RAII destructors requires Modern Exnref EH (<code>-sWASM_LEGACY_EXCEPTIONS=0</code>). Inside non-hoisted
+              <code>catch_all + rethrow</code> arms, <code>isolateCallsForRethrow</code> tracks structured block depth
+              (including <code>delegate</code> and mixed <code>br_table</code>) to restore <code>gDepth</code> on every
+              exit path.
             </p>
           </div>
         </div>
@@ -793,26 +821,37 @@ if ($gState == 0 || $callIdx == 1) {
         <span class="section-num">07 · Formal Proofs &amp; Honest Adversarial Audit</span>
         <h2>What Lean 4 Proves—and Five Live Bugs Uncovered Beyond the Proof Boundary</h2>
         <p>
-          <code>LeanEmscripten/Proofs/ElasticStack.lean</code> contains <strong>12 machine-checked Lean 4 theorems</strong>
-          (<code>ES-1</code> through <code>ES-12</code>, zero <code>sorry</code>, standard kernel axioms only). Being
-          rigorous about <em>what those theorems actually cover—and what they do not</em>—is essential for engineering
-          trust:
+          <code>LeanEmscripten/Proofs/ElasticStack.lean</code> contains <strong>18 public machine-checked Lean 4
+          theorems</strong> (zero <code>sorry</code>, zero <code>native_decide</code>, standard kernel axioms only).
+          Being rigorous about <em>which theorems target actual production functions vs. abstract models</em> is
+          essential for engineering trust:
         </p>
         <ul>
           <li>
-            <strong>Directly proved over production code (Strongest guarantees):</strong>
-            <code>ES-4</code> (Memory 0 isolation via <code>validateElasticModule</code>: every appended runtime/trampoline/wrapper instruction only touches <code>spillMemIdx</code>),
-            <code>ES-7</code> (<code>ELASTIC_STACK_MAX_TARGETS</code> fail-closed),
-            <code>ES-10</code>/<code>ES-11</code> (<code>canReenter</code> closure &amp; depth-isolation soundness on the target graph), and
-            <code>ES-12</code> (<code>ELASTIC_STACK_ONLY</code> unmatched-glob fail-closed guardrail).
+            <strong>9 Direct Production Theorems (proved directly over <code>Wasm/ElasticStack*.lean</code>):</strong>
+            <code>ES-1</code> (<code>allStorableTypes_append</code>),
+            <code>ES-2</code> (<code>applyElasticStackPass_noop_of_empty_targets</code>),
+            <code>ES-4</code> (<code>validateElasticStructural_sound</code>: imports, data segments, 1 appended private spill memory, export signatures),
+            <code>ES-5</code> (<code>validateElasticModule_mem0_isolation</code>: every generated runtime/trampoline/wrapper instruction only touches <code>spillMemIdx</code>),
+            <code>ES-6</code> (<code>computeEnsureGrowPlan_sound</code>: <code>u32</code> overflow &amp; slab-growth capacity arithmetic),
+            <code>ES-7</code> (<code>applyElasticStackPass_maxTargets_failClosed</code>),
+            <code>ES-10</code> (<code>emitElasticTailCall_restores_depth</code>),
+            <code>ES-11</code> (<code>findUnmatchedElasticOnlyPatterns_empty_of_onlyList_empty</code>), and
+            <code>ES-12</code> (<code>applyElasticStackPass_onlyList_unmatched_failClosed</code>).
           </li>
           <li>
-            <strong>Proved over an abstract model (Gap to production bytecode):</strong>
-            <code>ES-1</code>/<code>2</code>/<code>3</code>/<code>5</code>/<code>6</code>/<code>8</code>/<code>9</code>
-            prove LIFO frame round-trip and segmented CEK-machine equivalence on an <em>abstract</em>
-            <code>CallExpr</code> language—not a direct bytecode simulation of <code>flattenToASStmt</code>,
-            <code>emitElasticStmtsFuel</code>, <code>buildBoundaryWrapperBody</code>, or cross-pass interactions with
-            <code>Optimize.lean</code> and <code>CtorEval.lean</code>.
+            <strong>9 Abstract Model &amp; Graph Theorems (gap to production bytecode):</strong>
+            <code>ES-3</code> (<code>elastic_singleSegment_roundtrip</code>, <code>elastic_multiSegment_roundtrip</code>)
+            proves LIFO stack round-trip on an abstract list model; Section 4’s four CEK theorems
+            (<code>stepElastic_depth_bound</code>, <code>runElasticSteps_depth_bound</code>,
+            <code>elastic_simulates_recursive_aux</code>, <code>elastic_equiv_and_bounded_depth</code>) prove
+            trace/exception equivalence and <code>peakDepth ≤ D_seg</code> on an abstract <code>CallExpr</code>
+            language; and <code>DirPath.trans</code>, <code>ES-8</code> (<code>virtualHub_reach_iff</code>), and
+            <code>ES-9</code> (<code>reentrant_pruning_sound</code>) prove graph reachability and pruning properties on
+            abstract predicates rather than directly over <code>computeElasticTargetSet</code> /
+            <code>computeCanReenterTarget</code>, <code>flattenToASStmt</code>, <code>emitElasticStmtsFuel</code>,
+            <code>buildBoundaryWrapperBody</code>, or cross-pass interactions with <code>Optimize.lean</code> and
+            <code>CtorEval.lean</code>.
           </li>
         </ul>
         <p>
@@ -933,7 +972,7 @@ if ($gState == 0 || $callIdx == 1) {
 
         <div class="callout warn">
           <div class="callout-title">Key Takeaway for Systems Verification</div>
-          Every single one of the five bugs above slipped past both the 12 Lean 4 theorems <em>and</em>
+          Every single one of the five bugs above slipped past both the 18 Lean 4 theorems <em>and</em>
           <code>validateElasticModule = true</code>—because they live at the exact seams between the abstract state
           machine and real WebAssembly edge cases (traps bypassing EH, multi-memory pass ordering, non-standard
           element segments, reference-typed indirect calls, and pre-pass inlining). Closing those seams alongside

@@ -67,8 +67,12 @@
 
     stage.querySelectorAll("[data-mode]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        stage.querySelectorAll("[data-mode]").forEach((b) => b.classList.remove("active"));
+        stage.querySelectorAll("[data-mode]").forEach((b) => {
+          b.classList.remove("active");
+          b.setAttribute("aria-selected", "false");
+        });
         btn.classList.add("active");
+        btn.setAttribute("aria-selected", "true");
         mode = btn.dataset.mode;
         render();
       });
@@ -87,19 +91,20 @@
       const depth = parseInt(slider.value, 10);
       depthVal.textContent = depth.toLocaleString();
 
-      // Memory 0 shadow stack grows gently with address-taken C++ locals (~64B/frame)
-      const mem0UsedBytes = depth * 64;
       const mem0LimitBytes = 8 * 1048576; // 8 MiB DEFAULT_PTHREAD_STACK_SIZE
-      const mem0Pct = Math.min(95, Math.max(4, (mem0UsedBytes / mem0LimitBytes) * 100));
-      fillMem0.style.height = mem0Pct.toFixed(1) + "%";
-      capMem0.innerHTML =
-        `__stack_pointer used: <strong>${formatBytes(mem0UsedBytes)}</strong> / 8.00 MiB<br>` +
-        `Elastic Stack writes to memory[0]: <strong>0 bytes</strong>`;
 
       if (mode === "standard") {
         dsegInfo.style.display = "none";
-        const nativeBytes = depth * FRAME_BYTES_NATIVE;
         const crashed = depth > BROWSER_LIMIT_FRAMES;
+        const effectiveDepth = crashed ? BROWSER_LIMIT_FRAMES : depth;
+        const mem0UsedBytes = effectiveDepth * 64;
+        const mem0Pct = Math.min(95, Math.max(3, (mem0UsedBytes / mem0LimitBytes) * 100));
+        fillMem0.style.height = mem0Pct.toFixed(1) + "%";
+        capMem0.innerHTML =
+          `__stack_pointer used${crashed ? " at crash" : ""}: <strong>${formatBytes(mem0UsedBytes)}</strong> / 8.00 MiB<br>` +
+          `Elastic Stack writes to memory[0]: <strong>0 bytes</strong>`;
+
+        const nativeBytes = depth * FRAME_BYTES_NATIVE;
         const pct = Math.min(100, (depth / (BROWSER_LIMIT_FRAMES / 0.82)) * 100);
 
         fillNative.style.height = Math.max(3, pct).toFixed(1) + "%";
@@ -107,7 +112,7 @@
         cardNative.classList.toggle("crashed", crashed);
 
         capNative.innerHTML =
-          `Active native frames: <strong>${depth.toLocaleString()}</strong> (~${formatBytes(nativeBytes)})<br>` +
+          `Needed native frames: <strong>${depth.toLocaleString()}</strong> (~${formatBytes(nativeBytes)})<br>` +
           `Status: <strong>${crashed ? "OVERFLOWED (> 512 KiB)" : "Within browser budget"}</strong>`;
 
         fillMem1.style.height = "0%";
@@ -117,7 +122,7 @@
           banner.className = "crash-banner err";
           banner.innerHTML =
             `<span>✗ CRASH at depth ${BROWSER_LIMIT_FRAMES.toLocaleString()}: <strong>RangeError: Maximum call stack size exceeded</strong></span>` +
-            `<span>memory[0] still has ${formatBytes(mem0LimitBytes - mem0UsedBytes)} free!</span>`;
+            `<span>memory[0] still had ${formatBytes(mem0LimitBytes - mem0UsedBytes)} free!</span>`;
         } else {
           banner.className = "crash-banner ok";
           banner.innerHTML =
@@ -126,12 +131,20 @@
         }
       } else {
         dsegInfo.style.display = "flex";
+        const mem0UsedBytes = depth * 64;
+        const mem0Pct = Math.min(95, Math.max(3, (mem0UsedBytes / mem0LimitBytes) * 100));
+        fillMem0.style.height = mem0Pct.toFixed(1) + "%";
+        capMem0.innerHTML =
+          `__stack_pointer used: <strong>${formatBytes(mem0UsedBytes)}</strong> / 8.00 MiB<br>` +
+          `Elastic Stack writes to memory[0]: <strong>0 bytes</strong>`;
+
         const segIdx = Math.floor((depth - 1) / D_SEG);
         const nativeInSeg = ((depth - 1) % D_SEG) + 1;
         const spilledFrames = Math.max(0, depth - nativeInSeg);
         const spilledBytes = spilledFrames === 0 ? 0 : 256 + spilledFrames * FRAME_BYTES_SPILL + segIdx * 4;
         const slabs = spilledBytes === 0 ? 0 : Math.ceil(spilledBytes / SLAB_BYTES);
         const allocatedBytes = slabs * SLAB_BYTES;
+        const maxCapBytes = 64 * 1048576;
 
         segCountVal.textContent = "#" + (segIdx + 1) + " (gSegDepth=" + segIdx + ")";
 
@@ -145,11 +158,11 @@
           `Native frames: <strong>${nativeInSeg} / ${D_SEG}</strong> (~${formatBytes(nativeInSeg * FRAME_BYTES_NATIVE)})<br>` +
           `Bounded <code>O(D_seg)</code> — <strong>${((nativeInSeg / BROWSER_LIMIT_FRAMES) * 100).toFixed(1)}%</strong> of browser cliff`;
 
-        const mem1Pct = Math.min(96, (spilledBytes / (4 * 1048576)) * 100);
-        fillMem1.style.height = (spilledFrames === 0 ? 0 : Math.max(6, mem1Pct)).toFixed(1) + "%";
+        const capPct = (spilledBytes / maxCapBytes) * 100;
+        fillMem1.style.height = (spilledFrames === 0 ? 0 : Math.max(3, capPct)).toFixed(1) + "%";
         capMem1.innerHTML =
-          `Spilled frames: <strong>${spilledFrames.toLocaleString()}</strong> (${formatBytes(spilledBytes)})<br>` +
-          `Slabs grown (<code>memory.grow 1</code>): <strong>${slabs} × 1 MiB</strong> (${formatBytes(allocatedBytes)} / 64 MiB cap)`;
+          `Spilled frames: <strong>${spilledFrames.toLocaleString()}</strong> (<code>gSp</code> = ${formatBytes(spilledBytes)}, ${capPct.toFixed(1)}% of 64 MiB cap)<br>` +
+          `Slabs grown (<code>memory.grow $1</code> × 16 pages): <strong>${slabs} × 1 MiB</strong> (${formatBytes(allocatedBytes)})`;
 
         banner.className = "crash-banner ok";
         banner.innerHTML =
@@ -198,7 +211,8 @@
       { from: "eval",    to: "leaf",    type: "direct" },
       { from: "bridge",  to: "cb",      type: "direct" },
       { from: "cb",      to: "eval",    type: "reenter", curve: -45 },
-      { from: "apply",   to: "refFn",   type: "direct" }
+      { from: "apply",   to: "refFn",   type: "direct", curve: -18 },
+      { from: "refFn",   to: "apply",   type: "reenter", curve: -18 }
     ];
 
     function classifyNode(id) {
@@ -207,7 +221,7 @@
           return {
             role: "hub",
             badge: "Virtual Signature Hub (O(V+E))",
-            detail: "Synthesized node <code>nFuncs + sigId</code> in <code>Target.lean</code>. Replaces an <code>O(N²)</code> indirect call clique with <code>O(V + E)</code> edges connecting <code>call_indirect</code> callers to address-taken callees of matching signature."
+            detail: "Synthesized vertex <code>nDef + sigId</code> in <code>Target.lean</code>. Replaces an <code>O(N²)</code> indirect call clique with <code>O(V + E)</code> edges connecting <code>call_indirect</code> callers to address-taken callees of matching signature."
           };
         }
         return {
@@ -283,18 +297,25 @@
       }
 
       if (id === "cb") {
+        if (mode === "indirect") {
+          return {
+            role: "depthIso",
+            badge: "Depth-Isolated Import / Callback (depthIsoWrap)",
+            detail: "In Default Indirect-SCC mode, <code>dispatch</code> is in <code>finalTargetSet</code> and calls <code>js_callback</code> directly. Because external imports have <code>canReenter = true</code>, <code>ElasticStack.lean:306-309</code> wraps <code>js_callback</code> in <code>depthIsoWrap</code>."
+          };
+        }
         return {
-          role: "depthIso",
-          badge: "Depth-Isolated Import / Callback (canReenter = true)",
-          detail: "External JS imports can re-enter Wasm exports at any time, so <code>canReenter[js_callback] = true</code>. Calls from instrumented targets go through <code>depthIsoWrap</code>, zeroing <code>gDepth</code> before leaving Wasm and restoring it on normal or exceptional return."
+          role: "untouched",
+          badge: "Untouched (Already Isolated at dispatch Boundary)",
+          detail: "<code>ElasticStack.lean:302-309</code> only wraps direct non-target callees of <code>finalTargetList</code>. Since <code>dispatch</code> is not a target here, <code>eval_expr → dispatch</code> already zeroes <code>gDepth</code> via <code>depthIsoWrap</code>, so <code>js_callback</code> needs no redundant wrapper!"
         };
       }
 
-      // refFn
+      // refFn — sits in cycle {apply_fn ↔ js_box_ref} but dropped by isStorableFunc!
       return {
         role: "dropped",
-        badge: "Non-Storable Signature (Cannot Be Target)",
-        detail: "Takes an <code>externref</code> parameter—non-storable in linear <code>memory[1]</code>, so <code>isStorableFunc</code> filters it out of <code>finalTargetSet</code>. If a non-storable function sits inside a recursive cycle, spilling breaks across it (see Audit Issue #61)."
+        badge: "Dropped from Cycle (Non-Storable + depthIsoWrap)",
+        detail: "Sits in the cycle <code>apply_fn ↔ js_box_ref</code>, but takes an <code>externref</code> parameter so <code>isStorableFunc</code> drops it from <code>finalTargetSet</code>. <code>apply_fn → js_box_ref</code> gets <code>depthIsoWrap</code> (zeroing <code>gDepth</code>) and <code>js_box_ref → apply_fn</code> hits <code>export_wrap</code>—breaking spilling across this cycle (see Audit Issue #61)!"
       };
     }
 
@@ -406,8 +427,8 @@
 
       // Mode summary footer
       const modeSummaries = {
-        indirect: "<strong>Default Indirect-SCC Mode:</strong> 4 targets instrumented (<code>eval_expr</code>, <code>apply_fn</code>, <code>dispatch</code>, <code>user_closure</code>). Complete for indirect recursion, but pulls every signature-matching table closure into the SCC.",
-        ignore: "<strong><code>-sELASTIC_STACK_IGNORE_INDIRECT=1</code>:</strong> 2 direct-SCC targets instrumented (<code>eval_expr</code>, <code>apply_fn</code>). <code>user_closure</code> stays 100% untouched; <code>dispatch</code> &amp; <code>js_callback</code> get lightweight <code>depthIsoWrap</code>; <code>hash_u64</code> gets zero wrappers.",
+        indirect: "<strong>Default Indirect-SCC Mode:</strong> 4 targets instrumented (<code>eval_expr</code>, <code>apply_fn</code>, <code>dispatch</code>, <code>user_closure</code>). <code>js_callback</code> &amp; dropped <code>js_box_ref</code> get <code>depthIsoWrap</code>; pure leaf <code>hash_u64</code> gets zero wrappers.",
+        ignore: "<strong><code>-sELASTIC_STACK_IGNORE_INDIRECT=1</code>:</strong> 2 direct-SCC targets instrumented (<code>eval_expr</code>, <code>apply_fn</code>). <code>user_closure</code> stays 100% untouched; <code>dispatch</code> gets <code>depthIsoWrap</code> (already isolating <code>js_callback</code>); <code>hash_u64</code> gets zero wrappers.",
         only: "<strong><code>-sELASTIC_STACK_ONLY=eval*,apply*</code>:</strong> O(N) surgical selection—exact 2 targets instrumented, zero call-graph blowup, <code>return_call_indirect</code> tail calls preserved, and link fails closed if any glob matches 0 functions."
       };
       footer.innerHTML = modeSummaries[mode];
@@ -415,8 +436,12 @@
 
     stage.querySelectorAll("[data-cg-mode]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        stage.querySelectorAll("[data-cg-mode]").forEach((b) => b.classList.remove("active"));
+        stage.querySelectorAll("[data-cg-mode]").forEach((b) => {
+          b.classList.remove("active");
+          b.setAttribute("aria-selected", "false");
+        });
         btn.classList.add("active");
+        btn.setAttribute("aria-selected", "true");
         mode = btn.dataset.cgMode;
         render();
       });
@@ -435,9 +460,13 @@
     const panes = stage.querySelectorAll(".code-pane");
     tabs.forEach((tab) => {
       tab.addEventListener("click", () => {
-        tabs.forEach((t) => t.classList.remove("active"));
+        tabs.forEach((t) => {
+          t.classList.remove("active");
+          t.setAttribute("aria-selected", "false");
+        });
         panes.forEach((p) => p.classList.remove("active"));
         tab.classList.add("active");
+        tab.setAttribute("aria-selected", "true");
         const target = document.getElementById(tab.dataset.tab);
         if (target) target.classList.add("active");
       });
@@ -454,18 +483,23 @@
 
     const CODE_LINES = [
       { id: "wrap",     text: "export_wrap: save gDepth; gDepth = 0; call root" },
-      { id: "pro_norm", text: "prologue [gState==0]: if (gDepth >= D_seg) → SPILL!" },
-      { id: "pro_inc",  text: "prologue [gState==0]: gDepth = entryDepth + 1" },
-      { id: "pro_rew",  text: "prologue [gState==2|3]: POP frame from memory[1]" },
-      { id: "call",     text: "call_site [callIdx=1]: invoke recursive callee" },
+      { id: "pro_inc",  text: "prologue [gState==0]: gDepth < D_seg → gDepth++" },
       { id: "leaf_hit", text: "depth_hit: stage args → mem1[0]; gState=1; ret 0" },
-      { id: "unwind",   text: "on gState==1: PUSH [callIdx,isLeaf,locals] → mem1" },
-      { id: "tramp_go", text: "trampoline: push rootFnId; loop dispatch(gNextFn)" },
-      { id: "base",     text: "base_case: return value (or throw Wasm exception!)" },
+      { id: "call",     text: "call_site [callIdx=1]: $retTmp = call callee" },
+      { id: "unwind",   text: "shared_epilogue [gState==1]: PUSH frame → mem1; ret 0" },
+      { id: "tramp_go", text: "trampoline: push rootFnId; loop dispatch($curFn)" },
+      { id: "base",     text: "base_case / exn: return value (or throw Wasm exn)" },
       { id: "tramp_rw", text: "trampoline: pop rootFnId; gState=2|3; rewind root" },
+      { id: "pro_rew",  text: "prologue [gState==2|3]: POP frame from memory[1]" },
       { id: "leaf_res", text: "leaf_resume: gState=0; load mem1[0] / throw_ref!" },
       { id: "ret",      text: "normal_ret: compute result; gDepth=entryDepth; ret" }
     ];
+
+    const SCENARIO_FORMULAS = {
+      sum:    "<code>sum(n) = n ? n + sum(n - 1) : 0</code> → <code>sum(7) = 28</code>",
+      mutual: "<code>even_sum(n) = n ? n + odd_sum(n-1) : 0</code> · <code>odd_sum(n) = 1 + even_sum(n-1)</code> → <code>even_sum(6) = 15</code>",
+      throw:  "<code>try { worker(5)..worker(1) throws cpp_err(404) } catch (e) { return e + 1000 }</code> → <code>1404</code> (Modern Exnref EH)"
+    };
 
     const STATE_LABELS = {
       0: { short: "0 (Norm)",  badge: "NORMAL",       cls: "s0" },
@@ -475,7 +509,7 @@
     };
 
     const ARG_BUF = 256;
-    const FRAME_SIZE = 24; // [callIdx(4) | isLeaf(4) | n(4) | s0(4) | s1(4) | pad(4)]
+    const FRAME_SIZE = 24; // [callIdx(4) | isLeaf(4) | n(4) | ret(4) | s0(4) | s1(4)]
     const MARKER_SIZE = 4;
 
     function buildTrace(scenario, dSeg) {
@@ -525,14 +559,17 @@
         });
       }
 
-      // Scenario definitions
-      // Each call produces fnName(n), calls child with n-1 until n==0 (or throws at n==1 for "throw")
-      const startN = scenario === "sum" ? 7 : scenario === "mutual" ? 6 : 6;
+      const startN = scenario === "sum" ? 7 : 6;
 
       function fnNameFor(n) {
         if (scenario === "sum") return "sum";
-        if (scenario === "mutual") return n % 2 === 0 ? "even_s" : "odd_s";
+        if (scenario === "mutual") return n % 2 === 0 ? "even_sum" : "odd_sum";
         return n === 6 ? "try_root" : "worker";
+      }
+
+      function fnIdLabelFor(fn) {
+        if (fn === "sum" || fn === "even_sum" || fn === "try_root") return `#0 (${fn})`;
+        return `#1 (${fn})`;
       }
 
       function combineVal(n, childVal) {
@@ -546,37 +583,31 @@
       nativeStack.push({ kind: "wrapper", label: `export_wrap_${rootFn}(${startN})`, meta: "root boundary" });
       snap("wrap", `Host JS calls export ${rootFn}(${startN}). export_wrap saves caller gDepth, zeroes gDepth=0, and invokes instrumented ${rootFn}(${startN}).`);
 
-      // Simulate full segmented execution iteratively!
-      // Maintain actual segment stack so our simulator is 100% mathematically exact for any D_seg!
-      // Each segment in `segments` holds { rootFn, rootN, frames: [{ fn, n, isLeaf }] }
       const segments = [];
       let curRootFn = rootFn;
       let curArgN = startN;
       let inTrampoline = false;
       let finalReturnValue = null;
 
-      // Helper: run one segment starting from (curRootFn, curArgN) at gDepth = 0
       function runNormalSegment(argN) {
         let curN = argN;
-        const localFrames = []; // active frames in THIS segment on native stack
+        const localFrames = [];
         while (true) {
           const fn = fnNameFor(curN);
-          // Depth check
           if (gDepth >= dSeg) {
             // HIT CEILING!
-            gNextFn = `${fn}(${curN})`;
+            gNextFn = fnIdLabelFor(fn);
             gIsLeaf = 1;
             gState = 1;
-            staging = `arg0 = ${curN} (for ${fn})`;
-            snap("leaf_hit", `DEPTH CEILING HIT! ${fn}(${curN}) sees gDepth=${gDepth} ≥ D_seg=${dSeg}. Stages arg ${curN} into mem1[0], sets gNextFn=${fn}, gIsLeaf=1, gState=1 (UNWIND), and returns dummy 0 immediately.`);
+            staging = `arg0 = ${curN}`;
+            snap("leaf_hit", `DEPTH CEILING HIT! ${fn}(${curN}) sees gDepth=${gDepth} ≥ D_seg=${dSeg}. Stages arg0=${curN} into mem1[0], sets gNextFn=${gNextFn}, gIsLeaf=1, gState=1 (UNWIND), and returns dummy 0 immediately.`);
 
             // Unwind every frame in localFrames (deepest first -> LIFO!)
+            // Pop native frame & restore gDepth/gIsLeaf atomically with the memory[1] push so frames are never double-counted!
             const spilledHere = [];
             while (localFrames.length > 0) {
               const f = localFrames.pop();
               const isLeafFrame = gIsLeaf;
-              // Mark unwinding on native stack then pop
-              nativeStack[nativeStack.length - 1].status = "unwinding";
               const addr = gSp;
               gSp += FRAME_SIZE;
               spillStack.push({
@@ -588,10 +619,10 @@
                 text: `${f.fn}(n=${f.n}) · callIdx=1 · isLeaf=${isLeafFrame}`
               });
               spilledHere.push({ fn: f.fn, n: f.n, isLeaf: isLeafFrame });
-              snap("unwind", `Unwinding ${f.fn}(${f.n}): sees gState==1, pushes [callIdx=1, isLeaf=${isLeafFrame}, n=${f.n}] to memory[1] @ ${addr}B (gSp→${gSp}B), sets gIsLeaf=0, restores gDepth=${f.entryDepth}, returns dummy 0.`);
               nativeStack.pop();
               gDepth = f.entryDepth;
               gIsLeaf = 0;
+              snap("unwind", `Shared unwind epilogue in ${f.fn}(${f.n}): pushes [callIdx=1, isLeaf=${isLeafFrame}, n=${f.n}] to memory[1] @ ${addr}B (gSp→${gSp}B), resets gIsLeaf=0, restores gDepth=${gDepth}, and pops native stack returning dummy 0.`);
             }
             return { outcome: "spilled", nextN: curN, spilledFrames: spilledHere };
           }
@@ -608,25 +639,19 @@
           });
           snap("pro_inc", `Normal entry into ${fn}(${curN}): gDepth=${entryDepth} < D_seg=${dSeg}, increments gDepth→${gDepth}.`);
 
-          // Check base case / throw case
           if (scenario === "throw" && curN === 1) {
-            // Throw exception!
             nativeStack[nativeStack.length - 1].status = "throwing";
-            snap("base", `EXCEPTION THROWN inside ${fn}(1)! Executes Wasm throw $cpp_err (payload=404). Unwinds active native segment up to the trampoline catch handler!`);
-            // Native exception unwinds active segment frames cleanly
+            snap("base", `EXCEPTION THROWN inside ${fn}(1)! Executes Wasm throw $cpp_err(404). Uncaught frames unwind directly off the native stack to the trampoline's try_table catch_all_ref (gDepth stays ${gDepth} until caught)!`);
             while (localFrames.length > 0) {
               localFrames.pop();
               nativeStack.pop();
             }
-            gDepth = 0;
             return { outcome: "thrown", payload: 404 };
           }
 
           if (curN === 0) {
-            // Normal base case!
             let retVal = 0;
             snap("base", `Base case reached in ${fn}(0)! Returns 0 directly—now unwinding this final native segment normally.`);
-            // Unwind localFrames normally computing return value
             while (localFrames.length > 0) {
               const f = localFrames.pop();
               if (f.n !== 0) {
@@ -639,7 +664,6 @@
             return { outcome: "returned", value: retVal };
           }
 
-          // Otherwise, recurse to curN - 1
           snap("call", `${fn}(${curN}) reaches guarded call site [callIdx=1] and calls ${fnNameFor(curN - 1)}(${curN - 1}).`);
           curN -= 1;
         }
@@ -649,30 +673,28 @@
       let res = runNormalSegment(curArgN);
 
       if (res.outcome === "spilled") {
-        // export_wrap sees gState == 1 -> pushes rootFnId marker and enters FLAT TRAMPOLINE!
         const markerAddr = gSp;
         gSp += MARKER_SIZE;
         spillStack.push({
           kind: "marker",
           addr: markerAddr,
-          text: `rootFnId = ${curRootFn} (seg #0)`
+          text: `rootFnId = ${fnIdLabelFor(curRootFn)} (seg #0)`
         });
         gSegDepth += 1;
         segments.push({ rootFn: curRootFn, frames: res.spilledFrames });
 
         nativeStack.push({ kind: "trampoline", label: "__elastic_trampoline()", meta: "flat O(1) loop" });
         inTrampoline = true;
-        snap("tramp_go", `export_wrap sees gState==1! Pushes rootFnId=${curRootFn} marker @ ${markerAddr}B, increments gSegDepth→${gSegDepth}, and enters flat iterative __elastic_trampoline() loop.`);
+        snap("tramp_go", `export_wrap sees gState==1! Pushes rootFnId=${fnIdLabelFor(curRootFn)} marker @ ${markerAddr}B, increments gSegDepth→${gSegDepth}, and calls flat iterative __elastic_trampoline(${gNextFn}).`);
 
         curRootFn = fnNameFor(res.nextN);
         curArgN = res.nextN;
 
-        // Iterative trampoline loop!
         while (true) {
           gState = 0;
           gDepth = 0;
           gNextFn = "—";
-          snap("tramp_go", `Trampoline dispatches next segment root ${curRootFn}(${curArgN}) via 64-way br_table chunk, reading arg ${curArgN} from Staging Area mem1[0].`);
+          snap("tramp_go", `Trampoline sets gDepth=0, gState=0 and dispatches ${fnIdLabelFor(curRootFn)} via 64-way br_table chunk, loading arg0=${curArgN} from Staging Area mem1[0].`);
           staging = "empty";
 
           const segRes = runNormalSegment(curArgN);
@@ -683,44 +705,39 @@
             spillStack.push({
               kind: "marker",
               addr: mAddr,
-              text: `rootFnId = ${curRootFn} (seg #${segments.length})`
+              text: `rootFnId = ${fnIdLabelFor(curRootFn)} (seg #${segments.length})`
             });
             gSegDepth += 1;
             segments.push({ rootFn: curRootFn, frames: segRes.spilledFrames });
             curRootFn = fnNameFor(segRes.nextN);
             curArgN = segRes.nextN;
-            snap("tramp_go", `Child segment ALSO hit D_seg=${dSeg}! Trampoline pushes rootFnId=${segments[segments.length - 1].rootFn} @ ${mAddr}B (gSegDepth→${gSegDepth}) and loops iteratively—zero extra trampoline stack frames!`);
+            snap("tramp_go", `Child segment ALSO hit D_seg=${dSeg}! Trampoline pushes rootFnId=${fnIdLabelFor(segments[segments.length - 1].rootFn)} @ ${mAddr}B (gSegDepth→${gSegDepth}) and loops iteratively—zero extra trampoline stack frames!`);
             continue;
           }
 
-          // Child segment finished (returned OR threw)! Now rewind parent segments LIFO!
           let curVal = segRes.outcome === "returned" ? segRes.value : null;
           let isThrow = segRes.outcome === "thrown";
           let exnPayload = segRes.outcome === "thrown" ? segRes.payload : null;
 
           if (isThrow) {
-            gPendingExn = `cpp_err(${exnPayload})`;
-            staging = `exn payload = ${exnPayload}`;
+            gPendingExn = `exnref(#${exnPayload})`;
+            staging = "empty (Exnref uses $gPendingExn)";
             gState = 3;
-            snap("tramp_rw", `Trampoline catches Wasm exception cpp_err(${exnPayload})! Stores it in gPendingExn and switches to gState=3 (REWIND-THROW).`);
+            snap("tramp_rw", `Trampoline's catch_all_ref catches cpp_err(${exnPayload})! Stashes the exnref in $gPendingExn (mem1[0] untouched) and prepares curState=3 (REWIND-THROW).`);
           } else {
             staging = `ret0 = ${curVal}`;
             gState = 2;
-            snap("tramp_rw", `Child segment finished with result ${curVal}! Chunk dispatcher stores ${curVal} into Staging Area mem1[0]. Trampoline switches to gState=2 (REWIND-RET).`);
+            snap("tramp_rw", `Child segment finished with result ${curVal}! Chunk dispatcher stores ${curVal} into Staging Area mem1[0]. Trampoline prepares curState=2 (REWIND-RET).`);
           }
 
-          // Rewind segments one by one until all spilled segments are done (or caught!)
           while (segments.length > 0) {
             const parentSeg = segments.pop();
-            // Pop rootFnId marker
             spillStack.pop();
             gSp -= MARKER_SIZE;
             gSegDepth -= 1;
             gDepth = 0;
-            snap("tramp_rw", `Trampoline pops rootFnId=${parentSeg.rootFn} marker (gSp→${gSp}B, gSegDepth→${gSegDepth}) and re-enters ${parentSeg.rootFn} in ${isThrow ? "REWIND-THROW (gState=3)" : "REWIND-RET (gState=2)"} mode.`);
+            snap("tramp_rw", `Trampoline pops rootFnId=${fnIdLabelFor(parentSeg.rootFn)} marker (gSp→${gSp}B, gSegDepth→${gSegDepth}), zeroes gDepth=0, and re-enters ${parentSeg.rootFn} in ${isThrow ? "REWIND-THROW (gState=3)" : "REWIND-RET (gState=2)"} mode.`);
 
-            // Reconstruct the parent segment's native frames from bottom to leaf by popping LIFO from spillStack!
-            // Note: parentSeg.frames was pushed deepest-first, so LIFO pops outermost-first!
             const rebuilt = [];
             for (let idx = parentSeg.frames.length - 1; idx >= 0; idx--) {
               const f = parentSeg.frames[idx];
@@ -738,41 +755,39 @@
               snap("pro_rew", `Rewind prologue of ${f.fn}(${f.n}): pops frame from memory[1] (gSp→${gSp}B, callIdx=1, isLeaf=${f.isLeaf}), increments gDepth→${gDepth}, jumps straight to callIdx=1.`);
             }
 
-            // Leaf frame resumes!
             const leafFrame = rebuilt[rebuilt.length - 1];
             if (isThrow) {
               gState = 0;
-              snap("leaf_res", `Leaf frame ${leafFrame.fn}(${leafFrame.n}) sees isLeaf==1 & gState==3! Resets gState=0 and executes throw_ref $gPendingExn right at callIdx=1 inside the original Wasm try scope!`);
-              // Unwind rebuilt frames up until try_root catches it (or trampoline re-catches it)!
+              snap("leaf_res", `Leaf frame ${leafFrame.fn}(${leafFrame.n}) sees isLeaf==1 & gState==3! Resets gState=0 and calls $__rethrow_pending() → throw_ref $gPendingExn right at callIdx=1 inside the original Wasm try scope!`);
               let caught = false;
               while (rebuilt.length > 0) {
                 const f = rebuilt.pop();
                 if (f.fn === "try_root") {
-                  // CAUGHT BY C++ TRY/CATCH AT DEPTH 1!
                   caught = true;
                   gPendingExn = "null";
                   staging = "empty";
-                  curVal = exnPayload + 1000; // catch handler returns 1404!
+                  curVal = exnPayload + 1000;
+                  // emitRestoreDepthInCatch sets gDepth := entryDepth + 1 (Codegen.lean:157-158)!
+                  gDepth = f.entryDepth + 1;
                   nativeStack[nativeStack.length - 1].status = "normal";
                   nativeStack[nativeStack.length - 1].meta = "CATCH handler!";
-                  snap("ret", `C++ catch(cpp_err) in try_root(6) CATCHES cpp_err(${exnPayload}) across spilled segments! Runs recovery handler and returns ${curVal}.`);
+                  snap("ret", `C++ catch(cpp_err) in try_root(6) CATCHES cpp_err(${exnPayload}) across spilled segments! Runs emitRestoreDepthInCatch (gDepth→${gDepth}) and computes recovery return ${curVal}.`);
                   nativeStack.pop();
                   gDepth = f.entryDepth;
+                  snap("ret", `try_root(6) exits normally returning ${curVal} (gDepth restored to ${gDepth}).`);
                   isThrow = false;
                   break;
                 } else {
                   nativeStack.pop();
-                  gDepth = f.entryDepth;
-                  snap("base", `Exception propagates out of ${f.fn}(${f.n}) (running any RAII destructors) → gDepth=${gDepth}.`);
+                  // Note: uncaught Wasm frames skip normalRet, so gDepth stays stale until caught or trampoline resets it!
+                  snap("base", `Exception unwinds past uncaught ${f.fn}(${f.n}) (running any RAII catch_all cleanup; gDepth remains ${gDepth} until a catch handler or trampoline resets it).`);
                 }
               }
               if (!caught) {
-                // Re-caught by trampoline for next outer segment!
                 gState = 3;
-                snap("tramp_rw", `No try handler in this segment — trampoline catches cpp_err(${exnPayload}) again and sets gState=3 to rewind the next outer segment!`);
+                snap("tramp_rw", `No handler in this segment — trampoline's catch_all_ref catches cpp_err(${exnPayload}) again and sets curState=3 to rewind the next outer segment!`);
               }
             } else {
-              // Normal rewind return!
               gState = 0;
               staging = "empty";
               nativeStack[nativeStack.length - 1].status = "normal";
@@ -789,7 +804,7 @@
               if (segments.length > 0) {
                 staging = `ret0 = ${curVal}`;
                 gState = 2;
-                snap("tramp_rw", `Parent segment completed with result ${curVal}! Stages ${curVal} into mem1[0] and returns to trampoline to rewind the next outer segment.`);
+                snap("tramp_rw", `Parent segment completed with result ${curVal}! Chunk dispatcher stages ${curVal} into mem1[0] and returns to trampoline to rewind the next outer segment.`);
               }
             }
           }
@@ -798,7 +813,6 @@
           break;
         }
 
-        // Exit trampoline & export_wrap
         if (inTrampoline) {
           nativeStack.pop();
         }
@@ -810,6 +824,7 @@
       gState = 0;
       gDepth = 0;
       gSegDepth = 0;
+      staging = "empty";
       resultBadge = `returned ${finalReturnValue}`;
       snap("ret", `DONE! export_wrap returns final result ${finalReturnValue} to host JS. Native stack depth NEVER exceeded D_seg=${dSeg}, memory[1] is completely empty (gSp=${ARG_BUF}B), and memory[0] was never touched.`);
 
@@ -824,6 +839,7 @@
     let stepIdx = 0;
     let timer = null;
 
+    const formulaEl = document.getElementById("simScenarioFormula");
     const playBtn = document.getElementById("simPlayBtn");
     const prevBtn = document.getElementById("simPrevBtn");
     const nextBtn = document.getElementById("simNextBtn");
@@ -866,7 +882,10 @@
     }
 
     function startPlay() {
-      if (stepIdx >= trace.length - 1) stepIdx = 0;
+      if (stepIdx >= trace.length - 1) {
+        stepIdx = 0;
+        renderStep();
+      }
       playBtn.textContent = "⏸ Pause";
       timer = setInterval(() => {
         if (stepIdx < trace.length - 1) {
@@ -885,6 +904,7 @@
       stepIdx = 0;
       dsegVal.textContent = String(dSeg);
       ceilingLabel.textContent = `max target depth = ${dSeg}`;
+      if (formulaEl) formulaEl.innerHTML = SCENARIO_FORMULAS[scenario];
       renderStep();
     }
 
@@ -932,13 +952,11 @@
       const prev = stepIdx > 0 ? trace[stepIdx - 1] : null;
       const stInfo = STATE_LABELS[s.gState];
 
-      // Narrative banner
       narrative.className = "sim-narrative " + stInfo.cls;
       phaseBadge.textContent = stInfo.badge;
       narrationText.textContent = s.narration;
       stepCounter.textContent = `Step ${stepIdx + 1} / ${trace.length}`;
 
-      // Global registers with change flash
       const regValues = {
         gState: stInfo.short,
         gDepth: `${s.gDepth} / ${dSeg}`,
@@ -964,7 +982,6 @@
         cell.classList.toggle("changed", Boolean(prevValues && prevValues[key] !== regValues[key]));
       }
 
-      // Native call stack
       nativeCountEl.textContent = `target depth ${s.natDepth}/${dSeg}`;
       if (s.nativeStack.length === 0) {
         nativeStackEl.innerHTML = `<div class="spill-empty">Native Wasm stack unwound cleanly (returned to JS)</div>`;
@@ -977,7 +994,6 @@
           .join("");
       }
 
-      // Private memory[1] spill stack
       const frameCount = s.spillStack.filter((x) => x.kind === "frame").length;
       const markerCount = s.spillStack.filter((x) => x.kind === "marker").length;
       spillCountEl.textContent = `${frameCount} frames · ${markerCount} markers`;
@@ -996,21 +1012,18 @@
           .join("");
       }
 
-      // Code trace panel
       resultBadgeEl.textContent = s.resultBadge;
       codeTraceEl.innerHTML = CODE_LINES.map((ln) => {
         const isActive = ln.id === s.lineId;
         return `<div class="trace-line ${stInfo.cls}${isActive ? " active" : ""}">${isActive ? "▸ " : "  "}${ln.text}</div>`;
       }).join("");
 
-      // Transport buttons
       prevBtn.disabled = stepIdx === 0;
       nextBtn.disabled = stepIdx >= trace.length - 1;
 
       renderSparkline();
     }
 
-    // Event bindings
     playBtn.addEventListener("click", () => {
       if (timer) stopPlay();
       else startPlay();
@@ -1035,8 +1048,12 @@
 
     stage.querySelectorAll("[data-scenario]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        stage.querySelectorAll("[data-scenario]").forEach((b) => b.classList.remove("active"));
+        stage.querySelectorAll("[data-scenario]").forEach((b) => {
+          b.classList.remove("active");
+          b.setAttribute("aria-selected", "false");
+        });
         btn.classList.add("active");
+        btn.setAttribute("aria-selected", "true");
         scenario = btn.dataset.scenario;
         rebuild();
       });
