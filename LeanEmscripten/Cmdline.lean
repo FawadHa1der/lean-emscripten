@@ -319,6 +319,21 @@ def parseSArgs (sArgs : Array String) : Array (String × String) := Id.run do
     out := out.push (key, val2)
   return out
 
+/-- Pure helper negating `-pthread` (`-no-pthread`, `-mno-pthread`, or `-sUSE_PTHREADS=0`, upstream `#27723`):
+    disables `PTHREADS` and clears `SHARED_MEMORY` unless the user explicitly configured
+    `SHARED_MEMORY` or enabled `WASM_WORKERS`. Directly proved in `Proofs/DriverAndAbi.lean`. -/
+def applyPthreadNegation (st : SettingsManager) : SettingsManager :=
+  let st1 := st.setRaw "PTHREADS" (.bool false)
+  if st1.userSettings.contains "SHARED_MEMORY" || st1.getBool "WASM_WORKERS" then
+    st1
+  else
+    st1.setRaw "SHARED_MEMORY" (.bool false)
+
+/-- Strip forwarded `-pthread` flags from `newArgs` when `-no-pthread` / `-mno-pthread` / `-sUSE_PTHREADS=0`
+    disables pthreads, preventing stale `-pthread` flags from reaching Clang. -/
+def stripPthreadArgs (args : Array String) : Array String :=
+  args.filter (· != "-pthread")
+
 /-- Apply parsed user `-s` settings onto `SettingsManager` with full upstream validation & side effects. -/
 def applyUserSettings (s : SettingsManager) (diag : DiagnosticsState) (pairs : Array (String × String))
     (warnDeprecated : Bool := true) : IO SettingsManager := do
@@ -386,7 +401,7 @@ def applyUserSettings (s : SettingsManager) (diag : DiagnosticsState) (pairs : A
       if parsedVal.asBool then
         st := st.setRaw "PTHREADS" (.int 1) |>.setRaw "SHARED_MEMORY" (.int 1)
       else
-        st := st.setRaw "PTHREADS" (.int 0)
+        st := applyPthreadNegation st
     else if lookupKey == "EXPORTED_FUNCTIONS" then
       st := st.setRaw "USER_EXPORTS" (st.get "EXPORTED_FUNCTIONS")
     else if lookupKey == "JSPI" then
@@ -847,6 +862,10 @@ def parseArguments (cfg : Config) (diag : DiagnosticsState) (fm : FeatureMatrix)
       st := st.setRaw "PTHREADS" (.bool true) |>.setRaw "SHARED_MEMORY" (.bool true)
       newArgs := newArgs.push arg
       i := i + 1; continue
+    if arg == "-no-pthread" || arg == "-mno-pthread" then
+      st := applyPthreadNegation st
+      newArgs := stripPthreadArgs newArgs
+      i := i + 1; continue
     if arg == "-fopenmp" || arg == "-fopenmp=libomp" then
       opts := { opts with openmp := true }
       st := st.setRaw "PTHREADS" (.bool true) |>.setRaw "SHARED_MEMORY" (.bool true)
@@ -982,6 +1001,8 @@ def parseArguments (cfg : Config) (diag : DiagnosticsState) (fm : FeatureMatrix)
   -- Apply -s user settings
   let sPairs := parseSArgs opts.sArgs
   st ← applyUserSettings st diag1 sPairs warnDeprecated
+  if !st.getBool "PTHREADS" then
+    newArgs := stripPthreadArgs newArgs
 
   -- `-shared` defaults `SIDE_MODULE=1` unless user explicitly configured `SIDE_MODULE`
   if opts.shared then

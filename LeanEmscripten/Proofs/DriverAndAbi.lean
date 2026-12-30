@@ -538,4 +538,75 @@ theorem libstandalonewasm_defines_complete (memGrow isPure nocatch : Bool)
   cases memGrow <;> cases isPure <;> cases nocatch <;>
     simp [libstandalonewasmExtraCflags]
 
+private theorem setRaw_userSettings (st : SettingsManager) (k : String) (v : SettingValue) :
+    (st.setRaw k v).userSettings = st.userSettings := by
+  unfold SettingsManager.setRaw
+  dsimp only
+  split <;> simp
+
+private theorem setRaw_getBool_self (st : SettingsManager) (k : String) (b : Bool)
+    (hNoAlt : st.reverseAltNames.getD k #[] = #[]) :
+    (st.setRaw k (.bool b)).getBool k = b := by
+  unfold SettingsManager.getBool SettingsManager.get SettingsManager.setRaw
+  dsimp only
+  split <;> simp [hNoAlt, SettingValue.asBool, SettingValue.isTruthy]
+
+private theorem setRaw_getBool_ne (st : SettingsManager) (k1 k2 : String) (v : SettingValue)
+    (hNe : k1 ≠ k2) (hNoAlt : st.reverseAltNames.getD k1 #[] = #[]) :
+    (st.setRaw k1 v).getBool k2 = st.getBool k2 := by
+  unfold SettingsManager.getBool SettingsManager.get SettingsManager.setRaw
+  dsimp only
+  have hBeq : (k1 == k2) = false := beq_false_of_ne hNe
+  split <;> simp [hNoAlt, Std.HashMap.getD_insert, hBeq]
+
+/-- **Theorem DA-10a (`applyPthreadNegation` Disables `PTHREADS` and Implicit `SHARED_MEMORY`, upstream `#27723`)**:
+For EVERY `SettingsManager` `st` with no reverse alias collisions on `PTHREADS`/`SHARED_MEMORY`:
+1. `(applyPthreadNegation st).getBool "PTHREADS" = false` ALWAYS.
+2. When neither `SHARED_MEMORY` was explicitly set by the user nor `WASM_WORKERS` is enabled,
+   `(applyPthreadNegation st).getBool "SHARED_MEMORY" = false`. -/
+theorem applyPthreadNegation_disables_pthreads (st : SettingsManager)
+    (hNoAltPt : st.reverseAltNames.getD "PTHREADS" #[] = #[])
+    (hNoAltSm : st.reverseAltNames.getD "SHARED_MEMORY" #[] = #[])
+    (hNoUserSm : st.userSettings.contains "SHARED_MEMORY" = false)
+    (hNoWorkers : (st.setRaw "PTHREADS" (.bool false)).getBool "WASM_WORKERS" = false) :
+    (applyPthreadNegation st).getBool "PTHREADS" = false ∧
+    (applyPthreadNegation st).getBool "SHARED_MEMORY" = false := by
+  have hCond :
+      ((st.setRaw "PTHREADS" (.bool false)).userSettings.contains "SHARED_MEMORY" ||
+       (st.setRaw "PTHREADS" (.bool false)).getBool "WASM_WORKERS") = false := by
+    rw [setRaw_userSettings, hNoUserSm, hNoWorkers]; rfl
+  have hRevSm : (st.setRaw "PTHREADS" (.bool false)).reverseAltNames.getD "SHARED_MEMORY" #[] = #[] := by
+    have hEq : (st.setRaw "PTHREADS" (.bool false)).reverseAltNames = st.reverseAltNames := by
+      unfold SettingsManager.setRaw; dsimp only; split <;> simp
+    rw [hEq, hNoAltSm]
+  unfold applyPthreadNegation
+  dsimp only
+  rw [hCond]
+  simp only [Bool.false_eq_true, ↓reduceIte]
+  constructor
+  · rw [setRaw_getBool_ne _ "SHARED_MEMORY" "PTHREADS" _ (by decide) hRevSm]
+    exact setRaw_getBool_self st "PTHREADS" false hNoAltPt
+  · exact setRaw_getBool_self _ "SHARED_MEMORY" false hRevSm
+
+/-- **Theorem DA-10b (`applyPthreadNegation` Preserves Explicit `SHARED_MEMORY`, upstream `#27723`)**:
+Whenever the user explicitly configured `-sSHARED_MEMORY=...` (or enabled `WASM_WORKERS`),
+negating `-pthread` leaves `SHARED_MEMORY` untouched! -/
+theorem applyPthreadNegation_preserves_explicit_sharedMemory (st : SettingsManager)
+    (hUserSm : st.userSettings.contains "SHARED_MEMORY" = true) :
+    applyPthreadNegation st = st.setRaw "PTHREADS" (.bool false) := by
+  unfold applyPthreadNegation
+  dsimp only
+  rw [setRaw_userSettings, hUserSm]
+  simp
+
+/-- **Theorem DA-10c (`stripPthreadArgs` Removes All `-pthread` Flags)**:
+For EVERY argument array `args`, `"-pthread"` NEVER occurs in `(stripPthreadArgs args).toList`. -/
+theorem stripPthreadArgs_removes_pthread (args : Array String) :
+    "-pthread" ∉ (stripPthreadArgs args).toList := by
+  unfold stripPthreadArgs
+  rw [Array.toList_filter]
+  intro hmem
+  have hp := (List.mem_filter.mp hmem).2
+  exact absurd hp (by decide)
+
 end LeanEmscripten.Proofs
