@@ -28,7 +28,7 @@ All flags are opt-in (`0` / empty by default):
 
 ## 2. Elastic Linear Stack (`-sELASTIC_STACK=1`)
 
-When non-tail recursion exceeds the browser's native call stack, `-sELASTIC_STACK=1` rewrites targeted recursive functions to run in bounded native segments (`-sELASTIC_STACK_SEGMENT_DEPTH=N`, default `64`), spilling activation frames into a dedicated private linear memory (`memory[spillMemIdx]`) — isolated per pthread and strictly disjoint from application heap `memory[0]`.
+When non-tail recursion exceeds the browser's native call stack, `-sELASTIC_STACK=1` rewrites targeted recursive functions to run in bounded native segments (`-sELASTIC_STACK_SEGMENT_DEPTH=N`, default `128`), spilling activation frames into a dedicated private linear memory (`memory[spillMemIdx]`) — isolated per pthread and strictly disjoint from application heap `memory[0]` — with per-type private `RefSpillTable` side tables for `funcref`, `externref`, and `exnref` locals/parameters/results.
 
 ### Choosing a Deployment Mode
 
@@ -36,32 +36,40 @@ When non-tail recursion exceeds the browser's native call stack, `-sELASTIC_STAC
 |---|---|---|---|
 | **Surgical Whitelist *(Recommended for large apps)*** | `-sELASTIC_STACK=1` `-sELASTIC_STACK_ONLY=pat1,pat2,...` | **`~0.2%` size**, negligible boot/runtime overhead outside targets | Large C++/Wasm codebases (10k–200k+ functions) with identifiable direct-call recursive engines (parsers, type checkers, evaluators, interpreters, solvers). |
 | **Direct-SCC Whole Module** | `-sELASTIC_STACK=1` `-sELASTIC_STACK_IGNORE_INDIRECT=1` | Larger (`~1.5–2×` code on heavily recursive modules) | Medium codebases where direct recursion is spread across many subsystems and `call_indirect` is only used for non-recursive callbacks. |
-| **Full Indirect-SCC** | `-sELASTIC_STACK=1` `-sELASTIC_STACK_MAX_TARGETS=N` | Fails closed if indirect SCC exceeds `N` (default `50000`) | Small/medium modules with mutually recursive `call_indirect` tables where every table target can be instrumented within budget. |
+| **Full Indirect-SCC** | `-sELASTIC_STACK=1` `-sELASTIC_STACK_MAX_TARGETS=N` | Fails closed if indirect SCC exceeds `N` (default `0` = unlimited) | Small/medium modules with mutually recursive `call_indirect` tables where every table target can be instrumented within budget. |
 
 ### Key Elastic Stack Flags & Introspection Intrinsics
 
 - `-sELASTIC_STACK_ONLY=pat1,pat2,...`: Comma-separated symbol names or `*` globs. Short-circuits call-graph construction in $O(N)$ and sets root-table isolation automatically (preserving `return_call_indirect` tail calls with zero dead unwind wrappers even with default `ELASTIC_STACK_IGNORE_INDIRECT=0`).
+  - **Pre-pass optimizer protection (`#61`)**: All names and `*` globs in `ELASTIC_STACK_ONLY` and `ELASTIC_STACK_EXCLUDE` are automatically protected from pre-pass inlining and duplicate-function merging at `-O2`/`-O3`/`-Oz` (`elasticProtectedNames`).
   - **Fail-closed glob-drift protection**: Every pattern in `ELASTIC_STACK_ONLY` must match **at least 1 eligible function** in the linked module; otherwise the link fails closed naming the exact unmatched pattern(s). Note that `wasm-ld` writes **demangled** C++ names to the Wasm `name` section by default unless `--no-demangle` is passed (e.g. `*my_ns::evaluator::*`).
-- `-sELASTIC_STACK_EXCLUDE=pat1,pat2,...`: Exclude matching functions from instrumentation.
-- `-sELASTIC_STACK_SEGMENT_DEPTH=N` (default `64`): Native recursion depth per spilled segment before unwinding/rewinding.
+- `-sELASTIC_STACK_EXCLUDE=pat1,pat2,...`: Exclude matching functions from instrumentation (also protected from pre-pass inlining).
+- `-sELASTIC_STACK_SEGMENT_DEPTH=N` (default `128`): Native recursion depth per spilled segment before unwinding/rewinding.
 - `-sELASTIC_STACK_MAX_BYTES=N` (default `67108864` / 64 MiB): Maximum spill linear memory per thread; traps cleanly via `unreachable` on exhaustion or `u32` wrap (never out-of-bounds memory corruption).
-- `-sELASTIC_STACK_MAX_TARGETS=N` (default `50000`, `0` = unlimited): Fails closed if auto-SCC target selection exceeds `N` functions.
+- `-sELASTIC_STACK_MAX_TARGETS=N` (default `0` = unlimited): Fails closed if auto-SCC target selection exceeds `N` functions when `N > 0`.
 - `-sELASTIC_STACK_STATS=1`: Prints instrumentation summary (`instrumented K/N functions, spillMemIdx=..., depthIsoDirect=..., depthIsoIndirect=..., validated=true`) to stderr at link time.
 - `-sELASTIC_STACK_INTRINSICS=1`: Links weak introspection getters (`__lean_emscripten_elastic_stack_bytes()`, `__lean_emscripten_elastic_stack_limit()`, `__lean_emscripten_elastic_stack_depth()`) rewritten at link time to live spill-memory globals (or `0` / configured limit when uninstrumented).
 
 ---
 
-## 3. Architectural Boundaries & Fail-Closed Guarantees
+## 3. Architectural Boundaries & Hardened Soundness Guarantees
 
-Understanding what Elastic Stack does — and intentionally does **not** — rewrite keeps production deployments predictable:
+Understanding what Elastic Stack guarantees — and intentionally does **not** — rewrite keeps production deployments predictable:
 
-1. **Direct-call recursion vs. indirect closure-table dispatch**:
+1. **Trap-Safe Boundary Recovery (`#57`)**:
+   - WebAssembly traps (`unreachable` on `ELASTIC_STACK_MAX_BYTES` exhaustion, integer division by zero, OOB memory accesses) bypass `try`/`catch_all`/`try_table`. Every `export_wrap` entry sanitizes stale runtime state (`gState`, `gDepth`, `gSegDepth`, `gIsLeaf`, `gAllowFastTable`, `gSp := argBufSize`, plus GC-nulling spilled `RefSpillTable` slots) before invoking the target, and `table_wrap` consumes a one-shot `gAllowFastTable` token set only at live instrumented `call_indirect` sites so a prior trap can never corrupt subsequent calls.
+2. **Pass Ordering, Multi-Memory, All 8 Element Segments, Reference Types & Tail Calls (`#58`–`#61`)**:
+   - **`EVAL_CTORS` ordering & Mem0 isolation (`#58`)**: `evalCtors` runs strictly *before* `applyElasticStackPass` inside `optimizeWasmModuleChecked`, and `CtorEval` itself fails closed on any non-zero memory index (`ctorInstrAllowsMem0Only`).
+   - **Reference-typed signatures & direct Wasm 3.0 bytecode validation (`#59`)**: Targets and `call_indirect` signatures with `funcref`, `externref`, and `exnref` parameters/results are staged via private per-type `RefSpillTable` tables (with immediate GC nulling on load). Every rewritten target body and every generated trampoline/wrapper/helper is directly type-validated by `Wasm.Spec.validateFuncBody` inside `validateElasticModule`.
+   - **All 8 Wasm `ElemSegment` forms & `tableInitExprs` (`#60`)**: `collectAddressTakenFuncs` scans all 8 structured element segment encodings (`activeFuncs`, `passiveFuncs`, `declarativeFuncs`, `activeTableFuncs`, `activeExprs`, `passiveExprs`, `declarativeExprs`, `activeTableExprs`), table initializer expressions, global initializers, and function bodies (`ref.func`).
+   - **$O(1)$ target tail calls & per-memory `mem64` (`#61`)**: Self-recursive `return_call` stays native $O(1)$, cross-target `return_call` hops via a zero-push `gIsLeaf == 1` leaf-hop helper without growing spill memory, and `mem64` is tracked per memory index (`Nat → Bool`).
+3. **Direct-call recursion vs. indirect closure-table dispatch**:
    - In `ELASTIC_STACK_ONLY` and `ELASTIC_STACK_IGNORE_INDIRECT=1` modes, `call_indirect` / `return_call_indirect` sites are depth-isolated rather than spilled across. In language runtimes that dispatch compiled closures through a huge shared `call_indirect` table, full indirect-SCC instrumentation pulls nearly every function in the binary into one SCC; surgical `ELASTIC_STACK_ONLY` avoids this by protecting the direct-call C++/Wasm engines while keeping closure-heavy code at full native speed.
-2. **Emscripten C shadow stack (`-sSTACK_SIZE` / `-sDEFAULT_PTHREAD_STACK_SIZE`)**:
+4. **Emscripten C shadow stack (`-sSTACK_SIZE` / `-sDEFAULT_PTHREAD_STACK_SIZE`)**:
    - Elastic Stack bounds the **WebAssembly engine's native call stack**, not the C linear-memory shadow stack (`__stack_pointer`). Functions that allocate large stack buffers or hold address-taken locals across tens of thousands of frames still consume linear shadow-stack bytes up to `DEFAULT_PTHREAD_STACK_SIZE` (e.g. 8 MiB).
-3. **Strict fail-closed incompatibilities**:
-   - `-sELASTIC_STACK=1` explicitly fails closed at link time when combined with `-sASYNCIFY=1`, `-sWASM=0`, `-sSIDE_MODULE=1`, Emscripten JS exceptions (`-fexceptions` — use `-fwasm-exceptions`), JS `setjmp`/`longjmp` (`-sSUPPORT_LONGJMP=emscripten` — use `-sSUPPORT_LONGJMP=wasm`), typed function-reference calls (`call_ref`/`return_call_ref`), non-standard element segments, non-spillable GC reference locals, unmatched `ELASTIC_STACK_ONLY` globs, or target counts exceeding `ELASTIC_STACK_MAX_TARGETS`.
-4. **Zero lock-in / clean retireability**:
+5. **Strict fail-closed incompatibilities**:
+   - `-sELASTIC_STACK=1` explicitly fails closed at link time when combined with `-sASYNCIFY=1`, `-sWASM=0`, `-sSIDE_MODULE=1`, Emscripten JS exceptions (`-fexceptions` — use `-fwasm-exceptions`), JS `setjmp`/`longjmp` (`-sSUPPORT_LONGJMP=emscripten` — use `-sSUPPORT_LONGJMP=wasm`), typed function-reference calls (`call_ref`/`return_call_ref`), recursive auto-SCC cycles containing unspillable concrete WasmGC `(ref $t)` / `(ref null $t)` / `anyref` types (`findUnspillableCycleFuncs`, unless excluded via `ELASTIC_STACK_EXCLUDE` or scoped via `ELASTIC_STACK_ONLY`), unmatched `ELASTIC_STACK_ONLY` globs, or target counts exceeding `ELASTIC_STACK_MAX_TARGETS`.
+6. **Zero lock-in / clean retireability**:
    - Because every pass is flag-gated at link time with zero source-code rewrites required, projects can remove `-sELASTIC_STACK=1` seamlessly once browsers ship native Wasm Stack Switching for pthreads.
 
 ---

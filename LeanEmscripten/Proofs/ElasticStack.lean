@@ -1,5 +1,8 @@
 import LeanEmscripten.Wasm.Types
+import LeanEmscripten.Wasm.Spec.Validate
+import LeanEmscripten.Wasm.CtorEval
 import LeanEmscripten.Wasm.ElasticStack
+import LeanEmscripten.Wasm.Optimize
 
 namespace LeanEmscripten.Proofs
 
@@ -8,34 +11,42 @@ open LeanEmscripten.Wasm
 /-!
 # Formal Verification of the Elastic Linear Stack (`LeanEmscripten.Proofs.ElasticStack`)
 
-Combines **direct production theorems** over `LeanEmscripten/Wasm/ElasticStack.lean`
+Combines **direct production theorems** over `LeanEmscripten/Wasm/ElasticStack.lean`,
+`ElasticStack/{Target,Codegen,Validate}.lean`, `Wasm/CtorEval.lean`, and `Wasm/Optimize.lean`
 with **abstract algorithm-level models** of the segmented unwind/rewind trampoline.
 
 Zero `sorry`, zero `native_decide`, zero `bv_decide`, standard Lean kernel axioms only.
 
-## Direct Production Theorems (`Wasm/ElasticStack.lean`)
-1. **Storable-Type Closure** (`allStorableTypes_append`).
+## Direct Production Theorems
+1. **Storable- & Spillable-Type Closure** (`allStorableTypes_append`, `allSpillableTypes_append`,
+   `allSpillableTypes_of_allStorableTypes`, `allSpillableTypes_rejects_gc_concrete_ref`).
 2. **Exact No-Op on Empty Target Set** (`applyElasticStackPass_noop_of_empty_targets`).
-3. **Structural Translation-Validation Soundness** (`validateElasticStructural_sound`):
-   Whenever `validateElasticStructural orig out = true`, imports match, data-segment count is
-   preserved, exactly one private non-shared 32-bit 0-initial-page spill memory is appended,
-   original tables are preserved, `out.funcTypes.size = out.codes.size`, export count is preserved,
-   and every function export index is strictly in bounds.
-4. **Memory 0 Isolation** (`validateElasticModule_mem0_isolation`):
-   Whenever `validateElasticModule` succeeds, every instruction in every generated helper,
-   trampoline, or wrapper function only touches `spillMemIdx` (never Memory 0).
-5. **Bug B8 Overflow & Capacity Arithmetic Soundness** (`computeEnsureGrowPlan_sound`):
-   Direct proof over `computeEnsureGrowPlan` that `u32` wrap (`curSp + needed ≥ 2^32`) returns
-   `none` (traps) and every `some (growPages, newLimit)` satisfies `curPages + growPages ≤ maxPages`
-   and `curSp + needed ≤ newLimit` (zero partial-grow OOB).
+3. **Structural Translation-Validation Soundness** (`validateElasticStructural_sound`).
+4. **Memory 0 Isolation** (`validateElasticModule_mem0_isolation`).
+5. **Direct Wasm 3.0 Bytecode Type Validation Soundness (`#59`)** (`validateElasticModule_bodies_type_valid`).
+6. **Bug B8 Overflow & Capacity Arithmetic Soundness** (`computeEnsureGrowPlan_sound`).
+7. **Trap-Safe Boundary Recovery & Post-Trap Fast-Path Guard (`#57`)**
+   (`buildBoundaryWrapperBody_trap_recovery_sound`, `emitTrapRecoverySanitize_mem0_isolated`).
+8. **Multi-Memory `CtorEval` Isolation & Disjointness (`#58`)**
+   (`ctorInstrAllowsMem0Only_rejects_nonzero`, `ctorInstrAllowsMem0Only_disjoint_from_spillMem`).
+9. **Complete Address-Taken Discovery Across All 8 `ElemSegment` Forms & `tableInitExprs` (`#60`)**
+   (`collectAddressTakenFuncs_complete`).
+10. **Fail-Closed Scaling, Glob Drift, & Unspillable WasmGC Cycles (`#61(2)`)**
+    (`applyElasticStackPass_maxTargets_failClosed`, `findUnmatchedElasticOnlyPatterns_empty_of_onlyList_empty`,
+    `applyElasticStackPass_onlyList_unmatched_failClosed`, `applyElasticStackPass_unspillableCycle_failClosed`).
+11. **O(1) Self & Cross-Target Tail-Call Preservation (`#61(3)`)**
+    (`emitElasticTailCall_restores_depth`, `emitElasticTailCall_self_and_hop_sound`,
+    `buildTailHopHelperBody_signals_leaf_hop`).
+12. **Pre-Pass Inlining & Duplicate-Merging Target Protection (`#61(1)`)**
+    (`elasticProtectedNames_includes_only_and_exclude`, `matchesFuncNameOrGlob_sound`).
 
 ## Abstract Algorithm-Level Models
-6. **Arbitrary `K`-Segment Unwind/Rewind Bijection** (`elastic_singleSegment_roundtrip`,
-   `elastic_multiSegment_roundtrip`): LIFO serialization round-trip on an abstract stack model.
-7. **Segmented Trampoline CEK Simulation & Depth Bound** (`stepElastic_depth_bound`,
-   `runElasticSteps_depth_bound`, `elastic_simulates_recursive_aux`, `elastic_equiv_and_bounded_depth`):
-   Abstract CEK-machine equivalence and bounded native depth `≤ D_seg` for recursive call trees
-   with exceptions and user memory effects.
+13. **Arbitrary `K`-Segment Unwind/Rewind Bijection** (`elastic_singleSegment_roundtrip`,
+    `elastic_multiSegment_roundtrip`).
+14. **Segmented Trampoline CEK Simulation & Depth Bound** (`stepElastic_depth_bound`,
+    `runElasticSteps_depth_bound`, `elastic_simulates_recursive_aux`, `elastic_equiv_and_bounded_depth`).
+15. **Virtual Signature Hub & Re-entrancy Pruning Soundness** (`virtualHub_reach_iff`,
+    `reentrant_pruning_sound`).
 -/
 
 -- ============================================================================
@@ -49,18 +60,20 @@ theorem allStorableTypes_append (a b : Array ValType) :
   simp
 
 /-- **Theorem ES-2 (Production `Wasm.applyElasticStackPass` Exact Identity When Target Set Is Empty)**:
-In auto-SCC mode (`cfg.onlyList.isEmpty = true`), whenever `computeElasticTargetSet m cfg` is empty
-and `m` has no `__lean_emscripten_elastic_stack_limit` intrinsic to rewrite, `applyElasticStackPass`
-leaves the entire `WasmModule` untouched. -/
+In auto-SCC mode (`cfg.onlyList.isEmpty = true`), whenever no unspillable WasmGC cycle exists,
+`computeElasticTargetSet m cfg` is empty, and `m` has no `__lean_emscripten_elastic_stack_limit`
+intrinsic to rewrite, `applyElasticStackPass` leaves the entire `WasmModule` untouched. -/
 theorem applyElasticStackPass_noop_of_empty_targets (m : WasmModule) (cfg : ElasticStackConfig)
     (hNoOnly : cfg.onlyList.isEmpty = true)
+    (hNoUnspillable : (findUnspillableCycleFuncs m cfg).isEmpty = true)
     (hEmpty : (computeElasticTargetSet m cfg).isEmpty = true)
     (hNoIntr : hasElasticLimitIntrinsic m = false) :
     (applyElasticStackPass m cfg).wasmModule = m ∧
     (applyElasticStackPass m cfg).instrumentedCount = 0 ∧
     (applyElasticStackPass m cfg).validated = true := by
   unfold applyElasticStackPass
-  simp [findUnmatchedElasticOnlyPatterns, hNoOnly, hEmpty, rewriteAcyclicElasticLimitIntrinsics, hNoIntr]
+  simp [findUnmatchedElasticOnlyPatterns, hNoOnly, hNoUnspillable, hEmpty,
+    rewriteAcyclicElasticLimitIntrinsics, hNoIntr]
 
 -- ============================================================================
 -- Section 2: Arbitrary K-Segment Unwind/Rewind LIFO Bijection
@@ -302,7 +315,7 @@ theorem validateElasticModule_mem0_isolation (orig out : WasmModule)
   rw [ite_eq_right (by simp [hNonEmpty])] at hValid
   simp only [Bool.and_eq_true] at hValid
   intro j hj ins hins
-  have hFunc := nat_all_true_es hValid.2 j hj
+  have hFunc := nat_all_true_es hValid.1.2 j hj
   have hArr := Array.all_eq_true.mp hFunc
   rw [Array.mem_toList_iff] at hins
   rcases Array.mem_iff_getElem.mp hins with ⟨idx, hidx, hget⟩
@@ -810,7 +823,9 @@ theorem applyElasticStackPass_maxTargets_failClosed (m : WasmModule) (cfg : Elas
     let res := applyElasticStackPass m cfg
     res.wasmModule = m ∧ res.instrumentedCount = 0 ∧ res.validated = false ∧ res.error?.isSome = true := by
   unfold applyElasticStackPass
-  cases hU : (findUnmatchedElasticOnlyPatterns m cfg).isEmpty <;> simp [hU, hNonEmpty, hPos, hExceed]
+  cases hU : (findUnmatchedElasticOnlyPatterns m cfg).isEmpty <;>
+    cases hB : (findUnspillableCycleFuncs m cfg).isEmpty <;>
+    simp [hU, hB, hNonEmpty, hPos, hExceed]
 
 /-- Abstract directed path relation (`u →* v`) over an arbitrary binary edge predicate `E`. -/
 inductive DirPath {α : Type} (E : α → α → Prop) : α → α → Prop where
@@ -917,8 +932,8 @@ theorem reentrant_pruning_sound {Fn : Type}
 For EVERY `ElasticEmitCtx`, argument-push sequence `argsIns`, and tail-call instruction `callIns`,
 `emitElasticTailCall ctx argsIns callIns` ALWAYS begins by restoring `gDepth := entryDepthLocal`
 (`#[.localGet ctx.entryDepthLocal, .globalSet ctx.gDepth]`), guaranteeing exact caller `gDepth`
-preservation across both `entryDepthLocal == 0` direct tail calls and `entryDepthLocal > 0`
-isolated tail calls! -/
+preservation across self tail calls, cross-target tail hops, `entryDepthLocal == 0` direct tail
+calls, and `entryDepthLocal > 0` isolated tail calls! -/
 theorem emitElasticTailCall_restores_depth (ctx : ElasticEmitCtx)
     (argsIns : Array Instr) (callIns : Instr) :
     ∃ rest, emitElasticTailCall ctx argsIns callIns =
@@ -926,7 +941,12 @@ theorem emitElasticTailCall_restores_depth (ctx : ElasticEmitCtx)
   unfold emitElasticTailCall
   cases callIns with
   | returnCall g =>
-    dsimp only; split <;> (simp only [Array.append_assoc]; exact ⟨_, rfl⟩)
+    dsimp only
+    split
+    · simp only [Array.append_assoc]; exact ⟨_, rfl⟩
+    · split
+      · simp only [Array.append_assoc]; exact ⟨_, rfl⟩
+      · split <;> (simp only [Array.append_assoc]; exact ⟨_, rfl⟩)
   | returnCallIndirect tidx tblIdx =>
     dsimp only; split <;> (simp only [Array.append_assoc]; exact ⟨_, rfl⟩)
   | _ =>
@@ -953,5 +973,421 @@ theorem applyElasticStackPass_onlyList_unmatched_failClosed (m : WasmModule) (cf
     res.wasmModule = m ∧ res.instrumentedCount = 0 ∧ res.validated = false ∧ res.error?.isSome = true := by
   unfold applyElasticStackPass
   simp [hUnmatched]
+
+-- ============================================================================
+-- Section 6: Adversarial Hardening Direct Production Proofs (`#57`–`#61`)
+-- ============================================================================
+
+private theorem foldl_append_mem_left {α β : Type} (xs : List α) (f : α → List β)
+    (init : List β) (z : β) (hz : z ∈ init) :
+    z ∈ xs.foldl (fun acc x => acc ++ f x) init := by
+  induction xs generalizing init with
+  | nil => exact hz
+  | cons x tl ih =>
+    exact ih (init ++ f x) (List.mem_append_left _ hz)
+
+private theorem foldl_append_mem_elem {α β : Type} (xs : List α) (f : α → List β)
+    (init : List β) (x : α) (hx : x ∈ xs) (z : β) (hz : z ∈ f x) :
+    z ∈ xs.foldl (fun acc y => acc ++ f y) init := by
+  induction xs generalizing init with
+  | nil => cases hx
+  | cons y tl ih =>
+    simp only [List.foldl_cons]
+    rcases List.mem_cons.mp hx with rfl | htl
+    · exact foldl_append_mem_left tl f (init ++ f x) z (List.mem_append_right _ hz)
+    · exact ih (init ++ f y) htl
+
+private theorem array_foldl_append_toList {α β : Type} (xs : Array α) (f : α → Array β) (init : Array β) :
+    (xs.foldl (fun acc x => acc ++ f x) init).toList =
+      xs.toList.foldl (fun acc x => acc ++ (f x).toList) init.toList := by
+  cases xs with
+  | mk l =>
+    induction l generalizing init with
+    | nil => simp
+    | cons x tl ih =>
+      simpa [Array.foldl_toList] using ih (init ++ f x)
+
+private theorem array_foldl_append_mem_left {α β : Type} (xs : Array α) (f : α → Array β)
+    (init : Array β) (z : β) (hz : z ∈ init.toList) :
+    z ∈ (xs.foldl (fun acc x => acc ++ f x) init).toList := by
+  rw [array_foldl_append_toList]
+  exact foldl_append_mem_left xs.toList (fun x => (f x).toList) init.toList z hz
+
+private theorem array_foldl_append_mem_elem {α β : Type} (xs : Array α) (f : α → Array β)
+    (init : Array β) (x : α) (hx : x ∈ xs.toList) (z : β) (hz : z ∈ (f x).toList) :
+    z ∈ (xs.foldl (fun acc y => acc ++ f y) init).toList := by
+  rw [array_foldl_append_toList]
+  exact foldl_append_mem_elem xs.toList (fun y => (f y).toList) init.toList x hx z hz
+
+private theorem foldl_append_all {α β : Type} (xs : List α) (f : α → List β)
+    (P : β → Prop) (init : List β)
+    (hInit : ∀ z ∈ init, P z)
+    (hStep : ∀ x ∈ xs, ∀ z ∈ f x, P z) :
+    ∀ z ∈ xs.foldl (fun acc x => acc ++ f x) init, P z := by
+  induction xs generalizing init with
+  | nil => exact hInit
+  | cons x tl ih =>
+    apply ih (init ++ f x)
+    · intro z hz
+      rcases List.mem_append.mp hz with h1 | h2
+      · exact hInit z h1
+      · exact hStep x List.mem_cons_self z h2
+    · intro y hy
+      exact hStep y (List.mem_cons_of_mem x hy)
+
+/-- **Theorem ES-13a (Direct Production Trap-Recovery Prefix & One-Shot Fast-Path Token Soundness, `#57`)**:
+For EVERY function signature, global/table indices, exception mode (`none`/`legacy`/`exnref`),
+and `refTables`:
+1. Every root boundary wrapper (`alwaysRoot = true`, i.e., `export_wrap`) unconditionally begins with
+   `emitTrapRecoverySanitize` (checking `gState != 0 || gDepth != 0` and resetting `gState`, `gDepth`,
+   `gSegDepth`, `gIsLeaf`, `gAllowFastTable`, `gSp := argBufSize`, and every grown `RefSpillTable`)
+   before saving state!
+2. Every indirect boundary wrapper (`alwaysRoot = false`, i.e., `table_wrap`) unconditionally begins
+   by atomically consuming the one-shot `gAllowFastTable` token (`0` after any prior trap inside a target!)
+   and checking `token != 0 && gDepth != 0 && gState != 1`, proving it can NEVER take the fast path
+   after a trap left stale `gDepth > 0` or `gState == 1`! -/
+theorem buildBoundaryWrapperBody_trap_recovery_sound (ft : FuncType) (fIdx fid : Nat)
+    (spillMemIdx gDepth gState gSp gNextFn gSegDepth gIsLeaf gAllowFastTable argBufSize ensureFn trampFn : Nat)
+    (exnMode : ElasticExnMode) (refTables : Array RefSpillTable) :
+    (∃ rest, (buildBoundaryWrapperBody ft fIdx fid spillMemIdx gDepth gState gSp gNextFn
+        gSegDepth gIsLeaf gAllowFastTable argBufSize ensureFn trampFn exnMode refTables true).instrs =
+      emitTrapRecoverySanitize gDepth gState gSp gSegDepth gIsLeaf gAllowFastTable argBufSize refTables ++ rest) ∧
+    (∃ rest, (buildBoundaryWrapperBody ft fIdx fid spillMemIdx gDepth gState gSp gNextFn
+        gSegDepth gIsLeaf gAllowFastTable argBufSize ensureFn trampFn exnMode refTables false).instrs =
+      #[.globalGet gAllowFastTable, .i32Const 0, .simple 0x47,
+        .i32Const 0, .globalSet gAllowFastTable,
+        .globalGet gDepth, .i32Const 0, .simple 0x47,
+        .simple 0x71,
+        .globalGet gState, .i32Const 1, .simple 0x47,
+        .simple 0x71, .«if» .empty] ++ rest) := by
+  constructor
+  · unfold buildBoundaryWrapperBody
+    cases exnMode <;> (simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, Array.append_assoc]; exact ⟨_, rfl⟩)
+  · unfold buildBoundaryWrapperBody
+    simp only [Bool.not_false, ↓reduceIte, Array.append_assoc]
+    exact ⟨_, rfl⟩
+
+/-- **Theorem ES-13b (Direct Production `emitTrapRecoverySanitize` Memory 0 Isolation, `#57`)**:
+Every instruction emitted by `emitTrapRecoverySanitize` satisfies `instrOnlyTouchesSpillMem spillMemIdx = true`
+(never reads, writes, or grows Memory 0 for ANY `refTables`). -/
+theorem emitTrapRecoverySanitize_mem0_isolated (spillMemIdx gDepth gState gSp gSegDepth gIsLeaf gAllowFastTable argBufSize : Nat)
+    (refTables : Array RefSpillTable) :
+    ∀ ins ∈ (emitTrapRecoverySanitize gDepth gState gSp gSegDepth gIsLeaf gAllowFastTable argBufSize refTables).toList,
+      instrOnlyTouchesSpillMem spillMemIdx ins = true := by
+  unfold emitTrapRecoverySanitize
+  intro ins hins
+  simp only [Array.toList_append, List.mem_append] at hins
+  have hRefTable : ∀ rt : RefSpillTable, ∀ i ∈ (emitTrapRecoveryRefTableSanitize rt).toList,
+      instrOnlyTouchesSpillMem spillMemIdx i = true := by
+    intro rt i hi
+    unfold emitTrapRecoveryRefTableSanitize at hi
+    simp at hi
+    rcases hi with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
+  rcases hins with ((hPre | hGlob) | hRef) | hEnd
+  · simp at hPre
+    rcases hPre with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
+  · simp at hGlob
+    rcases hGlob with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
+  · rw [array_foldl_append_toList] at hRef
+    exact foldl_append_all refTables.toList (fun rt => (emitTrapRecoveryRefTableSanitize rt).toList)
+      (fun i => instrOnlyTouchesSpillMem spillMemIdx i = true) []
+      (fun _ h => nomatch h) (fun rt _ i hi => hRefTable rt i hi) ins hRef
+  · simp at hEnd
+    subst hEnd; rfl
+
+/-- **Theorem ES-14 (Direct Production `Wasm.validateElasticModule` Wasm 3.0 Bytecode Type-Safety, `#59`)**:
+Whenever `validateElasticModule orig out targetSet spillMemIdx = true` for a non-empty `targetSet`,
+EVERY instrumented target function (`targetSet.contains (orig.numImportedFuncs + ci) = true`) AND
+EVERY appended runtime/trampoline/wrapper/tail-hop helper (`orig.codes.size ≤ ci`) passes the certified
+WebAssembly 3.0 stack/control/type validator (`Spec.validateFuncBody (Spec.buildValidationCtx out) ft body = .ok ()`)! -/
+theorem validateElasticModule_bodies_type_valid (orig out : WasmModule)
+    (targetSet : Std.HashSet Nat) (spillMemIdx : Nat)
+    (hNonEmpty : targetSet.isEmpty = false)
+    (hValid : validateElasticModule orig out targetSet spillMemIdx = true) :
+    let ctx := Spec.buildValidationCtx out
+    ∀ ci, ci < out.codes.size →
+      (targetSet.contains (orig.numImportedFuncs + ci) = true ∨ orig.codes.size ≤ ci) →
+      ∃ tidx ft body,
+        out.funcTypes[ci]? = some tidx ∧
+        out.codes[ci]? = some body ∧
+        out.types[tidx]? = some ft ∧
+        Spec.validateFuncBody ctx ft body = .ok () := by
+  unfold validateElasticModule at hValid
+  rw [ite_eq_right (by simp [hNonEmpty])] at hValid
+  simp only [Bool.and_eq_true] at hValid
+  have hBodies := hValid.2
+  unfold validateElasticBodies at hBodies
+  dsimp only
+  intro ci hci hTargetOrAppended
+  have hAt := nat_all_true_es hBodies ci hci
+  have hNotSkip : (ci < orig.codes.size && !targetSet.contains (orig.numImportedFuncs + ci)) = false := by
+    rcases hTargetOrAppended with hT | hGe
+    · simp [hT]
+    · have hNotLt : ¬ (ci < orig.codes.size) := by omega
+      simp [hNotLt]
+  rw [hNotSkip] at hAt
+  simp only [Bool.false_eq_true, ↓reduceIte] at hAt
+  unfold validateElasticBodyAt at hAt
+  cases hftIdx : out.funcTypes[ci]? with
+  | none => simp [hftIdx] at hAt
+  | some tidx =>
+    cases hbody : out.codes[ci]? with
+    | none => simp [hftIdx, hbody] at hAt
+    | some body =>
+      rw [hftIdx, hbody] at hAt
+      dsimp only at hAt
+      cases hty : out.types[tidx]? with
+      | none => simp [hty] at hAt
+      | some ft =>
+        rw [hty] at hAt
+        dsimp only at hAt
+        cases hval : Spec.validateFuncBody (Spec.buildValidationCtx out) ft body with
+        | error e => simp [hval, Except.isOk, Except.toBool] at hAt
+        | ok u =>
+          cases u
+          exact ⟨tidx, ft, body, rfl, rfl, hty, hval⟩
+
+private theorem collectRefFuncsInInstrs_mem (ins : Array Instr) (f : Nat)
+    (h : Instr.refFunc f ∈ ins.toList) :
+    f ∈ (collectRefFuncsInInstrs ins).toList := by
+  unfold collectRefFuncsInInstrs
+  have hStep : ∀ (l : List Instr) (init : Array Nat),
+      (f ∈ init.toList ∨ Instr.refFunc f ∈ l) →
+      f ∈ (l.foldl (fun acc i => match i with | .refFunc g => acc.push g | _ => acc) init).toList := by
+    intro l
+    induction l with
+    | nil =>
+      intro init hor
+      rcases hor with h1 | h2
+      · exact h1
+      · cases h2
+    | cons hd tl ih =>
+      intro init hor
+      simp only [List.foldl_cons]
+      apply ih
+      rcases hor with h1 | h2
+      · left
+        cases hd <;> simp [h1]
+      · rcases List.mem_cons.mp h2 with rfl | htl
+        · left; simp
+        · right; exact htl
+  rw [← Array.foldl_toList]
+  exact hStep ins.toList #[] (Or.inr h)
+
+/-- **Theorem ES-15 (Direct Production `collectAddressTakenFuncs` Completeness Across All 8 `ElemSegment` Forms, `#60`)**:
+For EVERY `WasmModule m`:
+1. Every function index `f` in EVERY element segment `el ∈ m.elements` (covering ALL 8 structured
+   `ElemSegment` constructors: `activeFuncs`, `passiveFuncs`, `activeTableFuncs`, `declarativeFuncs`,
+   `activeExprs`, `passiveExprs`, `activeTableExprs`, `declarativeExprs`) is in `collectAddressTakenFuncs m`;
+2. Every `.refFunc f` in EVERY Wasm 3.0 `tableInitExprs` entry is in `collectAddressTakenFuncs m`;
+3. Every `.refFunc f` in EVERY global initializer `g.init` is in `collectAddressTakenFuncs m`;
+4. Every `.refFunc f` in EVERY defined function body `body.instrs` is in `collectAddressTakenFuncs m`! -/
+theorem collectAddressTakenFuncs_complete (m : WasmModule) :
+    (∀ el ∈ m.elements.toList, ∀ f ∈ el.collectFuncIndices.toList, f ∈ (collectAddressTakenFuncs m).toList) ∧
+    (∀ expr, some expr ∈ m.tableInitExprs.toList → ∀ f, Instr.refFunc f ∈ expr.toList → f ∈ (collectAddressTakenFuncs m).toList) ∧
+    (∀ g ∈ m.globals.toList, ∀ f, Instr.refFunc f ∈ g.init.toList → f ∈ (collectAddressTakenFuncs m).toList) ∧
+    (∀ body ∈ m.codes.toList, ∀ f, Instr.refFunc f ∈ body.instrs.toList → f ∈ (collectAddressTakenFuncs m).toList) := by
+  unfold collectAddressTakenFuncs
+  dsimp only
+  let fromElems := m.elements.foldl (init := #[]) fun acc el => acc ++ el.collectFuncIndices
+  let fromTblInit := m.tableInitExprs.foldl (init := fromElems) fun acc exprOpt =>
+    acc ++ (exprOpt.map collectRefFuncsInInstrs).getD #[]
+  let fromGlobals := m.globals.foldl (init := fromTblInit) fun acc g =>
+    acc ++ collectRefFuncsInInstrs g.init
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro el hel f hf
+    have h1 : f ∈ fromElems.toList :=
+      array_foldl_append_mem_elem m.elements (fun e => e.collectFuncIndices) #[] el hel f hf
+    have h2 : f ∈ fromTblInit.toList :=
+      array_foldl_append_mem_left m.tableInitExprs (fun opt => (opt.map collectRefFuncsInInstrs).getD #[]) fromElems f h1
+    have h3 : f ∈ fromGlobals.toList :=
+      array_foldl_append_mem_left m.globals (fun g => collectRefFuncsInInstrs g.init) fromTblInit f h2
+    exact array_foldl_append_mem_left m.codes (fun body => collectRefFuncsInInstrs body.instrs) fromGlobals f h3
+  · intro expr hexpr f hf
+    have hIn : f ∈ (((some expr).map collectRefFuncsInInstrs).getD #[]).toList :=
+      collectRefFuncsInInstrs_mem expr f hf
+    have h2 : f ∈ fromTblInit.toList :=
+      array_foldl_append_mem_elem m.tableInitExprs (fun opt => (opt.map collectRefFuncsInInstrs).getD #[]) fromElems (some expr) hexpr f hIn
+    have h3 : f ∈ fromGlobals.toList :=
+      array_foldl_append_mem_left m.globals (fun g => collectRefFuncsInInstrs g.init) fromTblInit f h2
+    exact array_foldl_append_mem_left m.codes (fun body => collectRefFuncsInInstrs body.instrs) fromGlobals f h3
+  · intro g hg f hf
+    have hIn : f ∈ (collectRefFuncsInInstrs g.init).toList := collectRefFuncsInInstrs_mem g.init f hf
+    have h3 : f ∈ fromGlobals.toList :=
+      array_foldl_append_mem_elem m.globals (fun x => collectRefFuncsInInstrs x.init) fromTblInit g hg f hIn
+    exact array_foldl_append_mem_left m.codes (fun body => collectRefFuncsInInstrs body.instrs) fromGlobals f h3
+  · intro body hbody f hf
+    have hIn : f ∈ (collectRefFuncsInInstrs body.instrs).toList := collectRefFuncsInInstrs_mem body.instrs f hf
+    exact array_foldl_append_mem_elem m.codes (fun b => collectRefFuncsInInstrs b.instrs) fromGlobals body hbody f hIn
+
+/-- **Theorem ES-16 (Direct Production `allSpillableTypes` Closure, Subsumption & WasmGC Boundary, `#59`/`#61(2)`)**:
+1. `allSpillableTypes` distributes over `++`;
+2. Every storable signature (`allStorableTypes ts = true`) is spillable (`allSpillableTypes ts = true`);
+3. Abstract spillable reference types (`funcref`, `externref`, `exnref`) are accepted;
+4. Concrete/typed WasmGC references (`.ref nullable ht`) are strictly rejected (`false`). -/
+theorem allSpillableTypes_sound :
+    (∀ a b : Array ValType, allSpillableTypes (a ++ b) = (allSpillableTypes a && allSpillableTypes b)) ∧
+    (∀ ts : Array ValType, allStorableTypes ts = true → allSpillableTypes ts = true) ∧
+    (allSpillableTypes #[.funcref, .externref, .exnref] = true) ∧
+    (∀ (nullable : Bool) (ht : Int), isSpillableLocalType (.ref nullable ht) = false) := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro a b; unfold allSpillableTypes; simp
+  · intro ts hst
+    unfold allStorableTypes at hst
+    unfold allSpillableTypes
+    rw [Array.all_eq_true] at hst ⊢
+    intro i hi
+    have hvt := hst i hi
+    cases h : ts[i] with
+    | i32 | i64 | f32 | f64 | v128 | funcref | externref | exnref => rfl
+    | void | raw _ | ref _ _ => simp [h, valTypeByteSize] at hvt
+  · unfold allSpillableTypes
+    simp [isSpillableLocalType, valTypeByteSize, spillableRefHeapType?]
+  · intro nullable ht
+    rfl
+
+/-- **Theorem ES-17 (Direct Production Unspillable WasmGC Cycle Fail-Closed Guarantee, `#61(2)`)**:
+Whenever auto-SCC mode detects an un-excluded cycle function with a non-spillable WasmGC reference
+signature (`(findUnspillableCycleFuncs m cfg).isEmpty = false`, with `cfg.onlyList.isEmpty = true`),
+`applyElasticStackPass m cfg` ALWAYS fails closed immediately with `wasmModule = m`,
+`instrumentedCount = 0`, `validated = false`, and an explicit diagnostic (`error?.isSome = true`)! -/
+theorem applyElasticStackPass_unspillableCycle_failClosed (m : WasmModule) (cfg : ElasticStackConfig)
+    (hNoOnly : cfg.onlyList.isEmpty = true)
+    (hBad : (findUnspillableCycleFuncs m cfg).isEmpty = false) :
+    let res := applyElasticStackPass m cfg
+    res.wasmModule = m ∧ res.instrumentedCount = 0 ∧ res.validated = false ∧ res.error?.isSome = true := by
+  unfold applyElasticStackPass
+  simp [findUnmatchedElasticOnlyPatterns, hNoOnly, hBad]
+
+/-- **Theorem ES-18 (Direct Production O(1) Self & Cross-Target Tail-Call Emission Soundness, `#61(3)`)**:
+1. Self tail call (`g = ctx.selfFuncIdx`) emits native `return_call g` immediately after restoring
+   `gDepth := entryDepthLocal` (O(1) CPU speed, zero spill frames);
+2. Cross-target tail call (`g ≠ ctx.selfFuncIdx`, `ctx.tailHopFnOf.get? g = some th`) emits
+   `return_call th` immediately after restoring `gDepth := entryDepthLocal` (O(1) trampoline hop!). -/
+theorem emitElasticTailCall_self_and_hop_sound (ctx : ElasticEmitCtx) (argsIns : Array Instr) :
+    (emitElasticTailCall ctx argsIns (.returnCall ctx.selfFuncIdx) =
+      #[.localGet ctx.entryDepthLocal, .globalSet ctx.gDepth] ++ argsIns ++ #[.returnCall ctx.selfFuncIdx]) ∧
+    (∀ g th, g ≠ ctx.selfFuncIdx → ctx.tailHopFnOf.get? g = some th →
+      emitElasticTailCall ctx argsIns (.returnCall g) =
+        #[.localGet ctx.entryDepthLocal, .globalSet ctx.gDepth] ++ argsIns ++ #[.returnCall th]) := by
+  constructor
+  · unfold emitElasticTailCall; simp
+  · intro g th hne hth
+    unfold emitElasticTailCall
+    have hbeq : (g == ctx.selfFuncIdx) = false := beq_false_of_ne hne
+    dsimp only
+    rw [hbeq, hth]
+    rfl
+
+/-- **Theorem ES-19 (Direct Production Pre-Pass Inlining & Duplicate-Merging Target Protection, `#61(1)`)**:
+Whenever `opts.elasticStack = true`:
+1. Every pattern in `opts.elasticStackConfig.onlyList`, `opts.elasticStackConfig.excludeList`,
+   `elasticStackIntrinsicNames`, AND `opts.noInlineFuncs` is contained in `elasticProtectedNames opts`;
+2. `matchesFuncNameOrGlob` accepts both exact/leading-underscore matches (`matchesFuncNamePattern`)
+   AND `*`-glob matches (`pat.contains '*' = true ∧ globMatch pat name = true`). -/
+theorem elasticProtectedNames_includes_only_and_exclude (opts : WasmOptOptions)
+    (hEs : opts.elasticStack = true) :
+    (∀ p ∈ opts.elasticStackConfig.onlyList.toList, p ∈ (elasticProtectedNames opts).toList) ∧
+    (∀ p ∈ opts.elasticStackConfig.excludeList.toList, p ∈ (elasticProtectedNames opts).toList) ∧
+    (∀ p ∈ elasticStackIntrinsicNames.toList, p ∈ (elasticProtectedNames opts).toList) ∧
+    (∀ p ∈ opts.noInlineFuncs.toList, p ∈ (elasticProtectedNames opts).toList) ∧
+    (∀ pat name, matchesFuncNamePattern pat name = true → matchesFuncNameOrGlob pat name = true) ∧
+    (∀ pat name, pat.contains '*' = true → globMatch pat name = true → matchesFuncNameOrGlob pat name = true) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro p hp; unfold elasticProtectedNames; simp [hEs, hp]
+  · intro p hp; unfold elasticProtectedNames; simp [hEs, hp]
+  · intro p hp; unfold elasticProtectedNames; simp [hEs, hp]
+  · intro p hp; unfold elasticProtectedNames; simp [hEs, hp]
+  · intro pat name h; unfold matchesFuncNameOrGlob; simp [h]
+  · intro pat name hc hg; unfold matchesFuncNameOrGlob; simp [hc, hg]
+
+/-- **Theorem ES-20 (Direct Production `CtorEval.ctorInstrAllowsMem0Only` Multi-Memory Isolation & Disjointness, `#58`)**:
+1. Every memory instruction referencing ANY non-zero memory index (`memIdx ≠ 0`) is rejected (`false`)
+   by `ctorInstrAllowsMem0Only` (causing `CtorEval.evalPureFunc` to fail closed with `none`);
+2. For EVERY Elastic Stack spill memory `spillMemIdx ≥ 1`, any memory operation satisfying
+   `instrOnlyTouchesSpillMem spillMemIdx ins = true` is strictly rejected (`ctorInstrAllowsMem0Only ins = false`) —
+   proving `CtorEval` is mathematically disjoint from Elastic Stack's private spill memory! -/
+theorem ctorInstrAllowsMem0Only_rejects_nonzero_and_disjoint_from_spillMem :
+    (∀ op ma, ma.memIdx.getD 0 ≠ 0 → ctorInstrAllowsMem0Only (.memOp op ma) = false) ∧
+    (∀ op ma, ma.memIdx.getD 0 ≠ 0 → ctorInstrAllowsMem0Only (.simdMem op ma) = false) ∧
+    (∀ op ma ln, ma.memIdx.getD 0 ≠ 0 → ctorInstrAllowsMem0Only (.simdMemLane op ma ln) = false) ∧
+    (∀ op ma, ma.memIdx.getD 0 ≠ 0 → ctorInstrAllowsMem0Only (.atomicMem op ma) = false) ∧
+    (∀ mi, mi ≠ 0 → ctorInstrAllowsMem0Only (.memorySize mi) = false) ∧
+    (∀ mi, mi ≠ 0 → ctorInstrAllowsMem0Only (.memoryGrow mi) = false) ∧
+    (∀ mi, mi ≠ 0 → ctorInstrAllowsMem0Only (.memoryFill mi) = false) ∧
+    (∀ di mi, mi ≠ 0 → ctorInstrAllowsMem0Only (.memoryInit di mi) = false) ∧
+    (∀ d s, (d ≠ 0 ∨ s ≠ 0) → ctorInstrAllowsMem0Only (.memoryCopy d s) = false) ∧
+    (∀ spillMemIdx ins, spillMemIdx ≥ 1 →
+      instrOnlyTouchesSpillMem spillMemIdx ins = true →
+      (match ins with
+       | .memOp _ _ | .simdMem _ _ | .simdMemLane _ _ _ | .atomicMem _ _
+       | .memorySize _ | .memoryGrow _ | .memoryFill _ | .memoryCopy _ _ | .memoryInit _ _ => True
+       | _ => False) →
+      ctorInstrAllowsMem0Only ins = false) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro op ma h; simp [ctorInstrAllowsMem0Only, h]
+  · intro op ma h; simp [ctorInstrAllowsMem0Only, h]
+  · intro op ma ln h; simp [ctorInstrAllowsMem0Only, h]
+  · intro op ma h; simp [ctorInstrAllowsMem0Only, h]
+  · intro mi h; simp [ctorInstrAllowsMem0Only, h]
+  · intro mi h; simp [ctorInstrAllowsMem0Only, h]
+  · intro mi h; simp [ctorInstrAllowsMem0Only, h]
+  · intro di mi h; simp [ctorInstrAllowsMem0Only, h]
+  · intro d s h
+    rcases h with hd | hs
+    · simp [ctorInstrAllowsMem0Only, hd]
+    · simp [ctorInstrAllowsMem0Only, hs]
+  · intro spillMemIdx ins hPos hSpill hIsMem
+    cases ins with
+    | memOp op ma =>
+      simp only [instrOnlyTouchesSpillMem, beq_iff_eq] at hSpill
+      simp [ctorInstrAllowsMem0Only, hSpill]; omega
+    | simdMem op ma =>
+      simp only [instrOnlyTouchesSpillMem, beq_iff_eq] at hSpill
+      simp [ctorInstrAllowsMem0Only, hSpill]; omega
+    | simdMemLane op ma ln =>
+      simp only [instrOnlyTouchesSpillMem, beq_iff_eq] at hSpill
+      simp [ctorInstrAllowsMem0Only, hSpill]; omega
+    | atomicMem op ma =>
+      simp only [instrOnlyTouchesSpillMem, beq_iff_eq] at hSpill
+      simp [ctorInstrAllowsMem0Only, hSpill]; omega
+    | memorySize mi =>
+      simp only [instrOnlyTouchesSpillMem, beq_iff_eq] at hSpill
+      simp [ctorInstrAllowsMem0Only, hSpill]; omega
+    | memoryGrow mi =>
+      simp only [instrOnlyTouchesSpillMem, beq_iff_eq] at hSpill
+      simp [ctorInstrAllowsMem0Only, hSpill]; omega
+    | memoryFill mi =>
+      simp only [instrOnlyTouchesSpillMem, beq_iff_eq] at hSpill
+      simp [ctorInstrAllowsMem0Only, hSpill]; omega
+    | memoryInit di mi =>
+      simp only [instrOnlyTouchesSpillMem, beq_iff_eq] at hSpill
+      simp [ctorInstrAllowsMem0Only, hSpill]; omega
+    | memoryCopy d s =>
+      simp only [instrOnlyTouchesSpillMem, Bool.and_eq_true, beq_iff_eq] at hSpill
+      simp [ctorInstrAllowsMem0Only, hSpill.1, hSpill.2]; omega
+    | _ => exact False.elim hIsMem
+
+/-- **Theorem ES-21 (Direct Production `buildTailHopHelperBody` Leaf-Hop Signaling Soundness, `#61(3)`)**:
+Every generated `$__elastic_tail_hop_f` helper sets `gNextFn := fid`, `gIsLeaf := 1`, and `gState := 1`
+in sequence (guaranteeing the trampoline executes a pure O(1)-space tail hop without pushing any
+marker or incrementing `gSegDepth`). -/
+theorem buildTailHopHelperBody_signals_leaf_hop (ft : FuncType) (fid : Nat)
+    (spillMemIdx gState gNextFn gIsLeaf ensureFn : Nat) (refTables : Array RefSpillTable) :
+    ∃ pre post,
+      (buildTailHopHelperBody ft fid spillMemIdx gState gNextFn gIsLeaf ensureFn refTables).instrs =
+        pre ++ #[.i32Const (fid : Int), .globalSet gNextFn,
+                 .i32Const 1, .globalSet gIsLeaf,
+                 .i32Const 1, .globalSet gState] ++ post := by
+  unfold buildTailHopHelperBody
+  refine ⟨#[.i32Const 4, .call ensureFn] ++ emitEnsureRefStages ft.params refTables ++
+      ((Array.range ft.params.size).foldl (init := #[]) fun acc pi =>
+        match (computeSpillableStageLayout ft.params).1[pi]? with
+        | some (vt, isRef, offOrSlot) =>
+          acc ++ emitStageStoreLocalEx spillMemIdx refTables vt isRef offOrSlot pi
+        | none => acc),
+    ft.results.map emitDummyConst ++ #[.simple 0x0b], ?_⟩
+  simp only [Array.append_assoc]
+  rfl
 
 end LeanEmscripten.Proofs

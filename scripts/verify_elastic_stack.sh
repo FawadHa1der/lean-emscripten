@@ -1053,6 +1053,179 @@ else
   fi
 fi
 
+# ==============================================================================
+# TEST 20 (Issue #57): Trap Recovery After ELASTIC_STACK_MAX_BYTES Exhaustion
+# ==============================================================================
+echo "--- Test 20 (#57): Recover cleanly after ELASTIC_STACK_MAX_BYTES trap ---"
+cat > "$TMP_DIR/t20_trap.c" <<'EOF'
+#include <stdint.h>
+#include <emscripten.h>
+
+extern int __lean_emscripten_elastic_stack_bytes(void);
+extern int __lean_emscripten_elastic_stack_depth(void);
+
+EMSCRIPTEN_KEEPALIVE
+__attribute__((noinline))
+int rec_trap(int n) {
+  volatile int pad[16];
+  pad[0] = n;
+  if (n <= 0) return 0;
+  return rec_trap(n - 1) + pad[0];
+}
+
+EMSCRIPTEN_KEEPALIVE
+int get_bytes(void) { return __lean_emscripten_elastic_stack_bytes(); }
+
+EMSCRIPTEN_KEEPALIVE
+int get_depth(void) { return __lean_emscripten_elastic_stack_depth(); }
+EOF
+
+if "$BIN/emcc" -O2 -sELASTIC_STACK=1 -sELASTIC_STACK_INTRINSICS=1 -sELASTIC_STACK_SEGMENT_DEPTH=8 \
+    -sELASTIC_STACK_MAX_BYTES=65536 -sSTACK_SIZE=4MB -sMODULARIZE=1 -sEXPORT_NAME=createT20 \
+    -sEXPORTED_FUNCTIONS=_rec_trap,_get_bytes,_get_depth \
+    "$TMP_DIR/t20_trap.c" -o "$TMP_DIR/t20_trap.js" >"$TMP_DIR/t20_trap.log" 2>&1; then
+  OUT20="$("$NODE_BIN" --stack-size=384 -e "
+    const create = require('$TMP_DIR/t20_trap.js');
+    create().then(M => {
+      let trapped = false;
+      try { M._rec_trap(50000); } catch (e) { trapped = true; }
+      const r1 = M._rec_trap(5);
+      const b1 = M._get_bytes();
+      const d1 = M._get_depth();
+      const r2 = M._rec_trap(100);
+      const b2 = M._get_bytes();
+      const d2 = M._get_depth();
+      console.log('TRAP=' + [trapped, r1, b1, d1, r2, b2, d2].join(','));
+    }).catch(e => { console.error(e); process.exit(1); });
+  " 2>&1 || true)"
+  check_eq "T20 (#57): ELASTIC_STACK_MAX_BYTES trap recovers cleanly with zero leaked spill bytes" \
+    "$OUT20" "TRAP=true,15,0,0,5050,0,0"
+else
+  fail "T20 (#57): compile" "$(tail -n 10 "$TMP_DIR/t20_trap.log")"
+fi
+
+# ==============================================================================
+# TEST 21 (Issue #58): -sEVAL_CTORS=1 + -sELASTIC_STACK=1 Pass Ordering & Mem0 Safety
+# ==============================================================================
+echo "--- Test 21 (#58): -sEVAL_CTORS=1 + -sELASTIC_STACK=1 preserves Memory 0 & deep spills ---"
+cat > "$TMP_DIR/t21_ctors.cpp" <<'EOF'
+#include <cstdio>
+#include <cstdint>
+
+__attribute__((noinline))
+static int64_t rec_sum(int n) {
+  volatile int x = n;
+  if (n <= 0) return 0;
+  return rec_sum(n - 1) + x;
+}
+
+struct GlobalInit {
+  uint32_t magic;
+  int64_t precomputed;
+  GlobalInit() : magic(0x11223344u), precomputed(rec_sum(10)) {}
+};
+
+static GlobalInit g_init;
+
+int main() {
+  int64_t deep = rec_sum(20000);
+  printf("CTOR=%08x,%lld,%lld\n", g_init.magic, (long long)g_init.precomputed, (long long)deep);
+  return 0;
+}
+EOF
+
+if "$BIN/em++" -O2 -sEVAL_CTORS=1 -sELASTIC_STACK=1 -sELASTIC_STACK_SEGMENT_DEPTH=16 -sSTACK_SIZE=4MB \
+    "$TMP_DIR/t21_ctors.cpp" -o "$TMP_DIR/t21_ctors.js" >"$TMP_DIR/t21_ctors.log" 2>&1; then
+  OUT21="$("$NODE_BIN" --stack-size=384 "$TMP_DIR/t21_ctors.js" 2>&1 || true)"
+  check_eq "T21 (#58): -sEVAL_CTORS=1 + -sELASTIC_STACK=1 preserves ctor data and survives depth 20,000" \
+    "$OUT21" "CTOR=11223344,55,200010000"
+else
+  fail "T21 (#58): compile" "$(tail -n 10 "$TMP_DIR/t21_ctors.log")"
+fi
+
+# ==============================================================================
+# TEST 22 (Issue #61(1)): -O2 Protects ELASTIC_STACK_ONLY Glob Target From Inlining
+# ==============================================================================
+echo "--- Test 22 (#61(1)): -O2 preserves small single-caller ELASTIC_STACK_ONLY glob target ---"
+cat > "$TMP_DIR/t22_inline.c" <<'EOF'
+#include <stdio.h>
+#include <stdint.h>
+
+// Intentionally small, single-caller helper (compiled at -O0 to .o so Clang keeps it separate,
+// then linked with -O2 so lean-emscripten's Wasm inliner would inline it without #61(1) protection!)
+int64_t small_rec_target(int n) {
+  volatile int x = n;
+  if (n <= 0) return 0;
+  return small_rec_target(n - 1) + x;
+}
+
+int main(void) {
+  printf("INL=%lld\n", (long long)small_rec_target(25000));
+  return 0;
+}
+EOF
+
+if "$BIN/emcc" -O0 -c "$TMP_DIR/t22_inline.c" -o "$TMP_DIR/t22_inline.o" >"$TMP_DIR/t22_inline.log" 2>&1 && \
+   "$BIN/emcc" -O2 -sELASTIC_STACK=1 -sELASTIC_STACK_SEGMENT_DEPTH=16 \
+    -sELASTIC_STACK_ONLY=small_rec_* -sSTACK_SIZE=4MB \
+    "$TMP_DIR/t22_inline.o" -o "$TMP_DIR/t22_inline.js" >>"$TMP_DIR/t22_inline.log" 2>&1; then
+  OUT22="$("$NODE_BIN" --stack-size=384 "$TMP_DIR/t22_inline.js" 2>&1 || true)"
+  check_eq "T22 (#61(1)): -O2 protects ELASTIC_STACK_ONLY=small_rec_* and survives depth 25,000" \
+    "$OUT22" "INL=312512500"
+else
+  fail "T22 (#61(1)): compile" "$(tail -n 10 "$TMP_DIR/t22_inline.log")"
+fi
+
+# ==============================================================================
+# TEST 23 (Issue #61(3)): O(1) Self & Mutual Tail Calls Inside Elastic Stack Targets
+# ==============================================================================
+echo "--- Test 23 (#61(3)): O(1) self & mutual musttail under strict 64 KiB Elastic Stack cap ---"
+cat > "$TMP_DIR/t23_tail.c" <<'EOF'
+#include <stdio.h>
+#include <stdint.h>
+
+extern int __lean_emscripten_elastic_stack_bytes(void);
+
+__attribute__((noinline))
+static int64_t self_tail(int n, int64_t acc) {
+  if (n <= 0) return acc;
+  __attribute__((musttail)) return self_tail(n - 1, acc + 1);
+}
+
+__attribute__((noinline)) static int64_t odd_tail(int n, int64_t acc);
+
+__attribute__((noinline))
+static int64_t even_tail(int n, int64_t acc) {
+  if (n <= 0) return acc;
+  __attribute__((musttail)) return odd_tail(n - 1, acc + 1);
+}
+
+__attribute__((noinline))
+static int64_t odd_tail(int n, int64_t acc) {
+  if (n <= 0) return acc;
+  __attribute__((musttail)) return even_tail(n - 1, acc + 1);
+}
+
+int main(void) {
+  int64_t s = self_tail(200000, 0);
+  int b1 = __lean_emscripten_elastic_stack_bytes();
+  int64_t m = even_tail(200000, 0);
+  int b2 = __lean_emscripten_elastic_stack_bytes();
+  printf("TAIL_ES=%lld,%d,%lld,%d\n", (long long)s, b1, (long long)m, b2);
+  return 0;
+}
+EOF
+
+if "$BIN/emcc" -O2 -mtail-call -sELASTIC_STACK=1 -sELASTIC_STACK_INTRINSICS=1 \
+    -sELASTIC_STACK_SEGMENT_DEPTH=8 -sELASTIC_STACK_MAX_BYTES=65536 \
+    "$TMP_DIR/t23_tail.c" -o "$TMP_DIR/t23_tail.js" >"$TMP_DIR/t23_tail.log" 2>&1; then
+  OUT23="$("$NODE_BIN" --stack-size=384 "$TMP_DIR/t23_tail.js" 2>&1 || true)"
+  check_eq "T23 (#61(3)): O(1) self (200k) & mutual (200k) musttail succeed under 64 KiB Elastic Stack cap" \
+    "$OUT23" "TAIL_ES=200000,0,200000,0"
+else
+  fail "T23 (#61(3)): compile" "$(tail -n 10 "$TMP_DIR/t23_tail.log")"
+fi
+
 echo ""
 echo "================================================================"
 echo "  Elastic Stack E2E Summary: $PASS passed, $FAIL failed"

@@ -531,6 +531,7 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
         validate := s.getBool "ELASTIC_STACK_VALIDATE"
         useLegacyExceptions := some (s.getBool "WASM_LEGACY_EXCEPTIONS")
       }
+      evalCtorsNames := if s.getBool "EVAL_CTORS" && !s.getBool "SIDE_MODULE" then #[wasmCallCtorsName] else #[]
       noInlineFuncs := s.getList "WASM_NO_INLINE_FUNCS"
       minifyImports := false
       minifyExports := false
@@ -546,8 +547,9 @@ def phasePostLinkOptimize (cfg : Config) (s : SettingsManager) (opts : EmccOptio
       let msg := if err.startsWith "emcc: error:" then err else s!"emcc: error: {err}"
       throw (IO.userError msg)
 
-  -- 2. Pure Lean `wasm-ctor-eval` (when `-sEVAL_CTORS`)
-  if s.getBool "EVAL_CTORS" && !s.getBool "SIDE_MODULE" then
+  -- 2. Pure Lean `wasm-ctor-eval` fallback when `needOpt == false` (when `needOpt == true`,
+  --    `evalCtors` already ran inside `optimizeWasmModuleChecked` BEFORE `applyElasticStackPass`, `#58`!)
+  if !needOpt && s.getBool "EVAL_CTORS" && !s.getBool "SIDE_MODULE" then
     let ctorRes := Wasm.evalCtors wasmMod #[wasmCallCtorsName]
     wasmMod := ctorRes.wasmModule
 

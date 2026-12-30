@@ -456,6 +456,18 @@ private structure RuntimeCtrlFrame where
   endArity    : Nat
   deriving Inhabited
 
+/-- Pure Memory 0 guard enforced on every instruction in `evalPureFunc` (`#58`):
+fails closed (`false`) on any multi-memory instruction targeting a memory index `≠ 0`
+(such as Elastic Stack's private `memory[spillMemIdx]`), making `CtorEval` provably disjoint
+from non-zero spill memories! -/
+def ctorInstrAllowsMem0Only : Instr → Bool
+  | .memOp _ ma | .simdMem _ ma | .simdMemLane _ ma _ | .atomicMem _ ma =>
+    ma.memIdx.getD 0 == 0
+  | .memorySize mi | .memoryGrow mi | .memoryFill mi | .memoryInit _ mi =>
+    mi == 0
+  | .memoryCopy d s => d == 0 && s == 0
+  | _ => true
+
 /-- Execute a pure Wasm function (full structured control flow + ALU + memory) at compile time (total via `fuel`). -/
 private def evalPureFunc (m : WasmModule) (funcIdx : Nat) (args : Array EvalVal)
     (st : EvalState) (fuel : Nat := 49) : Option (EvalState × Array EvalVal) :=
@@ -514,6 +526,7 @@ private def evalPureFunc (m : WasmModule) (funcIdx : Nat) (args : Array EvalVal)
       curSt := { curSt with steps := curSt.steps + 1 }
       if curSt.steps > curSt.maxSteps then return none
       let ins := body.instrs[pc]!
+      if !ctorInstrAllowsMem0Only ins then return none
       match ins with
       | .simple 0x00 => return none -- unreachable
       | .simple 0x01 => pc := pc + 1 -- nop
@@ -667,15 +680,18 @@ private def evalPureFunc (m : WasmModule) (funcIdx : Nat) (args : Array EvalVal)
           if isTail then return some (curSt, rets)
           stack := stack ++ rets
           pc := pc + 1
-      | .memorySize _ =>
+      | .memorySize midx =>
+        if midx != 0 then return none
         stack := stack.push (if curSt.memIs64 then .i64 curSt.memPages.toUInt64 else .i32 curSt.memPages.toUInt32); pc := pc + 1
-      | .memoryGrow _ =>
+      | .memoryGrow midx =>
+        if midx != 0 then return none
         let some deltaVal := stack.back? | return none
         stack := stack.pop
         let oldPages := curSt.memPages
         curSt := { curSt with memPages := oldPages + deltaVal.toNatVal }
         stack := stack.push (if curSt.memIs64 then .i64 oldPages.toUInt64 else .i32 oldPages.toUInt32); pc := pc + 1
-      | .memoryCopy _ _ =>
+      | .memoryCopy dstMem srcMem =>
+        if dstMem != 0 || srcMem != 0 then return none
         if stack.size < 3 then return none
         let some (.i32 len) := stack[stack.size - 1]? | return none
         let some (.i32 src) := stack[stack.size - 2]? | return none
@@ -688,7 +704,8 @@ private def evalPureFunc (m : WasmModule) (funcIdx : Nat) (args : Array EvalVal)
         for k in [:len.toNat] do mw := mw.insert (dst.toNat + k) tmp[k]!
         curSt := { curSt with memWrites := mw, steps := curSt.steps + len.toNat }
         pc := pc + 1
-      | .memoryFill _ =>
+      | .memoryFill midx =>
+        if midx != 0 then return none
         if stack.size < 3 then return none
         let some (.i32 len) := stack[stack.size - 1]? | return none
         let some (.i32 val) := stack[stack.size - 2]? | return none
@@ -701,6 +718,7 @@ private def evalPureFunc (m : WasmModule) (funcIdx : Nat) (args : Array EvalVal)
         curSt := { curSt with memWrites := mw, steps := curSt.steps + len.toNat }
         pc := pc + 1
       | .memOp op ma =>
+        if ma.memIdx.getD 0 != 0 then return none
         match op with
         | 0x28 => -- i32.load
           let some (.i32 base) := stack.back? | return none

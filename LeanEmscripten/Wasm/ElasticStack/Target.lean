@@ -55,6 +55,14 @@ structure ElasticStackResult where
   error?                : Option String := none
   deriving Inhabited
 
+/--
+Convert an unsigned 32-bit value to the canonical signed `i32` immediate (`[-2^31, 2^31 - 1]`)
+required by WebAssembly `i32.const` SLEB128 encoding (prevents invalid 5-byte varints at `≥ 2 GiB`).
+-/
+def u32ToSignedI32 (u : Nat) : Int :=
+  let lo := u % 0x100000000
+  if lo ≥ 0x80000000 then Int.ofNat lo - 0x100000000 else Int.ofNat lo
+
 /-- Check whether every type in `ts` can be serialized into linear memory (`memory[spillMemIdx]`). -/
 def allStorableTypes (ts : Array ValType) : Bool :=
   ts.all fun vt => (valTypeByteSize vt).isSome
@@ -70,14 +78,19 @@ def spillableRefHeapType? : ValType → Option Int
 def isSpillableLocalType (vt : ValType) : Bool :=
   (valTypeByteSize vt).isSome || (spillableRefHeapType? vt).isSome
 
-/-- Private per-reftype spill table bookkeeping (one per ref type actually used in target locals). -/
+/-- Check whether every type in `ts` can be spilled/staged via linear `memory[spillMemIdx]` or private ref tables (`#59`, `#61`). -/
+def allSpillableTypes (ts : Array ValType) : Bool :=
+  ts.all isSpillableLocalType
+
+/-- Private per-reftype spill table bookkeeping (one per ref type actually used in target locals/params/results). -/
 structure RefSpillTable where
-  valType   : ValType
-  heapType  : Int
-  tableIdx  : Nat
-  gSp       : Nat
-  gLimit    : Nat
-  ensureFn  : Nat
+  valType    : ValType
+  heapType   : Int
+  tableIdx   : Nat
+  gSp        : Nat
+  gLimit     : Nat
+  ensureFn   : Nat
+  stageSlots : Nat := 0
   deriving Repr, Inhabited
 
 /-- Exception propagation strategy selected for the module (handles multi-tag Legacy EH & Exnref `catch_all_ref`). -/
@@ -242,10 +255,10 @@ def findUnmatchedElasticOnlyPatterns (m : WasmModule) (cfg : ElasticStackConfig)
       if let some nm := fnNm? then
         let excluded := isElasticIntrinsicName nm || cfg.excludeList.any (fun pat => globMatch pat nm)
         if !excluded then
-          let storable := match m.getFunctionType? fIdx with
-            | some ft => allStorableTypes ft.params && allStorableTypes ft.results
+          let spillable := match m.getFunctionType? fIdx with
+            | some ft => allSpillableTypes ft.params && allSpillableTypes ft.results
             | none => false
-          if storable then
+          if spillable then
             for pi in [:cfg.onlyList.size] do
               if !matched[pi]! && globMatch cfg.onlyList[pi]! nm then
                 matched := matched.set! pi true
@@ -256,26 +269,186 @@ def findUnmatchedElasticOnlyPatterns (m : WasmModule) (cfg : ElasticStackConfig)
         unmatched := unmatched.push cfg.onlyList[pi]!
     return unmatched
 
+/-- Collect all function indices referenced via `.refFunc` inside an instruction array. -/
+def collectRefFuncsInInstrs (ins : Array Instr) : Array Nat :=
+  ins.foldl (init := #[]) fun acc i =>
+    match i with
+    | .refFunc f => acc.push f
+    | _ => acc
+
+/--
+Collect every address-taken function index across the entire module (`#60`):
+1. All 8 structured `ElemSegment` forms (`activeFuncs`, `passiveFuncs`, `activeTableFuncs`,
+   `declarativeFuncs`, `activeExprs`, `passiveExprs`, `activeTableExprs`, `declarativeExprs`),
+2. Wasm 3.0 `tableInitExprs`,
+3. Global initializer expressions, and
+4. Function body `ref.func` instructions.
+Single source of truth shared by `computeElasticTargetSet` and `depthIsoSet`.
+-/
+def collectAddressTakenFuncs (m : WasmModule) : Array Nat :=
+  let fromElems := m.elements.foldl (init := #[]) fun acc el => acc ++ el.collectFuncIndices
+  let fromTblInit := m.tableInitExprs.foldl (init := fromElems) fun acc exprOpt =>
+    acc ++ (exprOpt.map collectRefFuncsInInstrs).getD #[]
+  let fromGlobals := m.globals.foldl (init := fromTblInit) fun acc g =>
+    acc ++ collectRefFuncsInInstrs g.init
+  m.codes.foldl (init := fromGlobals) fun acc body =>
+    acc ++ collectRefFuncsInInstrs body.instrs
+
+/--
+Compute `inCycleBridge : Array Bool` (indexed by defined function `ci ∈ [:nDef]`) marking every
+defined function in a cyclic SCC or on a between-SCC bridge path (`reachFwd && reachBwd`),
+using O(V + E) virtual signature hubs over ALL 8 `ElemSegment` forms + `tableInitExprs` (`#60`).
+-/
+private def computeAutoSccReach (m : WasmModule) (ignoreIndirect : Bool) : Array Bool := Id.run do
+  let nImp := m.numImportedFuncs
+  let nDef := m.codes.size
+  if nDef == 0 then return #[]
+
+  let mut hubOfType : Std.HashMap FuncType Nat := {}
+  let mut hubTargets : Array (Array Nat) := #[]
+  if !ignoreIndirect then
+    let mut addrTaken : Array Bool := Array.replicate nDef false
+    for f in collectAddressTakenFuncs m do
+      if f >= nImp && f - nImp < nDef then
+        addrTaken := addrTaken.setIfInBounds (f - nImp) true
+    for ci in [:nDef] do
+      if addrTaken.getD ci false then
+        if let some ft := m.getFunctionType? (nImp + ci) then
+          match hubOfType.get? ft with
+          | some hi =>
+            hubTargets := hubTargets.modify hi (·.push ci)
+          | none =>
+            let hi := hubTargets.size
+            hubOfType := hubOfType.insert ft hi
+            hubTargets := hubTargets.push #[ci]
+
+  let numVerts := nDef + hubTargets.size
+  let mut adj : Array (Array Nat) := Array.mkEmpty numVerts
+  let mut revAdj : Array (Array Nat) := Array.replicate numVerts #[]
+  for ci in [:nDef] do
+    let mut edges : Array Nat := #[]
+    let mut seen : Std.HashSet Nat := {}
+    let bodyInstrs := match m.codes[ci]? with | some b => b.instrs | none => #[]
+    for ins in bodyInstrs do
+      match ins with
+      | .call g | .returnCall g =>
+        if g >= nImp && g - nImp < nDef then
+          let dj := g - nImp
+          if !seen.contains dj then
+            seen := seen.insert dj
+            edges := edges.push dj
+      | .callIndirect tidx _ | .returnCallIndirect tidx _ =>
+        if !ignoreIndirect then
+          if let some ft := m.types[tidx]? then
+            if let some hi := hubOfType.get? ft then
+              let hubVert := nDef + hi
+              if !seen.contains hubVert then
+                seen := seen.insert hubVert
+                edges := edges.push hubVert
+      | _ => pure ()
+    adj := adj.push edges
+    for w in edges do
+      revAdj := revAdj.modify w (·.push ci)
+
+  for hi in [:hubTargets.size] do
+    let hubVert := nDef + hi
+    let tgts := hubTargets.getD hi #[]
+    adj := adj.push tgts
+    for dj in tgts do
+      revAdj := revAdj.modify dj (·.push hubVert)
+
+  let sccs := computeTarjanSccs adj
+  let mut cycVerts : Array Bool := Array.replicate numVerts false
+  let mut cycSeedList : Array Nat := #[]
+  for comp in sccs do
+    if comp.size > 1 then
+      for v in comp do
+        if !cycVerts.getD v true then
+          cycVerts := cycVerts.setIfInBounds v true
+          cycSeedList := cycSeedList.push v
+    else if comp.size == 1 then
+      let v := comp.getD 0 numVerts
+      if v < nDef && (adj.getD v #[]).contains v then
+        if !cycVerts.getD v true then
+          cycVerts := cycVerts.setIfInBounds v true
+          cycSeedList := cycSeedList.push v
+
+  if cycSeedList.isEmpty then return Array.replicate nDef false
+
+  let bfsReach (graph : Array (Array Nat)) : Array Bool := Id.run do
+    let mut vis := cycVerts
+    let mut queue := cycSeedList
+    let mut qi : Nat := 0
+    while qi < queue.size do
+      let u := queue.getD qi numVerts
+      qi := qi + 1
+      for w in graph.getD u #[] do
+        if !vis.getD w true then
+          vis := vis.setIfInBounds w true
+          queue := queue.push w
+    return vis
+
+  let reachFwd := bfsReach adj
+  let reachBwd := bfsReach revAdj
+  let mut res : Array Bool := Array.mkEmpty nDef
+  for ci in [:nDef] do
+    res := res.push (reachFwd.getD ci false && reachBwd.getD ci false)
+  return res
+
+/--
+Return every un-excluded defined function index (`nImp + ci`) that sits inside a recursive SCC
+or between-SCC bridge in auto-SCC mode (`cfg.onlyList.isEmpty`) yet has a non-spillable
+signature (e.g., WasmGC concrete `(ref $t)` param/result), so `applyElasticStackPass` can fail
+closed instead of silently breaking the cycle into unspilled native recursion (`#61`).
+Returns `#[]` immediately when `cfg.onlyList` is non-empty.
+-/
+def findUnspillableCycleFuncs (m : WasmModule) (cfg : ElasticStackConfig) : Array Nat :=
+  if !cfg.onlyList.isEmpty then #[]
+  else Id.run do
+    let nImp := m.numImportedFuncs
+    let nDef := m.codes.size
+    if nDef == 0 then return #[]
+    let ns := parseNameSection m
+    let mut exportNameByFunc : Std.HashMap Nat String := {}
+    for ex in m.exports do
+      if ex.kind == .func then exportNameByFunc := exportNameByFunc.insert ex.index ex.name
+    let funcNameOf (fIdx : Nat) : Option String :=
+      match ns.funcNames.get? fIdx with
+      | some nm => some nm
+      | none => exportNameByFunc.get? fIdx
+    let matchesExclude (ci : Nat) : Bool :=
+      match funcNameOf (nImp + ci) with
+      | some nm => isElasticIntrinsicName nm || cfg.excludeList.any (fun pat => globMatch pat nm)
+      | none => false
+    let isSpillableFunc (ci : Nat) : Bool :=
+      match m.getFunctionType? (nImp + ci) with
+      | some ft => allSpillableTypes ft.params && allSpillableTypes ft.results
+      | none => false
+    let inCyc := computeAutoSccReach m cfg.ignoreIndirect
+    let mut bad : Array Nat := #[]
+    for ci in [:nDef] do
+      if inCyc.getD ci false && !matchesExclude ci && !isSpillableFunc ci then
+        bad := bad.push (nImp + ci)
+    return bad
+
 /--
 Compute the exact set of defined function indices (`nImp + ci`) to instrument with
 Elastic Linear Stack:
 - When `cfg.onlyList` is non-empty: short-circuits immediately in O(N) before graph construction,
   surgically instrumenting ONLY functions matching `onlyList`!
 - Otherwise builds the intra-module call graph (direct calls + O(V + E) virtual per-signature
-  hubs for `call_indirect`/`return_call_indirect` unless `cfg.ignoreIndirect`, mathematically
-  equivalent to full bipartite indirect cliques without O(|C|·|T|) edge blowup).
-- Finds all cyclic SCCs (size > 1, or self-loop) via iterative Tarjan's algorithm.
-- Adds between-SCC bridges (`reachFwd ∩ reachBwd`) so no uninstrumented function ever sits on
-  a path between two instrumented functions.
-- Excludes `cfg.excludeList`, Elastic Stack intrinsics, and any function with non-storable
-  reference-typed params/results.
+  hubs across ALL 8 `ElemSegment` forms + `tableInitExprs` unless `cfg.ignoreIndirect`).
+- Finds all cyclic SCCs (size > 1, or self-loop) via iterative Tarjan's algorithm and adds
+  between-SCC bridges (`reachFwd ∩ reachBwd`).
+- Excludes `cfg.excludeList`, Elastic Stack intrinsics, and any function with non-spillable
+  (e.g., WasmGC concrete `(ref $t)`) params/results; numeric, `v128`, `funcref`, `externref`,
+  and `exnref` signatures are ALL supported (`#59`, `#61`).
 -/
 def computeElasticTargetSet (m : WasmModule) (cfg : ElasticStackConfig) : Std.HashSet Nat := Id.run do
   let nImp := m.numImportedFuncs
   let nDef := m.codes.size
   if nDef == 0 then return {}
 
-  -- Collect function names from `name` section and exports for glob filtering
   let ns := parseNameSection m
   let mut exportNameByFunc : Std.HashMap Nat String := {}
   for ex in m.exports do
@@ -285,9 +458,9 @@ def computeElasticTargetSet (m : WasmModule) (cfg : ElasticStackConfig) : Std.Ha
     | some nm => some nm
     | none => exportNameByFunc.get? fIdx
 
-  let isStorableFunc (ci : Nat) : Bool :=
+  let isSpillableFunc (ci : Nat) : Bool :=
     match m.getFunctionType? (nImp + ci) with
-    | some ft => allStorableTypes ft.params && allStorableTypes ft.results
+    | some ft => allSpillableTypes ft.params && allSpillableTypes ft.results
     | none => false
 
   let matchesExclude (ci : Nat) : Bool :=
@@ -303,117 +476,14 @@ def computeElasticTargetSet (m : WasmModule) (cfg : ElasticStackConfig) : Std.Ha
       let matchesOnly := match funcNameOf (nImp + ci) with
         | some nm => cfg.onlyList.any (fun pat => globMatch pat nm)
         | none => false
-      if matchesOnly && !matchesExclude ci && isStorableFunc ci then
+      if matchesOnly && !matchesExclude ci && isSpillableFunc ci then
         res := res.insert (nImp + ci)
     return res
 
-  -- Collect address-taken defined functions grouped by canonical `FuncType`, and assign each
-  -- populated signature a virtual hub vertex `nDef + hi` so `call_indirect` uses O(V + E) edges
-  -- instead of O(|callSites| * |table|) explicit bipartite cliques!
-  let mut hubOfType : Std.HashMap FuncType Nat := {}
-  let mut hubTargets : Array (Array Nat) := #[]
-  if !cfg.ignoreIndirect then
-    let mut addrTaken : Array Bool := Array.replicate nDef false
-    for el in m.elements do
-      if let .activeFuncs _ fidxs := el then
-        for f in fidxs do
-          if f >= nImp && f - nImp < nDef then addrTaken := addrTaken.set! (f - nImp) true
-    for g in m.globals do
-      for ins in g.init do
-        if let .refFunc f := ins then
-          if f >= nImp && f - nImp < nDef then addrTaken := addrTaken.set! (f - nImp) true
-    for body in m.codes do
-      for ins in body.instrs do
-        if let .refFunc f := ins then
-          if f >= nImp && f - nImp < nDef then addrTaken := addrTaken.set! (f - nImp) true
-    for ci in [:nDef] do
-      if addrTaken[ci]! then
-        if let some ft := m.getFunctionType? (nImp + ci) then
-          match hubOfType.get? ft with
-          | some hi =>
-            hubTargets := hubTargets.modify hi (·.push ci)
-          | none =>
-            let hi := hubTargets.size
-            hubOfType := hubOfType.insert ft hi
-            hubTargets := hubTargets.push #[ci]
-
-  -- Build directed adjacency lists on vertices `0 .. nDef + hubTargets.size - 1`:
-  --   real functions: `0 .. nDef - 1`
-  --   virtual signature hubs: `nDef .. nDef + hubTargets.size - 1`
-  let numVerts := nDef + hubTargets.size
-  let mut adj : Array (Array Nat) := Array.mkEmpty numVerts
-  let mut revAdj : Array (Array Nat) := Array.replicate numVerts #[]
-  for ci in [:nDef] do
-    let mut edges : Array Nat := #[]
-    let mut seen : Std.HashSet Nat := {}
-    for ins in m.codes[ci]!.instrs do
-      match ins with
-      | .call g | .returnCall g =>
-        if g >= nImp && g - nImp < nDef then
-          let dj := g - nImp
-          if !seen.contains dj then
-            seen := seen.insert dj
-            edges := edges.push dj
-      | .callIndirect tidx _ | .returnCallIndirect tidx _ =>
-        if !cfg.ignoreIndirect then
-          if let some ft := m.types[tidx]? then
-            if let some hi := hubOfType.get? ft then
-              let hubVert := nDef + hi
-              if !seen.contains hubVert then
-                seen := seen.insert hubVert
-                edges := edges.push hubVert
-      | _ => pure ()
-    adj := adj.push edges
-    for w in edges do
-      revAdj := revAdj.modify w (·.push ci)
-
-  for hi in [:hubTargets.size] do
-    let hubVert := nDef + hi
-    let tgts := hubTargets[hi]!
-    adj := adj.push tgts
-    for dj in tgts do
-      revAdj := revAdj.modify dj (·.push hubVert)
-
-  -- Automatic Tarjan SCC mode: select all cyclic SCCs (including 2-node `{f, hub(ft)}` indirect self-loops!)
-  let sccs := computeTarjanSccs adj
-  let mut cycVerts : Array Bool := Array.replicate numVerts false
-  let mut cycSeedList : Array Nat := #[]
-  for comp in sccs do
-    if comp.size > 1 then
-      for v in comp do
-        if !cycVerts[v]! then
-          cycVerts := cycVerts.set! v true
-          cycSeedList := cycSeedList.push v
-    else if comp.size == 1 then
-      let v := comp[0]!
-      if v < nDef && adj[v]!.contains v then
-        if !cycVerts[v]! then
-          cycVerts := cycVerts.set! v true
-          cycSeedList := cycSeedList.push v
-
-  if cycSeedList.isEmpty then return {}
-
-  -- Between-SCC closure using O(V + E) `Array Bool` BFS: add any vertex `u` that is BOTH
-  -- reachable from `cycVerts` AND can reach `cycVerts`.
-  let bfsReach (graph : Array (Array Nat)) : Array Bool := Id.run do
-    let mut vis := cycVerts
-    let mut queue := cycSeedList
-    let mut qi : Nat := 0
-    while qi < queue.size do
-      let u := queue[qi]!
-      qi := qi + 1
-      for w in graph[u]! do
-        if !vis[w]! then
-          vis := vis.set! w true
-          queue := queue.push w
-    return vis
-
-  let reachFwd := bfsReach adj
-  let reachBwd := bfsReach revAdj
-
+  let inCyc := computeAutoSccReach m cfg.ignoreIndirect
   let mut targetSet : Std.HashSet Nat := {}
   for ci in [:nDef] do
-    if reachFwd[ci]! && reachBwd[ci]! && !matchesExclude ci && isStorableFunc ci then
+    if inCyc.getD ci false && !matchesExclude ci && isSpillableFunc ci then
       targetSet := targetSet.insert (nImp + ci)
   return targetSet
 

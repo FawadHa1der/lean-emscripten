@@ -72,6 +72,63 @@ def emitStageStoreLocal (spillMemIdx : Nat) (off : Nat) (vt : ValType) (srcLocal
     | _ => .memOp 0x36 ma
   #[.i32Const 0, .localGet srcLocal, storeIns]
 
+/-- Find the private `RefSpillTable` assigned to spillable reference type `vt`, if any. -/
+def findRefTable? (refTables : Array RefSpillTable) (vt : ValType) : Option RefSpillTable :=
+  refTables.find? (·.valType == vt)
+
+/--
+Compute staging layout for any spillable signature `ts` (supporting numeric/v128 types in
+`memory[spillMemIdx][0..]` AND `funcref`/`externref`/`exnref` in `RefSpillTable[0..stageSlots)`, `#59`, `#61`).
+Each entry is `(vt, isRef, byteOffsetOrRefSlot)`.
+-/
+def computeSpillableStageLayout (ts : Array ValType) : Array (ValType × Bool × Nat) × Nat := Id.run do
+  let mut byteOff : Nat := 0
+  let mut refCounts : Std.HashMap ValType Nat := {}
+  let mut entries : Array (ValType × Bool × Nat) := Array.mkEmpty ts.size
+  for vt in ts do
+    match valTypeByteSize vt with
+    | some sz =>
+      let aligned := if sz == 0 then byteOff else ((byteOff + sz - 1) / sz) * sz
+      entries := entries.push (vt, false, aligned)
+      byteOff := aligned + sz
+    | none =>
+      let slot := refCounts.getD vt 0
+      entries := entries.push (vt, true, slot)
+      refCounts := refCounts.insert vt (slot + 1)
+  return (entries, byteOff)
+
+/-- Emit `rt.ensureFn(0)` once for each distinct `RefSpillTable` whose `valType` appears in `ts`,
+ensuring the private table has been grown to at least `rt.gSp` (which is `≥ rt.stageSlots`). -/
+def emitEnsureRefStages (ts : Array ValType) (refTables : Array RefSpillTable) : Array Instr := Id.run do
+  let mut out : Array Instr := #[]
+  for rt in refTables do
+    if ts.any (· == rt.valType) then
+      out := out ++ #[.i32Const 0, .call rt.ensureFn]
+  return out
+
+/-- Emit a load from the numeric staging area OR a private `RefSpillTable` staging slot (immediately nulling the table slot for GC safety). -/
+def emitStageLoadValEx (spillMemIdx : Nat) (refTables : Array RefSpillTable)
+    (vt : ValType) (isRef : Bool) (offOrSlot : Nat) : Array Instr :=
+  if !isRef then
+    emitStageLoadVal spillMemIdx offOrSlot vt
+  else
+    match findRefTable? refTables vt with
+    | some rt =>
+      #[.i32Const (offOrSlot : Int), .tableGet rt.tableIdx,
+        .i32Const (offOrSlot : Int), .refNull rt.heapType, .tableSet rt.tableIdx]
+    | none => #[emitDummyConst vt]
+
+/-- Emit a store of `srcLocal` into the numeric staging area OR a private `RefSpillTable` staging slot. -/
+def emitStageStoreLocalEx (spillMemIdx : Nat) (refTables : Array RefSpillTable)
+    (vt : ValType) (isRef : Bool) (offOrSlot : Nat) (srcLocal : Nat) : Array Instr :=
+  if !isRef then
+    emitStageStoreLocal spillMemIdx offOrSlot vt srcLocal
+  else
+    match findRefTable? refTables vt with
+    | some rt =>
+      #[.i32Const (offOrSlot : Int), .localGet srcLocal, .tableSet rt.tableIdx]
+    | none => #[]
+
 /-- Compute per-position within-type indices for a result type array (fixes multi-value scratch overwrite, Bug B6). -/
 def computeTypePositionIndices (ts : Array ValType) : Array Nat := Id.run do
   let mut counts : Std.HashMap ValType Nat := {}
@@ -152,33 +209,47 @@ structure ElasticEmitCtx where
   rethrowPendingFn?  : Option Nat := none  -- shared `() -> ()` helper for `emitRewindPendingThrow`
   depthIsoWrapOf     : Std.HashMap Nat Nat := {}
   depthIsoIndirectOf : Std.HashMap (Nat × Nat) Nat := {}
+  selfFuncIdx        : Nat := 0            -- enables O(1) native self `return_call` (`#61`)
+  tailHopFnOf        : Std.HashMap Nat Nat := {} -- enables O(1) cross-target `return_call` via tail hop (`#61`)
+  rethrowExportIsoOf : Std.HashMap Nat Nat := {} -- guarantees `exportWrap` enters with `gDepth == 0` (`#57`)
+  refTables          : Array RefSpillTable := #[] -- private ref staging tables (`#59`, `#61`)
+  gAllowFastTable    : Nat := 0            -- one-shot token distinguishing live target `call_indirect` from post-trap entry (`#57`)
 
-/-- Emit instructions restoring `$__elastic_depth = entryDepthLocal + 1` inside a catch handler. -/
+/-- Emit instructions restoring `$__elastic_depth = entryDepthLocal + 1` and clearing `gAllowFastTable` inside a catch handler. -/
 def emitRestoreDepthInCatch (ctx : ElasticEmitCtx) : Array Instr :=
-  #[.localGet ctx.entryDepthLocal, .i32Const 1, .simple 0x6a, .globalSet ctx.gDepth]
+  #[.localGet ctx.entryDepthLocal, .i32Const 1, .simple 0x6a, .globalSet ctx.gDepth,
+    .i32Const 0, .globalSet ctx.gAllowFastTable]
 
 /--
-Emit a true tail call (`return_call` / `return_call_indirect`) from an instrumented target function
-to a non-target callee (which can NEVER return `gState == 1`), restoring `gDepth := entryDepthLocal`
-and popping the entire instrumented frame:
-- When `entryDepthLocal == 0` (e.g., monadic `bind` called from `lean_apply_*` via `export_wrap`),
-  jumps directly to the raw callee / `return_call_indirect` with ZERO depth-isolation wrapper frame!
-- When `entryDepthLocal > 0`, tail-calls `depthIsoWrap` / `depthIsoIndirect` which saves & restores
-  `entryDepthLocal` across any re-entrant call and exception, STILL popping the instrumented frame!
+Emit a true O(1)-space tail call (`return_call` / `return_call_indirect`) from an instrumented
+target function, ALWAYS beginning with `gDepth := entryDepthLocal` (proved by Theorem ES-10):
+- Self tail call (`g == ctx.selfFuncIdx`): jumps directly via native `return_call g` at full CPU speed!
+- Cross-target tail call (`ctx.tailHopFnOf[g] = some th`): tail-calls `$__elastic_tail_hop_g` which
+  stages `g`'s args and signals an O(1)-space trampoline hop (`gIsLeaf = 1`, 0 spill frames pushed, `#61`)!
+- Non-target tail call with `depthIsoWrapOf[g]`: when `entryDepthLocal == 0` jumps directly to `g`
+  with zero wrapper frame; when `entryDepthLocal > 0` tail-calls `depthIsoWrap`.
+- Non-spillable/root-isolated `return_call_indirect`: same `entryDepthLocal == 0` fast path + `depthIsoIndirect`.
 -/
 def emitElasticTailCall (ctx : ElasticEmitCtx) (argsIns : Array Instr) (callIns : Instr) : Array Instr :=
   let restoreDepth : Array Instr := #[.localGet ctx.entryDepthLocal, .globalSet ctx.gDepth]
   match callIns with
   | .returnCall g =>
-    match ctx.depthIsoWrapOf.get? g with
-    | some w =>
-      restoreDepth ++ #[
-        .localGet ctx.entryDepthLocal, .simple 0x45, -- i32.eqz
-        .«if» .empty
-      ] ++ argsIns ++ #[.returnCall g, .simple 0x0b] ++
-        argsIns ++ #[.returnCall w]
-    | none =>
+    if g == ctx.selfFuncIdx then
       restoreDepth ++ argsIns ++ #[.returnCall g]
+    else
+      match ctx.tailHopFnOf.get? g with
+      | some th =>
+        restoreDepth ++ argsIns ++ #[.returnCall th]
+      | none =>
+        match ctx.depthIsoWrapOf.get? g with
+        | some w =>
+          restoreDepth ++ #[
+            .localGet ctx.entryDepthLocal, .simple 0x45, -- i32.eqz
+            .«if» .empty
+          ] ++ argsIns ++ #[.returnCall g, .simple 0x0b] ++
+            argsIns ++ #[.returnCall w]
+        | none =>
+          restoreDepth ++ argsIns ++ #[.returnCall g]
   | .returnCallIndirect tidx tblIdx =>
     match ctx.depthIsoIndirectOf.get? (tidx, tblIdx) with
     | some h =>
@@ -238,10 +309,11 @@ def emitElasticTryTableCore (blockTypeFor : Array ValType → BlockType)
     return out
 
 /--
-Isolate calls inside a non-hoisted `catch_all + rethrow` arm (fixes B12, R2-6.3 & R3-1):
-1. Direct `.call`/`.returnCall` targeting `exportWrapOf` (or `depthIsoWrapOf`) are redirected
-   to their wrapper; `.callIndirect`/`.returnCallIndirect` in `depthIsoIndirectOf` are redirected
-   to their per-signature isolation helper.
+Isolate calls inside a non-hoisted `catch_all + rethrow` arm (fixes B12, R2-6.3, R3-1, `#57`):
+1. Direct `.call`/`.returnCall` targeting `rethrowExportIsoOf` (depth-isolated `exportWrapOf`,
+   guaranteeing `exportWrap` ALWAYS enters with `gDepth == 0` for `#57`!) or `exportWrapOf` /
+   `depthIsoWrapOf` are redirected to their wrapper; `.callIndirect`/`.returnCallIndirect` in
+   `depthIsoIndirectOf` are redirected to their per-signature isolation helper.
 2. If any unisolated `.callIndirect`/`.returnCallIndirect` remains, zeroes `gDepth` for the arm
    body so `table_wrap_f` runs a self-contained root trampoline, AND tracks structured block nesting
    `relDepth` (incrementing on block/loop/if/tryLegacy/tryTable, decrementing on `end` AND
@@ -257,13 +329,19 @@ def isolateCallsForRethrow (ctx : ElasticEmitCtx) (ins : Array Instr) : Array In
   let mapped := ins.map fun i =>
     match i with
     | .call f =>
-      match ctx.exportWrapOf.get? f with
+      match ctx.rethrowExportIsoOf.get? f with
       | some w => .call w
-      | none => match ctx.depthIsoWrapOf.get? f with | some w => .call w | none => i
+      | none =>
+        match ctx.exportWrapOf.get? f with
+        | some w => .call w
+        | none => match ctx.depthIsoWrapOf.get? f with | some w => .call w | none => i
     | .returnCall f =>
-      match ctx.exportWrapOf.get? f with
+      match ctx.rethrowExportIsoOf.get? f with
       | some w => .returnCall w
-      | none => match ctx.depthIsoWrapOf.get? f with | some w => .returnCall w | none => i
+      | none =>
+        match ctx.exportWrapOf.get? f with
+        | some w => .returnCall w
+        | none => match ctx.depthIsoWrapOf.get? f with | some w => .returnCall w | none => i
     | .callIndirect tidx tblIdx =>
       match ctx.depthIsoIndirectOf.get? (tidx, tblIdx) with | some h => .call h | none => i
     | .returnCallIndirect tidx tblIdx =>
@@ -400,11 +478,10 @@ def emitElasticStmtsFuel (ctx : ElasticEmitCtx) : Nat → Array (Option Nat) →
               .i32Const 0, .localSet ctx.callIdxLocal,
               .i32Const 0, .localSet ctx.isLeafLocal
             ]
-            let (retOffs, _) := computeStageOffsets (retLocs.map (·.2))
+            let (retLayout, _) := computeSpillableStageLayout (retLocs.map (·.2))
             for ri in [:retLocs.size] do
-              let (dstLoc, _) := retLocs[ri]!
-              let (off, vt) := retOffs[ri]!
-              out := out ++ emitStageLoadVal ctx.spillMemIdx off vt |>.push (.localSet dstLoc)
+              if let (some (dstLoc, _), some (vt, isRef, offOrSlot)) := (retLocs[ri]?, retLayout[ri]?) then
+                out := out ++ emitStageLoadValEx ctx.spillMemIdx ctx.refTables vt isRef offOrSlot |>.push (.localSet dstLoc)
           | _ =>
             let rethrowIns : Array Instr := match ctx.rethrowPendingFn? with
               | some rf => #[.call rf]
@@ -417,13 +494,19 @@ def emitElasticStmtsFuel (ctx : ElasticEmitCtx) : Nat → Array (Option Nat) →
               .i32Const 0, .localSet ctx.isLeafLocal,
               .«if» .empty
             ] ++ rethrowIns ++ #[.simple 0x0b]
-            let (retOffs, _) := computeStageOffsets (retLocs.map (·.2))
+            let (retLayout, _) := computeSpillableStageLayout (retLocs.map (·.2))
             for ri in [:retLocs.size] do
-              let (dstLoc, _) := retLocs[ri]!
-              let (off, vt) := retOffs[ri]!
-              out := out ++ emitStageLoadVal ctx.spillMemIdx off vt |>.push (.localSet dstLoc)
+              if let (some (dstLoc, _), some (vt, isRef, offOrSlot)) := (retLocs[ri]?, retLayout[ri]?) then
+                out := out ++ emitStageLoadValEx ctx.spillMemIdx ctx.refTables vt isRef offOrSlot |>.push (.localSet dstLoc)
 
-          out := out.push (.simple 0x05) ++ callIns
+          let isAsyncInd : Bool := match callIns.back? with
+            | some (.callIndirect _ _) => true
+            | _ => false
+          let wrappedCallIns : Array Instr :=
+            if isAsyncInd then
+              #[.i32Const 1, .globalSet ctx.gAllowFastTable] ++ callIns ++ #[.i32Const 0, .globalSet ctx.gAllowFastTable]
+            else callIns
+          out := out.push (.simple 0x05) ++ wrappedCallIns
           let posIndices := computeTypePositionIndices (retLocs.map (·.2))
           let mut scratchPairs : Array (Nat × Nat) := #[]
           for ri in (List.range retLocs.size).reverse do
@@ -690,12 +773,43 @@ def buildEnsureRefTableBody (rt : RefSpillTable) (slabEntries : Nat := 1024) (ma
   { locals := #[{ count := 4, valType := .i32 }], instrs := instrs }
 
 /--
+Build an O(1)-space cross-target tail-call helper `$__elastic_tail_hop_f` (`ft.params -> ft.results`, `#61`):
+Stages `ft.params` into `memory[spillMemIdx][0..]` / `RefSpillTable[0..]`, sets `gNextFn := fid`,
+`gIsLeaf := 1`, `gState := 1`, and returns dummy values directly to the caller's caller (which either
+spills itself with `isLeaf = 1` or, at `export_wrap`/`trampFn`, hops directly to `fid` with ZERO
+frames pushed!). Preserves Wasm `return_call` frame-pop and O(1) space semantics even across mutual
+tail-call cycles and inside `try`/`try_table`.
+-/
+def buildTailHopHelperBody (ft : FuncType) (fid : Nat)
+    (spillMemIdx gState gNextFn gIsLeaf ensureFn : Nat)
+    (refTables : Array RefSpillTable) : FuncBody :=
+  let (paramLayout, _) := computeSpillableStageLayout ft.params
+  let stageParamsIndexed : Array Instr :=
+    (Array.range ft.params.size).foldl (init := #[]) fun acc pi =>
+      match paramLayout[pi]? with
+      | some (vt, isRef, offOrSlot) =>
+        acc ++ emitStageStoreLocalEx spillMemIdx refTables vt isRef offOrSlot pi
+      | none => acc
+  let dummyRets : Array Instr := ft.results.map emitDummyConst
+  let instrs : Array Instr :=
+    #[.i32Const 4, .call ensureFn] ++
+    emitEnsureRefStages ft.params refTables ++
+    stageParamsIndexed ++
+    #[.i32Const (fid : Int), .globalSet gNextFn,
+      .i32Const 1, .globalSet gIsLeaf,
+      .i32Const 1, .globalSet gState] ++
+    dummyRets ++
+    #[.simple 0x0b]
+  { locals := #[], instrs := instrs }
+
+/--
 Build a single dispatch chunk function `(localIdx : i32, curState : i32) -> ()` handling
 up to 64 target functions via a compact `br_table` (keeping max Wasm block nesting ≤ 65!).
-Allocates distinct per-position scratch locals for every multi-value return `ValType` (Bug B6).
+Allocates distinct per-position scratch locals for every multi-value numeric, vector, and
+spillable reference return `ValType` (Bug B6, `#59`, `#61`).
 -/
 def buildDispatchChunkBody (m : WasmModule) (spillMemIdx gState : Nat)
-    (chunkTargets : Array Nat) : FuncBody := Id.run do
+    (chunkTargets : Array Nat) (refTables : Array RefSpillTable := #[]) : FuncBody := Id.run do
   let k := chunkTargets.size
   let mut maxCounts : Std.HashMap ValType Nat := {}
   for fIdx in chunkTargets do
@@ -708,7 +822,8 @@ def buildDispatchChunkBody (m : WasmModule) (spillMemIdx gState : Nat)
   let mut decls : Array LocalDecl := #[]
   let mut nextLoc : Nat := 2
   let mut tmpPools : Std.HashMap ValType (Array Nat) := {}
-  for vt in #[ValType.i32, ValType.i64, ValType.f32, ValType.f64, ValType.v128] do
+  for vt in #[ValType.i32, ValType.i64, ValType.f32, ValType.f64, ValType.v128,
+              ValType.funcref, ValType.externref, ValType.exnref] do
     let cnt := maxCounts.getD vt 0
     if cnt > 0 then
       let mut pool : Array Nat := Array.mkEmpty cnt
@@ -728,31 +843,33 @@ def buildDispatchChunkBody (m : WasmModule) (spillMemIdx gState : Nat)
   instrs := instrs ++ #[.localGet 0, .brTable targets k]
 
   for ci in [:k] do
-    let fIdx := chunkTargets[ci]!
+    let fIdx := chunkTargets.getD ci 0
     let ft := m.getFunctionType? fIdx |>.getD { params := #[], results := #[] }
-    let (paramOffs, _) := computeStageOffsets ft.params
-    let (retOffs, _) := computeStageOffsets ft.results
+    let (paramLayout, _) := computeSpillableStageLayout ft.params
+    let (retLayout, _) := computeSpillableStageLayout ft.results
     let posIndices := computeTypePositionIndices ft.results
     instrs := instrs.push (.simple 0x0b)
     if !ft.params.isEmpty then
       for pi in [:ft.params.size] do
-        let (off, vt) := paramOffs[pi]!
-        instrs := instrs ++ #[
-          .localGet 1, .simple 0x45,
-          .«if» (.valType vt)
-        ] ++ emitStageLoadVal spillMemIdx off vt ++ #[
-          .simple 0x05,
-          emitDummyConst vt,
-          .simple 0x0b
-        ]
+        if let some (vt, isRef, offOrSlot) := paramLayout[pi]? then
+          instrs := instrs ++ #[
+            .localGet 1, .simple 0x45,
+            .«if» (.valType vt)
+          ] ++ emitStageLoadValEx spillMemIdx refTables vt isRef offOrSlot ++ #[
+            .simple 0x05,
+            emitDummyConst vt,
+            .simple 0x0b
+          ]
     instrs := instrs.push (.call fIdx)
     if !ft.results.isEmpty then
       for ri in (List.range ft.results.size).reverse do
-        instrs := instrs.push (.localSet (tmpFor ft.results[ri]! posIndices[ri]!))
+        if let (some rt, some pos) := (ft.results[ri]?, posIndices[ri]?) then
+          instrs := instrs.push (.localSet (tmpFor rt pos))
       instrs := instrs ++ #[.globalGet gState, .simple 0x45, .«if» .empty]
+      instrs := instrs ++ emitEnsureRefStages ft.results refTables
       for ri in [:ft.results.size] do
-        let (off, vt) := retOffs[ri]!
-        instrs := instrs ++ emitStageStoreLocal spillMemIdx off vt (tmpFor vt posIndices[ri]!)
+        if let (some (vt, isRef, offOrSlot), some pos) := (retLayout[ri]?, posIndices[ri]?) then
+          instrs := instrs ++ emitStageStoreLocalEx spillMemIdx refTables vt isRef offOrSlot (tmpFor vt pos)
       instrs := instrs.push (.simple 0x0b)
     instrs := instrs.push (.br (k - 1 - ci))
 
@@ -779,22 +896,22 @@ decreasing_by
   all_goals omega
 
 /--
-Build the flat `__elastic_trampoline(initNextFn : i32) -> ()` loop.
-Precondition: Caller pushed its own parent segment root `fid` onto `memory[spillMemIdx]`
-and incremented `gSegDepth` by 1. Runs `initNextFn` and all nested segments iteratively
-at constant native depth until `gSegDepth` returns to `baseSegDepth`, propagating multi-value
-return values (in Staging Area `mem1[0..]`) AND exceptions:
+Build the flat `__elastic_trampoline(initNextFn : i32, baseSegDepth : i32) -> ()` loop.
+Supports both normal segment spilling (`gIsLeaf == 0`, pushing `curFn` marker and incrementing
+`gSegDepth`) AND O(1)-space cross-target tail-call hops (`gIsLeaf == 1`, zero frames pushed, `#61`).
+Runs `initNextFn` and all nested segments iteratively at constant native depth until `gSegDepth`
+returns to `baseSegDepth`, propagating multi-value numeric/ref return values AND exceptions:
 - Under Modern Exnref EH (`-sWASM_LEGACY_EXCEPTIONS=0`), `catch_all_ref` + `throw_ref`
   propagates ALL Wasm tags (any arity, incl. `__cpp_exception` and `__c_longjmp`) AND
   foreign JS exceptions through parent-segment C++ RAII destructors.
 - Under Legacy Wasm EH (`-sWASM_LEGACY_EXCEPTIONS=1`), propagates all declared Wasm tags
   (`__cpp_exception`, 2-param `__c_longjmp`, etc.); foreign JS exceptions bypass `trampFn`
-  straight to the boundary wrapper (unwinding foreign JS exceptions through parent-segment
-  RAII destructors requires Modern Exnref EH `-sWASM_LEGACY_EXCEPTIONS=0`).
+  straight to the boundary wrapper.
 -/
-def buildTrampolineBody (spillMemIdx gDepth gState gSp gNextFn gSegDepth ensureFn : Nat)
+def buildTrampolineBody (spillMemIdx gDepth gState gSp gNextFn gSegDepth gIsLeaf ensureFn : Nat)
     (chunkFuncs : Array Nat) (exnMode : ElasticExnMode) (refTables : Array RefSpillTable)
     (rethrowPendingFn? : Option Nat := none) : FuncBody := Id.run do
+  -- param 0 = initNextFn, param 1 = baseSegDepth
   let baseSegDepth := 1
   let curFn := 2
   let curState := 3
@@ -802,7 +919,7 @@ def buildTrampolineBody (spillMemIdx gDepth gState gSp gNextFn gSegDepth ensureF
   let chunkIdx := 5
   let localIdx := 6
   let mut nextLoc : Nat := 7
-  let mut decls : Array LocalDecl := #[{ count := 6, valType := .i32 }]
+  let mut decls : Array LocalDecl := #[{ count := 5, valType := .i32 }]
 
   let mut tagTmpPools : Std.HashMap ValType (Array Nat) := {}
   match exnMode with
@@ -848,20 +965,21 @@ def buildTrampolineBody (spillMemIdx gDepth gState gSp gNextFn gSegDepth ensureF
     | .legacy tags gPendingTag => Id.run do
       let mut out : Array Instr := #[.tryLegacy .empty] ++ dispatchCall
       for ti in [:tags.size] do
-        let (tagIdx, ps) := tags[ti]!
-        let (pOffs, _) := computeStageOffsets ps
-        let posIndices := computeTypePositionIndices ps
-        out := out.push (.catchLegacy tagIdx)
-        for pi in (List.range ps.size).reverse do
-          out := out.push (.localSet (tagTmpFor ps[pi]! posIndices[pi]!))
-        for pi in [:ps.size] do
-          let (off, vt) := pOffs[pi]!
-          out := out ++ emitStageStoreLocal spillMemIdx off vt (tagTmpFor vt posIndices[pi]!)
-        out := out ++ #[
-          .i32Const (ti : Int), .globalSet gPendingTag,
-          .i32Const 1, .localSet threw,
-          .i32Const 0, .globalSet gState
-        ]
+        if let some (tagIdx, ps) := tags[ti]? then
+          let (pOffs, _) := computeStageOffsets ps
+          let posIndices := computeTypePositionIndices ps
+          out := out.push (.catchLegacy tagIdx)
+          for pi in (List.range ps.size).reverse do
+            if let (some vt, some pos) := (ps[pi]?, posIndices[pi]?) then
+              out := out.push (.localSet (tagTmpFor vt pos))
+          for pi in [:ps.size] do
+            if let (some (off, vt), some pos) := (pOffs[pi]?, posIndices[pi]?) then
+              out := out ++ emitStageStoreLocal spillMemIdx off vt (tagTmpFor vt pos)
+          out := out ++ #[
+            .i32Const (ti : Int), .globalSet gPendingTag,
+            .i32Const 1, .localSet threw,
+            .i32Const 0, .globalSet gState
+          ]
       out := out.push (.simple 0x0b)
       return out
 
@@ -879,7 +997,6 @@ def buildTrampolineBody (spillMemIdx gDepth gState gSp gNextFn gSegDepth ensureF
   let spLoadMa : MemArg := { align := 0, offset := 0, memIdx := some spillMemIdx }
 
   let instrs : Array Instr := #[
-    .globalGet gSegDepth, .i32Const 1, .simple 0x6b, .localSet baseSegDepth,
     .localGet 0, .localSet curFn,
     .i32Const 0, .localSet curState,
     .loop .empty,
@@ -889,10 +1006,16 @@ def buildTrampolineBody (spillMemIdx gDepth gState gSp gNextFn gSegDepth ensureF
   ] ++ guardedDispatch ++ #[
       .globalGet gState, .i32Const 1, .simple 0x46,
       .«if» .empty,
-        .i32Const 4, .call ensureFn,
-        .globalGet gSp, .localGet curFn, .memOp 0x36 spStoreMa,
-        .globalGet gSp, .i32Const 4, .simple 0x6a, .globalSet gSp,
-        .globalGet gSegDepth, .i32Const 1, .simple 0x6a, .globalSet gSegDepth,
+        -- Only push `curFn` marker and grow `gSegDepth` when frames were actually spilled (`gIsLeaf == 0`).
+        -- When `gIsLeaf == 1`, `curFn` performed a pure O(1)-space tail hop (`#61`) with 0 frames pushed!
+        .globalGet gIsLeaf, .simple 0x45,
+        .«if» .empty,
+          .i32Const 4, .call ensureFn,
+          .globalGet gSp, .localGet curFn, .memOp 0x36 spStoreMa,
+          .globalGet gSp, .i32Const 4, .simple 0x6a, .globalSet gSp,
+          .globalGet gSegDepth, .i32Const 1, .simple 0x6a, .globalSet gSegDepth,
+        .simple 0x0b,
+        .i32Const 0, .globalSet gIsLeaf,
         .globalGet gNextFn, .localSet curFn,
         .i32Const 0, .localSet curState,
         .br 1,
@@ -913,94 +1036,135 @@ def buildTrampolineBody (spillMemIdx gDepth gState gSp gNextFn gSegDepth ensureF
   return { locals := decls, instrs := instrs }
 
 /--
+Pure trap-recovery sanitization prefix emitted at the start of every root boundary wrapper (`#57`):
+Because every legitimate entry into `guardedRoot` has `gState == 0 ∧ gDepth == 0` (enforced by
+`depthIsoWrap`, `depthIsoIndirect`, and `rethrowExportIsoOf`), observing `gState != 0 || gDepth != 0`
+uniquely identifies a prior WebAssembly trap (`unreachable` from `ELASTIC_STACK_MAX_BYTES`,
+div-by-zero, OOB) that bypassed Wasm EH. Sanitizes all Elastic Stack globals (`gState`, `gDepth`,
+`gSegDepth`, `gIsLeaf`, `gSp := argBufSize`) and nulls/resets every `RefSpillTable` before saving
+caller state, preventing silent frame resumption corruption or spill-memory leaks on subsequent calls!
+-/
+def emitTrapRecoveryRefTableSanitize (rt : RefSpillTable) : Array Instr := #[
+  .globalGet rt.gLimit, .i32Const 0, .simple 0x47, -- only touch table if grown (`rt.gLimit != 0`)
+  .«if» .empty,
+    .block .empty,
+      .loop .empty,
+        .globalGet rt.gSp, .simple 0x45, -- rt.gSp == 0
+        .brIf 1,
+        .globalGet rt.gSp, .i32Const 1, .simple 0x6b, .globalSet rt.gSp,
+        .globalGet rt.gSp, .refNull rt.heapType, .tableSet rt.tableIdx,
+        .br 0,
+      .simple 0x0b,
+    .simple 0x0b,
+  .simple 0x0b,
+  .i32Const (rt.stageSlots : Int), .globalSet rt.gSp
+]
+
+def emitTrapRecoverySanitize (gDepth gState gSp gSegDepth gIsLeaf gAllowFastTable argBufSize : Nat)
+    (refTables : Array RefSpillTable) : Array Instr :=
+  let resetGlobals : Array Instr := #[
+    .i32Const 0, .globalSet gState,
+    .i32Const 0, .globalSet gDepth,
+    .i32Const 0, .globalSet gSegDepth,
+    .i32Const 0, .globalSet gIsLeaf,
+    .i32Const 0, .globalSet gAllowFastTable,
+    .i32Const (u32ToSignedI32 argBufSize), .globalSet gSp
+  ]
+  let resetRefTables : Array Instr :=
+    refTables.foldl (init := #[]) fun acc rt => acc ++ emitTrapRecoveryRefTableSanitize rt
+  #[.globalGet gState, .i32Const 0, .simple 0x47,
+    .globalGet gDepth, .i32Const 0, .simple 0x47,
+    .simple 0x72, -- gState != 0 || gDepth != 0
+    .«if» .empty] ++ resetGlobals ++ resetRefTables ++ #[.simple 0x0b]
+
+/--
 Build a boundary wrapper for instrumented function `fIdx` (with compact ID `fid`):
 - When `alwaysRoot = true` (`export_wrap_f`, used for exports, `start`, ALL uninstrumented direct call
-  sites, and `isolateCallsForRethrow`): ALWAYS saves `gDepth`/`gSegDepth`/`gSp`/`gRefSp`s,
-  sets `gDepth := 0`, runs `rootCore` inside an exception-safe guard (`catch_all` or `catch_all_ref`
-  when EH is enabled), nulls popped ref-table slots to avoid GC retention, and restores all globals
-  on both normal AND exceptional exit (fixes Bugs B4 and B10!).
+  sites, and `rethrowExportIsoOf`): FIRST runs `emitTrapRecoverySanitize` (`#57`), THEN saves
+  `gDepth`/`gSegDepth`/`gSp`/`gRefSp`s, sets `gDepth := 0`, runs `rootCore` inside an exception-safe
+  guard (`catch_all` or `catch_all_ref` when EH is enabled), nulls popped ref-table slots to avoid GC
+  retention, and restores all globals on both normal AND exceptional exit (fixes Bugs B4, B10, `#57`, `#61`).
 - When `alwaysRoot = false` (`table_wrap_f`, used for indirect table entries):
-  if `gDepth != 0`, forwards directly to `fIdx`; if `gDepth == 0`, runs the SAME exception-safe
-  `rootCore`.
-- Note (`exnMode == .none`, i.e. plain C / `-fno-exceptions`): emits zero Wasm EH opcodes so MVP
-  modules stay EH-free. Throwing a JS exception across spilled segments and catching it in JS
-  without re-instantiating is unsupported in `-fno-exceptions` builds (use `-fwasm-exceptions
-  -sWASM_LEGACY_EXCEPTIONS=0` if JS exceptions must unwind spilled segments cleanly).
+  atomically consumes the one-shot `gAllowFastTable` token (`0` after ANY prior trap inside a target!)
+  and forwards directly to `fIdx` ONLY if `token != 0 && gDepth != 0 && gState != 1`; otherwise runs
+  the SAME trap-safe & exception-safe `guardedRoot`!
 -/
 def buildBoundaryWrapperBody (ft : FuncType) (fIdx fid : Nat)
-    (spillMemIdx gDepth gState gSp gNextFn gSegDepth ensureFn trampFn : Nat)
-    (exnMode : ElasticExnMode) (refTables : Array RefSpillTable) (alwaysRoot : Bool) : FuncBody := Id.run do
+    (spillMemIdx gDepth gState gSp gNextFn gSegDepth gIsLeaf gAllowFastTable argBufSize ensureFn trampFn : Nat)
+    (exnMode : ElasticExnMode) (refTables : Array RefSpillTable) (alwaysRoot : Bool) : FuncBody :=
   let nParams := ft.params.size
   let savedDepthLocal := nParams
   let savedSegDepthLocal := nParams + 1
   let savedSpLocal := nParams + 2
-  let mut nextLoc := nParams + 3
-  let mut savedRefLocs : Array (Nat × RefSpillTable) := #[]
-  for rt in refTables do
-    savedRefLocs := savedRefLocs.push (nextLoc, rt)
-    nextLoc := nextLoc + 1
-  let mut retLocs : Array (Nat × ValType) := #[]
-  for rt in ft.results do
-    retLocs := retLocs.push (nextLoc, rt)
-    nextLoc := nextLoc + 1
-  let (retOffs, _) := computeStageOffsets ft.results
+  let savedRefLocs : Array (Nat × RefSpillTable) :=
+    refTables.mapIdx fun idx rt => (nParams + 3 + idx, rt)
+  let retBase := nParams + 3 + refTables.size
+  let retLocs : Array (Nat × ValType) :=
+    ft.results.mapIdx fun idx rt => (retBase + idx, rt)
+  let (retLayout, _) := computeSpillableStageLayout ft.results
   let spMa : MemArg := { align := 0, offset := 0, memIdx := some spillMemIdx }
 
-  let mut pushArgs : Array Instr := Array.mkEmpty nParams
-  for p in [:nParams] do pushArgs := pushArgs.push (.localGet p)
+  let pushArgs : Array Instr := (Array.range nParams).map .localGet
+  let saveRets : Array Instr :=
+    ((List.range retLocs.size).reverse).foldl (init := #[]) fun acc ri =>
+      match retLocs[ri]? with
+      | some (rl, _) => acc.push (.localSet rl)
+      | none => acc
+  let loadStagedRets : Array Instr :=
+    (Array.range retLocs.size).foldl (init := #[]) fun acc ri =>
+      match retLocs[ri]?, retLayout[ri]? with
+      | some (dstLoc, _), some (vt, isRef, offOrSlot) =>
+        acc ++ emitStageLoadValEx spillMemIdx refTables vt isRef offOrSlot |>.push (.localSet dstLoc)
+      | _, _ => acc
+  let pushRets : Array Instr := retLocs.map fun (rl, _) => .localGet rl
 
-  let mut saveRets : Array Instr := #[]
-  for ri in (List.range retLocs.size).reverse do
-    saveRets := saveRets.push (.localSet retLocs[ri]!.1)
+  let trapSanitize := emitTrapRecoverySanitize gDepth gState gSp gSegDepth gIsLeaf gAllowFastTable argBufSize refTables
+  let saveRefSps : Array Instr :=
+    savedRefLocs.foldl (init := #[]) fun acc (loc, rt) =>
+      acc ++ #[.globalGet rt.gSp, .localSet loc]
+  let saveAllState : Array Instr :=
+    trapSanitize ++ #[
+      .globalGet gDepth, .localSet savedDepthLocal,
+      .globalGet gSegDepth, .localSet savedSegDepthLocal,
+      .globalGet gSp, .localSet savedSpLocal
+    ] ++ saveRefSps ++ #[.i32Const 0, .globalSet gDepth]
 
-  let mut loadStagedRets : Array Instr := #[]
-  for ri in [:retLocs.size] do
-    let (dstLoc, _) := retLocs[ri]!
-    let (off, vt) := retOffs[ri]!
-    loadStagedRets := loadStagedRets ++ emitStageLoadVal spillMemIdx off vt |>.push (.localSet dstLoc)
-
-  let mut pushRets : Array Instr := Array.mkEmpty retLocs.size
-  for (rl, _) in retLocs do pushRets := pushRets.push (.localGet rl)
-
-  let mut saveAllState : Array Instr := #[
-    .globalGet gDepth, .localSet savedDepthLocal,
-    .globalGet gSegDepth, .localSet savedSegDepthLocal,
-    .globalGet gSp, .localSet savedSpLocal
-  ]
-  for (loc, rt) in savedRefLocs do
-    saveAllState := saveAllState ++ #[.globalGet rt.gSp, .localSet loc]
-  saveAllState := saveAllState ++ #[.i32Const 0, .globalSet gDepth]
-
-  let mut restoreOnExn : Array Instr := #[
+  let restoreRefsOnExn : Array Instr :=
+    savedRefLocs.foldl (init := #[]) fun acc (loc, rt) =>
+      acc ++ #[
+        .block .empty,
+          .loop .empty,
+            .globalGet rt.gSp, .localGet loc, .simple 0x4d, -- i32.le_u
+            .brIf 1,
+            .globalGet rt.gSp, .i32Const 1, .simple 0x6b, .globalSet rt.gSp,
+            .globalGet rt.gSp, .refNull rt.heapType, .tableSet rt.tableIdx,
+            .br 0,
+          .simple 0x0b,
+        .simple 0x0b,
+        .localGet loc, .globalSet rt.gSp
+      ]
+  let restoreOnExn : Array Instr := #[
     .localGet savedDepthLocal, .globalSet gDepth,
     .i32Const 0, .globalSet gState,
+    .i32Const 0, .globalSet gIsLeaf,
+    .i32Const 0, .globalSet gAllowFastTable,
     .localGet savedSegDepthLocal, .globalSet gSegDepth,
     .localGet savedSpLocal, .globalSet gSp
-  ]
-  -- Null popped ref-table slots `[savedRefSp, rt.gSp)` before restoring `rt.gSp` to avoid GC retention
-  for (loc, rt) in savedRefLocs do
-    restoreOnExn := restoreOnExn ++ #[
-      .block .empty,
-        .loop .empty,
-          .globalGet rt.gSp, .localGet loc, .simple 0x4d, -- i32.le_u
-          .brIf 1,
-          .globalGet rt.gSp, .i32Const 1, .simple 0x6b, .globalSet rt.gSp,
-          .globalGet rt.gSp, .refNull rt.heapType, .tableSet rt.tableIdx,
-          .br 0,
-        .simple 0x0b,
-      .simple 0x0b,
-      .localGet loc, .globalSet rt.gSp
-    ]
+  ] ++ restoreRefsOnExn
 
   let rootCore : Array Instr :=
     pushArgs ++ #[.call fIdx] ++ saveRets ++ #[
       .globalGet gState, .i32Const 1, .simple 0x46,
       .«if» .empty,
-        .i32Const 4, .call ensureFn,
-        .globalGet gSp, .i32Const (fid : Int), .memOp 0x36 spMa,
-        .globalGet gSp, .i32Const 4, .simple 0x6a, .globalSet gSp,
-        .globalGet gSegDepth, .i32Const 1, .simple 0x6a, .globalSet gSegDepth,
-        .globalGet gNextFn, .call trampFn
+        .globalGet gIsLeaf, .simple 0x45,
+        .«if» .empty,
+          .i32Const 4, .call ensureFn,
+          .globalGet gSp, .i32Const (fid : Int), .memOp 0x36 spMa,
+          .globalGet gSp, .i32Const 4, .simple 0x6a, .globalSet gSp,
+          .globalGet gSegDepth, .i32Const 1, .simple 0x6a, .globalSet gSegDepth,
+        .simple 0x0b,
+        .i32Const 0, .globalSet gIsLeaf,
+        .globalGet gNextFn, .localGet savedSegDepthLocal, .call trampFn
     ] ++ loadStagedRets ++ #[.simple 0x0b]
 
   let guardedRoot : Array Instr :=
@@ -1030,29 +1194,35 @@ def buildBoundaryWrapperBody (ft : FuncType) (fIdx fid : Nat)
         .localGet savedDepthLocal, .globalSet gDepth
       ]
 
-  let mut decls : Array LocalDecl := #[{ count := 3 + savedRefLocs.size, valType := .i32 }]
-  for rt in ft.results do decls := decls.push { count := 1, valType := rt }
+  let decls : Array LocalDecl :=
+    #[{ count := 3 + savedRefLocs.size, valType := .i32 }] ++
+    ft.results.map fun rt => { count := 1, valType := rt }
 
   if !alwaysRoot then
     let instrs : Array Instr := #[
+      .globalGet gAllowFastTable, .i32Const 0, .simple 0x47,
+      .i32Const 0, .globalSet gAllowFastTable, -- consume one-shot token immediately before anything can trap!
       .globalGet gDepth, .i32Const 0, .simple 0x47,
+      .simple 0x71,
+      .globalGet gState, .i32Const 1, .simple 0x47,
+      .simple 0x71, -- token != 0 && gDepth != 0 && gState != 1 (`#57`: immune to post-trap stale gDepth!)
       .«if» .empty
     ] ++ pushArgs ++ #[.call fIdx, .simple 0x0f, .simple 0x0b] ++
       guardedRoot ++ pushRets ++ #[.simple 0x0b]
-    return { locals := decls, instrs := instrs }
+    { locals := decls, instrs := instrs }
   else
-    return { locals := decls, instrs := guardedRoot ++ pushRets ++ #[.simple 0x0b] }
+    { locals := decls, instrs := guardedRoot ++ pushRets ++ #[.simple 0x0b] }
 
 /--
 Build a lightweight `gDepth`-isolation wrapper for any non-target callee (import, `IGNORE_INDIRECT`
 intermediary, `!isStorableFunc` helper, or `EXCLUDE` function) reachable from `finalTargetSet`:
-saves `gDepth`, zeroes `gDepth` before leaving `finalTargetSet` so any re-entrant call back into
-an instrumented function (e.g. via `wasmTable.get(fnPtr)` or indirect/direct calls) always sees
-`gDepth == 0` and installs a root trampoline (fixes Bugs B5, R2-1, R2-2!), and restores `gDepth`
-on both normal and exceptional return.
+consumes any pending `gAllowFastTable` token, saves `gDepth`, zeroes `gDepth` before leaving
+`finalTargetSet` so any re-entrant call back into an instrumented function (e.g. via
+`wasmTable.get(fnPtr)` or indirect/direct calls) always sees `gDepth == 0` and installs a root
+trampoline (fixes Bugs B5, R2-1, R2-2, `#57`!), and restores `gDepth` on both normal and exceptional return.
 -/
 def buildDepthIsolateWrapperBody (ft : FuncType) (calleeIdx gDepth : Nat)
-    (exnMode : ElasticExnMode) : FuncBody := Id.run do
+    (exnMode : ElasticExnMode) (gAllowFastTable? : Option Nat := none) : FuncBody := Id.run do
   let nParams := ft.params.size
   let savedDepthLocal := nParams
   let mut retLocs : Array (Nat × ValType) := #[]
@@ -1069,14 +1239,19 @@ def buildDepthIsolateWrapperBody (ft : FuncType) (calleeIdx gDepth : Nat)
   let mut pushRets : Array Instr := Array.mkEmpty retLocs.size
   for (rl, _) in retLocs do pushRets := pushRets.push (.localGet rl)
 
+  let clearTok : Array Instr := match gAllowFastTable? with
+    | some g => #[.i32Const 0, .globalSet g]
+    | none => #[]
   let callCore : Array Instr := pushArgs ++ #[.call calleeIdx] ++ saveRets
   let bodyIns : Array Instr :=
     match exnMode with
     | .none =>
+      clearTok ++
       #[.globalGet gDepth, .localSet savedDepthLocal,
         .i32Const 0, .globalSet gDepth] ++ callCore ++
       #[.localGet savedDepthLocal, .globalSet gDepth] ++ pushRets ++ #[.simple 0x0b]
     | .legacy _ _ =>
+      clearTok ++
       #[.globalGet gDepth, .localSet savedDepthLocal,
         .i32Const 0, .globalSet gDepth,
         .tryLegacy .empty] ++ callCore ++ #[
@@ -1087,6 +1262,7 @@ def buildDepthIsolateWrapperBody (ft : FuncType) (calleeIdx gDepth : Nat)
         .localGet savedDepthLocal, .globalSet gDepth
       ] ++ pushRets ++ #[.simple 0x0b]
     | .exnref _ =>
+      clearTok ++
       #[.globalGet gDepth, .localSet savedDepthLocal,
         .i32Const 0, .globalSet gDepth,
         .block .empty,
