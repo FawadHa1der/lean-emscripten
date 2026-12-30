@@ -2,6 +2,7 @@ import Std.Data.HashMap
 import Std.Http.Server
 import Lean.Data.Json
 import LeanEmscripten.Utils
+import LeanEmscripten.SysIO
 import LeanEmscripten.Config
 
 namespace LeanEmscripten.Tools
@@ -21,6 +22,54 @@ def emrunMimeType (path : String) : String :=
   | ".svg" => "image/svg+xml"
   | ".txt" | ".log" => "text/plain; charset=utf-8"
   | _ => "application/octet-stream"
+
+/--
+Pure HTTP response header builder for `emrun` static files (#41):
+computes `(contentType, contentEncoding?)` cleanly so `Content-Type` is emitted
+EXACTLY ONCE (avoiding `Std.Http.Response.Builder.bytes`'s duplicate
+`application/octet-stream` header that broke `WebAssembly.instantiateStreaming()`!).
+-/
+def emrunStaticHeaders (cleanRel : String) : List (String × String) :=
+  let (ct, encOpt) : String × Option String :=
+    if cleanRel.endsWith ".gz" then
+      (emrunMimeType (strDropEnd cleanRel 3), some "gzip")
+    else if cleanRel.endsWith ".br" then
+      (emrunMimeType (strDropEnd cleanRel 3), some "br")
+    else
+      (emrunMimeType cleanRel, none)
+  let base : List (String × String) := [
+    ("Cross-Origin-Opener-Policy", "same-origin"),
+    ("Cross-Origin-Embedder-Policy", "require-corp"),
+    ("Cross-Origin-Resource-Policy", "cross-origin"),
+    ("Cache-Control", "no-cache, no-store, must-revalidate"),
+    ("Content-Type", ct)
+  ]
+  match encOpt with
+  | some enc => base ++ [("Content-Encoding", enc)]
+  | none => base
+
+/--
+Pure query extractor for `POST ?file=<name>` binary dump uploads (#41).
+Extracts the `file=` parameter value from either `rawQuery` or `rawPath`.
+-/
+def extractEmrunFileParam (rawPath : String) (rawQuery : Option String) : Option String :=
+  let q? : Option String :=
+    match rawQuery with
+    | some q => some q
+    | none =>
+      match rawPath.splitOn "?" with
+      | _ :: q :: _ => some q
+      | _ => none
+  match q? with
+  | none => none
+  | some q =>
+    let pairs := q.splitOn "&"
+    let rec findFile : List String → Option String
+      | [] => none
+      | p :: rest =>
+        if p.startsWith "file=" then some (strDrop p 5)
+        else findFile rest
+    findFile pairs
 
 /-- Shared mutable state of an `emrun` HTTP test-runner session. -/
 structure EmrunState where
@@ -52,7 +101,6 @@ def handleEmrunPostMessage (st : EmrunState) (body : String) : IO Unit := do
   else if body.startsWith "^exit^" then
     let codeStr := strTrim (strDrop body 6)
     let code := (parseIntAuto codeStr).getD 0
-    -- Flush any remaining buffered output in seq order
     let pend ← st.pendingOut.get
     let sorted := pend.toList.toArray.qsort fun a b => a.1 < b.1
     for (_, (isErr, msg)) in sorted do
@@ -81,6 +129,12 @@ private def addCrossOriginHeaders (b : Std.Http.Response.Builder) : Std.Http.Res
    |>.header! "Cross-Origin-Resource-Policy" "cross-origin"
    |>.header! "Cache-Control" "no-cache, no-store, must-revalidate"
 
+/-- Emit an HTTP response with an exact single `Content-Type` header via `.fromBytes` (#41). -/
+private def buildSingleContentTypeResponse (b : Std.Http.Response.Builder)
+    (contentType : String) (payload : ByteArray) :
+    Std.Async.Async (Std.Http.Response Std.Http.Body.Full) :=
+  (addCrossOriginHeaders b |>.header! "Content-Type" contentType).fromBytes payload
+
 /-- Pure Lean `Std.Http.Server.Handler` implementing Emscripten's `emrun` server! -/
 structure EmrunHandler where
   state : EmrunState
@@ -95,56 +149,83 @@ instance : Std.Http.Server.Handler EmrunHandler where
       | .absoluteForm u => (toString u.path, u.query.map toString)
       | _ => ("/", none)
 
-    -- 1. POST `/stdio.html` or `?file=...` dump upload
+    -- 1. POST `/stdio.html` or `?file=...` binary-safe dump upload (#41, #33)
     if req.line.method == .post then
       let bodyBytes : ByteArray ← req.body.readAll
-      let bodyStr := String.fromUTF8! bodyBytes
-      if let some q := rawQuery then
-        if q.startsWith "file=" then
-          let dumpName := pathBasename (strDrop q 5)
-          if !dumpName.isEmpty then
-            IO.FS.writeBinFile (st.serveRoot / dumpName) bodyBytes
-          return ← (addCrossOriginHeaders Std.Http.Response.ok).text "OK"
-      handleEmrunPostMessage st bodyStr
-      -- Trigger server shutdown on ^exit^ unless --serve_after_exit
+      if let some rawFile := extractEmrunFileParam rawPath rawQuery then
+        match parseSafeSingleFilename rawFile with
+        | .ok dumpName =>
+          if dumpName == "index.html" then
+            return ← buildSingleContentTypeResponse Std.Http.Response.notFound
+              "text/plain; charset=utf-8" "Forbidden".toUTF8
+          let dest := st.serveRoot / dumpName
+          -- Reject symlinks or directories so POST ?file= never traverses or overwrites dirs
+          let badTarget ← do
+            let mdOpt ← try some <$> dest.symlinkMetadata catch _ => pure none
+            match mdOpt with
+            | some md => pure (md.type == .symlink || md.type == .dir)
+            | none => pure false
+          if badTarget then
+            return ← buildSingleContentTypeResponse Std.Http.Response.notFound
+              "text/plain; charset=utf-8" "Forbidden".toUTF8
+          writeFileAtomic dest bodyBytes
+          return ← buildSingleContentTypeResponse Std.Http.Response.ok
+            "text/plain; charset=utf-8" "OK".toUTF8
+        | .error _ =>
+          return ← buildSingleContentTypeResponse Std.Http.Response.notFound
+            "text/plain; charset=utf-8" "Forbidden".toUTF8
+      match String.fromUTF8? bodyBytes with
+      | some bodyStr => handleEmrunPostMessage st bodyStr
+      | none => pure () -- Ignore non-UTF-8 control payloads without panicking (#41)
       if !st.serveAfterExit then
         if (← st.exitCode.get).isSome then
           if let some srv ← st.serverRef.get then
             let _ ← srv.shutdown
-      return ← (addCrossOriginHeaders Std.Http.Response.ok).text "OK"
+      return ← buildSingleContentTypeResponse Std.Http.Response.ok
+        "text/plain; charset=utf-8" "OK".toUTF8
 
-    -- 2. GET `/system_info`
+    -- 2. GET `/system_info` (exact single Content-Type: application/json, #41)
     if rawPath == "/system_info" then
       let info := Lean.Json.mkObj [
         ("os", .str "linux"),
         ("server", .str "lean-emscripten emrun")
       ]
-      return ← (addCrossOriginHeaders Std.Http.Response.ok
-        |>.header! "Content-Type" "application/json").text info.compress
+      return ← buildSingleContentTypeResponse Std.Http.Response.ok
+        "application/json; charset=utf-8" info.compress.toUTF8
 
-    -- 3. Serve static files under `serveRoot` (preventing `..` path traversal)
-    let cleanRel :=
-      let trimmed := if rawPath.startsWith "/" then strDrop rawPath 1 else rawPath
-      let noQuery := (trimmed.splitOn "?").headD ""
-      if noQuery.isEmpty then "index.html" else noQuery
-    if strContainsSubstr cleanRel ".." then
-      return ← (addCrossOriginHeaders Std.Http.Response.notFound).text "Forbidden"
-
-    let fullPath := st.serveRoot / cleanRel
-    if ← isRegularFile fullPath then
-      let data ← IO.FS.readBinFile fullPath
-      let mut builder := addCrossOriginHeaders Std.Http.Response.ok
-      if cleanRel.endsWith ".gz" then
-        builder := builder.header! "Content-Encoding" "gzip"
-        builder := builder.header! "Content-Type" (emrunMimeType (strDropEnd cleanRel 3))
-      else if cleanRel.endsWith ".br" then
-        builder := builder.header! "Content-Encoding" "br"
-        builder := builder.header! "Content-Type" (emrunMimeType (strDropEnd cleanRel 3))
-      else
-        builder := builder.header! "Content-Type" (emrunMimeType cleanRel)
-      return ← builder.bytes data
-    else
-      return ← (addCrossOriginHeaders Std.Http.Response.notFound).text s!"Not Found: {cleanRel}"
+    -- 3. Serve static files strictly contained under `serveRoot` (#33, #41)
+    match parseSafeHttpRelSegments rawPath with
+    | .error _ =>
+      return ← buildSingleContentTypeResponse Std.Http.Response.notFound
+        "text/plain; charset=utf-8" "Forbidden".toUTF8
+    | .ok segs =>
+      let candidate := segs.foldl (init := st.serveRoot) fun acc seg => acc / seg
+      match ← resolveContainedRealPath st.serveRoot candidate with
+      | none =>
+        return ← buildSingleContentTypeResponse Std.Http.Response.notFound
+          "text/plain; charset=utf-8" "Forbidden".toUTF8
+      | some canonicalPath =>
+        let (servePathOpt, serveRel) : Option System.FilePath × String ←
+          if ← isRegularFile canonicalPath then
+            pure (some canonicalPath, "/".intercalate segs)
+          else if ← canonicalPath.isDir then
+            let idxCand := canonicalPath / "index.html"
+            match ← resolveContainedRealPath st.serveRoot idxCand with
+            | some idxReal =>
+              if ← isRegularFile idxReal then pure (some idxReal, "index.html")
+              else pure (none, "")
+            | none => pure (none, "")
+          else
+            pure (none, "")
+        if let some servePath := servePathOpt then
+          let data ← IO.FS.readBinFile servePath
+          let mut builder := Std.Http.Response.ok
+          for (k, v) in emrunStaticHeaders serveRel do
+            builder := builder.header! k v
+          return ← builder.fromBytes data
+        else
+          return ← buildSingleContentTypeResponse Std.Http.Response.notFound
+            "text/plain; charset=utf-8" s!"Not Found: {"/".intercalate segs}".toUTF8
 
 /-- Parse IPv4 dotted quad string into `Std.Net.IPv4Addr` (defaulting to `127.0.0.1`). -/
 private def parseIPv4 (host : String) : Std.Net.IPv4Addr :=
@@ -169,27 +250,35 @@ def runEmrun (_cfg : Config) (args : Array String) : IO UInt32 := do
 
   let mut i := 0
   while i < args.size do
-    let a := args[i]!
-    if a == "--port" && i + 1 < args.size then
-      port := UInt16.ofNat ((args[i + 1]!).toNat?.getD 6931); i := i + 2
-    else if a.startsWith "--port=" then
-      port := UInt16.ofNat ((strDrop a 7).toNat?.getD 6931); i := i + 1
-    else if a == "--hostname" && i + 1 < args.size then
-      hostname := args[i + 1]!; i := i + 2
-    else if a.startsWith "--hostname=" then
-      hostname := strDrop a 11; i := i + 1
-    else if a == "--serve_root" && i + 1 < args.size then
-      serveRoot := some (System.FilePath.mk args[i + 1]!); i := i + 2
-    else if a.startsWith "--serve_root=" then
-      serveRoot := some (System.FilePath.mk (strDrop a 13)); i := i + 1
-    else if a == "--serve_after_exit" || a == "--serve_after_close" then
-      serveAfterExit := true; i := i + 1
-    else if a == "--no_browser" || a == "--kill_exit" || a == "--verbose" then
-      i := i + 1
-    else if !a.startsWith "-" && targetFile.isEmpty then
-      targetFile := a; i := i + 1
-    else
-      i := i + 1
+    match args[i]? with
+    | none => break
+    | some a =>
+      if a == "--port" then
+        match args[i + 1]? with
+        | some v => port := UInt16.ofNat (v.toNat?.getD 6931); i := i + 2
+        | none => i := i + 1
+      else if a.startsWith "--port=" then
+        port := UInt16.ofNat ((strDrop a 7).toNat?.getD 6931); i := i + 1
+      else if a == "--hostname" then
+        match args[i + 1]? with
+        | some v => hostname := v; i := i + 2
+        | none => i := i + 1
+      else if a.startsWith "--hostname=" then
+        hostname := strDrop a 11; i := i + 1
+      else if a == "--serve_root" then
+        match args[i + 1]? with
+        | some v => serveRoot := some (System.FilePath.mk v); i := i + 2
+        | none => i := i + 1
+      else if a.startsWith "--serve_root=" then
+        serveRoot := some (System.FilePath.mk (strDrop a 13)); i := i + 1
+      else if a == "--serve_after_exit" || a == "--serve_after_close" then
+        serveAfterExit := true; i := i + 1
+      else if a == "--no_browser" || a == "--kill_exit" || a == "--verbose" then
+        i := i + 1
+      else if !a.startsWith "-" && targetFile.isEmpty then
+        targetFile := a; i := i + 1
+      else
+        i := i + 1
 
   let root ← match serveRoot with
     | some r => pure r

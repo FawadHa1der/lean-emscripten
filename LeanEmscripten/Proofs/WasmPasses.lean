@@ -243,24 +243,53 @@ theorem packLocalDecls_size_le (vts : Array ValType) :
 -- Theorem 52: Production `remapBlockType` / `remapInstrTypes` Functor Laws
 -- ============================================================================
 
+private theorem remapHeapType_id_aux (ht : Int) : remapHeapType id ht = ht := by
+  unfold remapHeapType
+  split <;> simp_all <;> omega
+
+private theorem remapHeapType_comp_aux (f g : Nat → Nat) (ht : Int) :
+    remapHeapType (g ∘ f) ht = remapHeapType g (remapHeapType f ht) := by
+  by_cases hge : ht ≥ 0
+  · have hNonNeg : ((f ht.toNat : Nat) : Int) ≥ 0 := Int.natCast_nonneg _
+    simp [remapHeapType, hge, hNonNeg]
+  · simp [remapHeapType, hge]
+
+private theorem remapValType_id_aux (vt : ValType) : remapValType id vt = vt := by
+  cases vt <;> simp [remapValType, remapHeapType_id_aux]
+
+private theorem remapValType_comp_aux (f g : Nat → Nat) (vt : ValType) :
+    remapValType (g ∘ f) vt = remapValType g (remapValType f vt) := by
+  cases vt <;> simp [remapValType, remapHeapType_comp_aux]
+
 /-- **Theorem 52a (Identity Preservation of `Wasm.remapBlockType` & `Wasm.remapInstrTypes`)**:
-Remapping type indices with the identity function leaves every `BlockType` and `Instr` unchanged. -/
+Remapping type indices with the identity function leaves every `BlockType` and `Instr` unchanged
+(including typed-ref `ValType.ref`, `ref.null`, `selectT`, and WasmGC instructions, `#31`). -/
 theorem remapBlockType_id (bt : BlockType) : remapBlockType id bt = bt := by
-  cases bt <;> rfl
+  cases bt <;> simp [remapBlockType, remapValType_id_aux]
 
 theorem remapInstrTypes_id (ins : Instr) : remapInstrTypes id ins = ins := by
-  cases ins <;> simp [remapInstrTypes, remapBlockType_id]
+  cases ins with
+  | selectT ts =>
+    simp only [remapInstrTypes]
+    have h : remapValType id = id := funext remapValType_id_aux
+    simp [h]
+  | _ =>
+    simp [remapInstrTypes, remapBlockType_id, remapHeapType_id_aux]
 
 /-- **Theorem 52b (Functorial Composition of `Wasm.remapBlockType` & `Wasm.remapInstrTypes`)**:
 Applying two consecutive type-index remaps `f` then `g` (e.g. multi-round `dedupTypes`) is
 identical to a single pass with `g ∘ f`. -/
 theorem remapBlockType_comp (f g : Nat → Nat) (bt : BlockType) :
     remapBlockType (g ∘ f) bt = remapBlockType g (remapBlockType f bt) := by
-  cases bt <;> rfl
+  cases bt <;> simp [remapBlockType, remapValType_comp_aux]
 
 theorem remapInstrTypes_comp (f g : Nat → Nat) (ins : Instr) :
     remapInstrTypes (g ∘ f) ins = remapInstrTypes g (remapInstrTypes f ins) := by
-  cases ins <;> simp [remapInstrTypes, remapBlockType_comp]
+  cases ins with
+  | gcTypeFieldImm sub t f2 =>
+    by_cases h17 : sub = 17 <;> simp [remapInstrTypes, h17]
+  | _ =>
+    simp [remapInstrTypes, remapBlockType_comp, remapHeapType_comp_aux, remapValType_comp_aux]
 
 -- ============================================================================
 -- Theorem 53: Production `Wasm.dedupTypes` WasmGC Nominal Hierarchy Safety

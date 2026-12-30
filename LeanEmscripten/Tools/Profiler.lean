@@ -10,8 +10,18 @@ import LeanEmscripten.Wasm.Parser
 import LeanEmscripten.Wasm.Encoder
 import LeanEmscripten.Wasm.Split
 import LeanEmscripten.Tools.WasmSourceMap
+import LeanEmscripten.Js.Spec.Escaping
 
 namespace LeanEmscripten.Tools
+
+/-- Render `emprofile` HTML report with verified HTML escaping (`Js.Spec.escapeHtml`, #55)
+    so untrusted trace strings cannot inject `<script>` or close `<pre>`. -/
+def renderEmProfileHtml (eventCount fileCount : Nat) (jsonPayload : String) : String :=
+  let safePayload := Js.Spec.escapeHtml jsonPayload
+  "<!doctype html><html><head><meta charset=\"utf-8\"><title>Emscripten Toolchain Profile</title></head>" ++
+  "<body><h1>Emscripten Toolchain Profile (lean-emscripten)</h1>" ++
+  s!"<p>Collected {eventCount} profile events from {fileCount} trace file(s).</p>" ++
+  s!"<pre id=\"data\">{safePayload}</pre></body></html>\n"
 
 /--
 `emprofile` — aggregate Emscripten toolchain profiler JSON traces (`EMPROFILE=1`)
@@ -51,12 +61,7 @@ def runEmProfile (_cfg : Config) (args : Array String) : IO UInt32 := do
   if outFile.endsWith ".json" then
     IO.FS.writeFile outFile jsonPayload
   else
-    let html :=
-      "<!doctype html><html><head><meta charset=\"utf-8\"><title>Emscripten Toolchain Profile</title></head>" ++
-      "<body><h1>Emscripten Toolchain Profile (lean-emscripten)</h1>" ++
-      s!"<p>Collected {allEvents.size} profile events from {files.size} trace file(s).</p>" ++
-      s!"<pre id=\"data\">{jsonPayload}</pre></body></html>\n"
-    IO.FS.writeFile outFile html
+    IO.FS.writeFile outFile (renderEmProfileHtml allEvents.size files.size jsonPayload)
   IO.println s!"Wrote {allEvents.size} profile events to {outFile}"
   return 0
 
@@ -184,29 +189,36 @@ structure StructInfoPlan where
   intDefs    : Array (String × Nat) := #[]
   floatDefs  : Array (String × Nat) := #[]
 
-private partial def collectStructFields (cType : String) (memberPrefix : Array String)
-    (fields : Array Lean.Json) (plan : StructInfoPlan) : Array StructProbeNode × StructInfoPlan := Id.run do
-  let mut curPlan := plan
-  let mut nodes : Array StructProbeNode := #[]
-  for f in fields do
-    match f with
-    | .str fname =>
-      let fullMem := ".".intercalate (memberPrefix.push fname).toList
-      let slot := curPlan.intExprs.size
-      curPlan := { curPlan with intExprs := curPlan.intExprs.push s!"offsetof({cType}, {fullMem})" }
-      nodes := nodes.push (.field fname slot)
-    | .obj kvs =>
-      for (subName, subVal) in kvs.toList do
-        if let .arr subFields := subVal then
-          let subPrefix := memberPrefix.push subName
-          let sizeofExpr := s!"sizeof((({cType})\{0}).{".".intercalate subPrefix.toList})"
-          let szSlot := curPlan.intExprs.size
-          curPlan := { curPlan with intExprs := curPlan.intExprs.push sizeofExpr }
-          let (children, nextPlan) := collectStructFields cType subPrefix subFields curPlan
-          curPlan := nextPlan
-          nodes := nodes.push (.nested subName szSlot children)
-    | _ => pure ()
-  return (nodes, curPlan)
+private def collectStructFieldsAux (fuel : Nat) (cType : String) (memberPrefix : Array String)
+    (fields : Array Lean.Json) (plan : StructInfoPlan) : Array StructProbeNode × StructInfoPlan :=
+  match fuel with
+  | 0 => (#[], plan)
+  | fuel + 1 => Id.run do
+    let mut curPlan := plan
+    let mut nodes : Array StructProbeNode := #[]
+    for f in fields do
+      match f with
+      | .str fname =>
+        let fullMem := ".".intercalate (memberPrefix.push fname).toList
+        let slot := curPlan.intExprs.size
+        curPlan := { curPlan with intExprs := curPlan.intExprs.push s!"offsetof({cType}, {fullMem})" }
+        nodes := nodes.push (.field fname slot)
+      | .obj kvs =>
+        for (subName, subVal) in kvs.toList do
+          if let .arr subFields := subVal then
+            let subPrefix := memberPrefix.push subName
+            let sizeofExpr := s!"sizeof((({cType})\{0}).{".".intercalate subPrefix.toList})"
+            let szSlot := curPlan.intExprs.size
+            curPlan := { curPlan with intExprs := curPlan.intExprs.push sizeofExpr }
+            let (children, nextPlan) := collectStructFieldsAux fuel cType subPrefix subFields curPlan
+            curPlan := nextPlan
+            nodes := nodes.push (.nested subName szSlot children)
+      | _ => pure ()
+    return (nodes, curPlan)
+
+private def collectStructFields (cType : String) (memberPrefix : Array String)
+    (fields : Array Lean.Json) (plan : StructInfoPlan) : Array StructProbeNode × StructInfoPlan :=
+  collectStructFieldsAux 64 cType memberPrefix fields plan
 
 /-- Parse a `struct_info.json` document into a `StructInfoPlan` of C probe expressions. -/
 def buildStructInfoPlan (json : Lean.Json) : Except String StructInfoPlan := do
@@ -349,13 +361,20 @@ private def extractProbeValuesFromWasm (m : Wasm.WasmModule) (expectedInts expec
       off := off + 8
   throw "gen_struct_info: could not locate __si_probe sentinel in compiled .wasm data section"
 
-private partial def structNodeToJson (ints : Array Int) : StructProbeNode → String × Lean.Json
-  | .field nm slot => (nm, Lean.Json.num (ints.getD slot 0))
-  | .nested nm szSlot children =>
-    let pairs := #[("__size__", Lean.Json.num (ints.getD szSlot 0))] ++
-      children.map (structNodeToJson ints)
-    let sorted := pairs.qsort fun a b => a.1 < b.1
-    (nm, Lean.Json.mkObj sorted.toList)
+private def structNodeToJsonAux (fuel : Nat) (ints : Array Int) (node : StructProbeNode) : String × Lean.Json :=
+  match fuel with
+  | 0 => ("", .null)
+  | fuel + 1 =>
+    match node with
+    | .field nm slot => (nm, Lean.Json.num (ints.getD slot 0))
+    | .nested nm szSlot children =>
+      let pairs := #[("__size__", Lean.Json.num (ints.getD szSlot 0))] ++
+        children.map (structNodeToJsonAux fuel ints)
+      let sorted := pairs.qsort fun a b => a.1 < b.1
+      (nm, Lean.Json.mkObj sorted.toList)
+
+private def structNodeToJson (ints : Array Int) (node : StructProbeNode) : String × Lean.Json :=
+  structNodeToJsonAux 64 ints node
 
 /--
 `gen_struct_info` — generate `struct_info_generated[_wasm64].json` from `struct_info.json`

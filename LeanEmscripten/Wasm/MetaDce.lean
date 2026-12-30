@@ -133,14 +133,17 @@ def runMetaDce (m : WasmModule) (graph : Array DceGraphNode) : MetaDceResult := 
       for f in fs do (liveFuncs, funcQueue) := enqueueFunc f liveFuncs funcQueue
       for g in gs do (liveGlobs, globQueue) := enqueueGlob g liveGlobs globQueue
   for el in m.elements do
-    match el with
-    | .activeFuncs expr _ =>
+    let (fs, gs) := collectInstrRefs el.collectAllInstrs
+    for f in fs do (liveFuncs, funcQueue) := enqueueFunc f liveFuncs funcQueue
+    for g in gs do (liveGlobs, globQueue) := enqueueGlob g liveGlobs globQueue
+    -- Active & passive element segments populate tables that JS or indirect calls may read (#42)
+    for f in el.collectFuncIndices do
+      (liveFuncs, funcQueue) := enqueueFunc f liveFuncs funcQueue
+  for tiOpt in m.tableInitExprs do
+    if let some expr := tiOpt then
       let (fs, gs) := collectInstrRefs expr
       for f in fs do (liveFuncs, funcQueue) := enqueueFunc f liveFuncs funcQueue
       for g in gs do (liveGlobs, globQueue) := enqueueGlob g liveGlobs globQueue
-    | .raw _ _ =>
-      -- Be conservative if raw element segments exist
-      tableUsed := true
 
   -- Map export name -> Export
   let mut expMap : Std.HashMap String Export := {}
@@ -218,16 +221,6 @@ def runMetaDce (m : WasmModule) (graph : Array DceGraphNode) : MetaDceResult := 
     if !liveNodes.contains n.name then
       unusedNodes := unusedNodes.push n.name
 
-  -- Only prune Wasm internals safely when no raw opaque element segments exist (which could hold unremapped func indices)
-  let hasRawElem := m.elements.any fun el => match el with | .raw _ _ => true | _ => false
-  if hasRawElem then
-    -- Still prune dead exports cleanly!
-    let keptExports := m.exports.filter fun e =>
-      match exportToNode.get? e.name with
-      | some nn => liveNodes.contains nn
-      | none => true
-    return { wasmModule := { m with exports := keptExports }, unusedNodes := unusedNodes }
-
   -- Build old -> new index maps for functions and globals
   let mut newImports : Array Import := #[]
   let mut funcRemap : Std.HashMap Nat Nat := {}
@@ -285,13 +278,11 @@ def runMetaDce (m : WasmModule) (graph : Array DceGraphNode) : MetaDceResult := 
 
   let newCodes := newCodesRaw.map fun b => { b with instrs := b.instrs.map remapInstr }
   let newGlobals := newGlobalsRaw.map fun g => { g with init := g.init.map remapInstr }
+  let newTableInitExprs := m.tableInitExprs.map fun exprOpt => exprOpt.map (·.map remapInstr)
   let newDatas := m.datas.map fun seg =>
     { seg with offsetExpr := seg.offsetExpr.map (·.map remapInstr) }
   let newElements := m.elements.map fun el =>
-    match el with
-    | .activeFuncs off fidxs =>
-      .activeFuncs (off.map remapInstr) (fidxs.map fun f => funcRemap.getD f f)
-    | raw => raw
+    el.mapAll remapInstr (fun f => funcRemap.getD f f)
   let newStart := m.start.map fun f => funcRemap.getD f f
 
   let mut newExports : Array Export := #[]
@@ -336,6 +327,7 @@ def runMetaDce (m : WasmModule) (graph : Array DceGraphNode) : MetaDceResult := 
       m with
       imports := newImports
       funcTypes := newFuncTypes
+      tableInitExprs := newTableInitExprs
       globals := newGlobals
       exports := newExports
       start := newStart

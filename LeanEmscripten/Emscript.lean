@@ -8,6 +8,7 @@ import LeanEmscripten.Diagnostics
 import LeanEmscripten.Settings
 import LeanEmscripten.Cmdline
 import LeanEmscripten.Cache
+import LeanEmscripten.TempFiles
 import LeanEmscripten.Wasm.Types
 import LeanEmscripten.Wasm.Parser
 import LeanEmscripten.Wasm.Encoder
@@ -103,6 +104,32 @@ private def wasmFuncTypeToSig (ft : Wasm.FuncType) : String :=
   let params := String.join (ft.params.map wasmValTypeToSig).toList
   ret ++ params
 
+/-- Extract the C parameter identifier from a single `EM_JS` parameter declaration (`#49`),
+    handling compact pointer syntax (`int*p`, `void**pp`, `const char *const s`) and
+    trailing array declarators (`int buf[16]`). Directly proved in `Proofs/JsCoreAndTools.lean`. -/
+def extractEmJsParamName (decl : String) : Option String :=
+  let isWs (c : Char) : Bool := c == ' ' || c == '\t' || c == '\r' || c == '\n'
+  let trimCs (cs : List Char) : List Char := (cs.dropWhile isWs).reverse.dropWhile isWs |>.reverse
+  let s0 := String.ofList (trimCs decl.toList)
+  if s0.isEmpty || s0 == "void" then none
+  else
+    -- Strip trailing `[...]` array declarators (e.g. `int buf[16]` -> `int buf`)
+    let rec stripBrackets (fuel : Nat) (cs : List Char) : List Char :=
+      match fuel with
+      | 0 => cs
+      | fuel + 1 =>
+        let trimmed := cs.reverse.dropWhile isWs
+        match trimmed with
+        | ']' :: rest =>
+          let afterOpen := (rest.dropWhile (· != '[')).drop 1
+          stripBrackets fuel afterOpen.reverse
+        | _ => trimmed.reverse
+    let cleaned := stripBrackets 8 s0.toList
+    let isIdentChar (c : Char) : Bool := c.isAlphanum || c == '_' || c == '$'
+    let revIdent := cleaned.reverse.takeWhile isIdentChar
+    if revIdent.isEmpty then none
+    else some (String.ofList revIdent.reverse)
+
 /-- Generate `EM_JS` JS function declarations from extracted `Wasm.Metadata`. -/
 def createEmJs (s : SettingsManager) (md : Wasm.Metadata) : Array String := Id.run do
   let pairs := md.emJsFuncs.toList.toArray.qsort fun a b => a.1 < b.1
@@ -119,13 +146,7 @@ def createEmJs (s : SettingsManager) (md : Wasm.Metadata) : Array String := Id.r
       let argNames : List String :=
         if innerArgs.isEmpty || innerArgs == "void" then []
         else
-          (innerArgs.splitOn ",").filterMap fun part =>
-            let toks := (strTrim part).splitOn " " |>.filter (!·.isEmpty)
-            match toks.reverse with
-            | last :: _ =>
-              let clean := last.replace "*" "" |>.replace "&" ""
-              if clean.isEmpty then none else some clean
-            | [] => none
+          (innerArgs.splitOn ",").filterMap extractEmJsParamName
       let fnDecl := s!"function {name}({",".intercalate argNames}) {body}"
       let fullDecl := if s.getBool "WASM_ESM_INTEGRATION" then "export " ++ fnDecl else fnDecl
       out := out.push fullDecl
@@ -323,6 +344,19 @@ def updateSettingsGlue (s : SettingsManager) (md : Wasm.Metadata)
     defInc := defInc.push "$stringToUTF8OnStack"
   if hasMain && mainReadsParams then
     defInc := defInc.push (if cur.getBool "MEMORY64" then "$HEAPU64" else "$HEAPU32")
+  -- Match upstream `tools/link.py:add_implicit_heap_deps`: runtime scaffolding files
+  -- (`runtime_stack_check.js`, `runtime_common.js`, `memoryprofiler.js`) access heap views directly.
+  if cur.getBool "MAIN_MODULE" || cur.getBool "EXPORT_ALL" || cur.getBool "SAFE_HEAP" then
+    defInc := defInc ++ #["$getValue", "$setValue", "$HEAP8", "$HEAPU8", "$HEAP16", "$HEAPU16",
+      "$HEAP32", "$HEAPU32", "$HEAPF32", "$HEAPF64"]
+    if cur.getBool "WASM_BIGINT" || cur.getBool "MEMORY64" then
+      defInc := defInc ++ #["$HEAP64", "$HEAPU64"]
+  else
+    if cur.getInt "STACK_OVERFLOW_CHECK" != 0 then
+      defInc := defInc ++ #["$HEAP32", "$HEAPU32"]
+    if cur.getBool "MEMORYPROFILER" || cur.getBool "ALLOW_MEMORY_GROWTH" ||
+       cur.getBool "RUNTIME_DEBUG" || cur.getInt "ASSERTIONS" != 0 then
+      defInc := defInc.push "$HEAP8"
   if !md.invokeFuncs.isEmpty then
     defInc := defInc ++ #["$getWasmTableEntry", "$stackSave", "$stackRestore"]
   for depStr in md.jsDeps do
@@ -641,15 +675,94 @@ def createTsd (s : SettingsManager) (md : Wasm.Metadata)
     lines := lines.push s!"declare const {modName}: MainModule;"
   return "\n".intercalate lines.toList ++ "\n"
 
+/-- Opt-in escape hatch (`--js-eval=node`): run upstream Emscripten `src/compiler.mjs` via Node.js.
+    Default `--js-eval=lean` never invokes Node.js and uses 100% Pure Lean `Js.runJsify`. -/
+private def runJsifyNode (cfg : Config) (s : SettingsManager) (_srcDir : System.FilePath) : IO (String × Js.ForwardedData) := do
+  let c1 := cfg.pathFromRoot "tools/compiler.mjs"
+  let c2 := cfg.pathFromRoot "dist/compiler.mjs"
+  let compilerMjs ←
+    if ← isRegularFile c1 then pure c1
+    else if ← isRegularFile c2 then pure c2
+    else throw (IO.userError s!"--js-eval=node requires Emscripten '{c1}' or '{c2}' (not found)")
+  let nodeBin := cfg.nodeJs[0]?.getD "node"
+  let nodeArgs := cfg.nodeJs.extract 1 cfg.nodeJs.size
+  let defInc := dedupPreserveOrder ((s.getList "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE") ++ #["$wasmMemory", "$wasmTable"])
+  let mut sForNode := s.setRaw "DEFAULT_LIBRARY_FUNCS_TO_INCLUDE" (.list defInc)
+  let sysLibDir := cfg.pathFromRoot "src/lib"
+  let mut extraSysLibs : Array String := #[]
+  if sForNode.getBool "PTHREADS" then extraSysLibs := extraSysLibs.push "libpthread.js"
+  else extraSysLibs := extraSysLibs.push "libpthread_stub.js"
+  if sForNode.getBool "WASM_WORKERS" || (sForNode.getBool "SHARED_MEMORY" && !sForNode.getBool "PTHREADS") then
+    extraSysLibs := extraSysLibs.push "libwasm_worker.js"
+  if sForNode.getBool "AUDIO_WORKLET" then extraSysLibs := extraSysLibs.push "libwebaudio.js"
+  if sForNode.getBool "FETCH" then extraSysLibs := extraSysLibs.push "libfetch.js"
+  if sForNode.getBool "EMBIND" then
+    extraSysLibs := extraSysLibs ++ #["libembind_shared.js", "libemval.js", "libembind.js"]
+  let userJsLibs := (sForNode.getList "JS_LIBRARIES").map fun p => (Js.resolveUserJsLibrary sysLibDir p).toString
+  let jsLibs := dedupPreserveOrder ((extraSysLibs.map fun (f : String) => (sysLibDir / f).toString) ++ userJsLibs)
+  sForNode := sForNode.setRaw "JS_LIBRARIES" (.list jsLibs)
+  let tmpMgr ← TempFiles.create
+  let res ←
+    try
+      let settingsFile ← tmpMgr.get ".json" "lean_emcc_settings_"
+      let settingsJson := (sForNode.externalDict).compress
+      IO.FS.writeFile settingsFile settingsJson
+      IO.Process.output {
+        cmd := nodeBin
+        args := nodeArgs ++ #[compilerMjs.toString, settingsFile.toString]
+      }
+    finally
+      tmpMgr.clean
+  if res.exitCode != 0 then
+    throw (IO.userError s!"--js-eval=node compiler.mjs failed (exit {res.exitCode}):\n{res.stderr}")
+  let out := res.stdout
+  match out.splitOn "//FORWARDED_DATA:" with
+  | glue :: rest :: _ =>
+    let mut fwd : Js.ForwardedData := {}
+    let jsonLine := (rest.splitOn "\n").headD ""
+    match Lean.Json.parse (strTrim jsonLine) with
+    | .ok j =>
+      let getStrArr (k : String) : Array String :=
+        match j.getObjVal? k with
+        | .ok (.arr xs) => xs.filterMap fun x => match x with | .str sv => some sv | _ => none
+        | _ => #[]
+      let getStrField (k : String) : String :=
+        match j.getObjVal? k with | .ok (.str sv) => sv | _ => ""
+      let nativeAliases : Std.HashMap String String :=
+        match j.getObjVal? "nativeAliases" with
+        | .ok (.obj kvs) => Id.run do
+          let mut m : Std.HashMap String String := {}
+          for (ak, av) in kvs.toList do
+            if let .str sv := av then m := m.insert ak sv
+          return m
+        | _ => {}
+      fwd := {
+        librarySymbols := getStrArr "librarySymbols"
+        extraExports := getStrArr "extraExports"
+        nativeAliases := nativeAliases
+        asyncFuncs := getStrArr "asyncFuncs"
+        atModules := getStrField "ATMODULES"
+        atPreRuns := getStrField "ATPRERUNS"
+        atInits := getStrField "ATINITS"
+        atPostCtors := getStrField "ATPOSTCTORS"
+        atMains := getStrField "ATMAINS"
+        atPostRuns := getStrField "ATPOSTRUNS"
+        atExits := getStrField "ATEXITS"
+      }
+    | .error _ => pure ()
+    return (glue, fwd)
+  | _ => return (out, {})
+
 /--
 Run the full Pure Lean Emscript stage (100% replaces `tools/emscripten.py:emscript` —
-ZERO Python, ZERO Binaryen binaries, ZERO Node.js compiler scripts!).
+ZERO Python, ZERO Binaryen binaries, ZERO Node.js compiler scripts in default `--js-eval=lean` mode!).
 -/
 def runEmscript (cfg : Config) (cache : Cache) (s : SettingsManager)
     (inWasm outWasm : System.FilePath) (outfileJs : Option System.FilePath)
     (userRequestedExports : Std.HashSet String)
     (finalize : Bool := true) (sourceMapUrl : Option String := none)
     (jsSymDeps : Std.HashMap String (Array String) := {})
+    (jsEvalMode : String := "lean")
     : IO (SettingsManager × Wasm.Metadata × Js.ForwardedData) := do
   let mut cur := s.setRaw "WASM_BINARY_FILE" (.str (Js.escapeForJsString (pathBasename outWasm.toString)))
   let md ←
@@ -674,10 +787,14 @@ def runEmscript (cfg : Config) (cache : Cache) (s : SettingsManager)
   let some jsPath := outfileJs | return (cur, md, {})
   cur := cur.setRaw "TARGET_JS_NAME" (.str (Js.escapeForJsString (pathBasename jsPath.toString)))
 
-  -- Run our 100% Pure Lean JS compiler (`Js.runJsify`)!
+  -- Run our 100% Pure Lean JS compiler (`Js.runJsify`) by default, or opt-in `--js-eval=node`!
   let srcDir := cfg.pathFromRoot "src"
   let _ := cache
-  let (glue, fwd) ← Js.runJsify cur srcDir
+  let (glue, fwd) ←
+    if jsEvalMode == "node" then
+      runJsifyNode cfg cur srcDir
+    else
+      Js.runJsify cur srcDir
 
   let (pre0, post) :=
     match glue.splitOn "// EMSCRIPTEN_END_FUNCS" with

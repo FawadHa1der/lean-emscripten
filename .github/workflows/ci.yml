@@ -29,68 +29,24 @@ jobs:
         with:
           path: |
             .lake/build
-          key: lake-${{ runner.os }}-${{ hashFiles('lean-toolchain', 'lakefile.toml', 'LeanEmscripten/**/*.lean', 'Tests/**/*.lean') }}
+          key: lake-${{ runner.os }}-${{ hashFiles('lean-toolchain', 'lakefile.toml', 'LeanEmscripten.lean', 'LeanEmscripten/**/*.lean', 'ProofAudit.lean', 'ProofAudit/**/*.lean', 'Tests/**/*.lean') }}
           restore-keys: |
             lake-${{ runner.os }}-${{ hashFiles('lean-toolchain', 'lakefile.toml') }}-
 
-      - name: Build lean-emscripten, proofs, and test binary
+      - name: Build lean-emscripten, proofs, compile-time axiom linter, and test binary
         run: |
-          lake build lean-emscripten lean-emscripten-test
+          lake build lean-emscripten lean-emscripten-test ProofAudit
 
-      - name: Audit formal proofs (zero sorryAx, standard axioms only)
+      - name: Audit formal proofs (kernel axioms, completeness, token scan + adversarial self-test)
         run: |
-          python3 - <<'PY'
-          import pathlib, re, subprocess, sys
+          bash scripts/verify_proof_axioms.sh --adversarial
 
-          proof_files = [pathlib.Path("LeanEmscripten/Proofs.lean")] + sorted(pathlib.Path("LeanEmscripten/Proofs").glob("*.lean"))
-          theorems = []
-          for p in proof_files:
-              txt = p.read_text()
-              if re.search(r"^\s*axiom\b", txt, re.M):
-                  sys.exit(f"ERROR: custom 'axiom' declaration found in {p}")
-              for m in re.finditer(r"^(?:theorem|lemma)\s+([A-Za-z0-9_']+)", txt, re.M):
-                  theorems.append(f"LeanEmscripten.Proofs.{m.group(1)}")
-
-          imports = "import LeanEmscripten.Proofs\n" + "\n".join(
-              f"import LeanEmscripten.Proofs.{p.stem}"
-              for p in sorted(pathlib.Path("LeanEmscripten/Proofs").glob("*.lean"))
-          )
-          checks = "\n".join(f"#print axioms {t}" for t in theorems)
-          res = subprocess.run(["lake", "env", "lean", "--stdin"], input=imports + "\n" + checks + "\n", text=True, capture_output=True)
-          if res.returncode != 0:
-              sys.stderr.write(res.stdout + res.stderr)
-              sys.exit(res.returncode)
-          entries = []
-          for line in res.stdout.splitlines():
-              if line.startswith("'"):
-                  entries.append(line)
-              elif entries:
-                  entries[-1] += " " + line.strip()
-          allowed = {"propext", "Classical.choice", "Quot.sound"}
-          checked = 0
-          for entry in entries:
-              if "depends on axioms:" in entry:
-                  checked += 1
-                  m = re.search(r"depends on axioms:\s*\[([^\]]*)\]", entry)
-                  if not m:
-                      sys.exit(f"ERROR: unparsed axiom report: {entry}")
-                  used = {a.strip() for a in m.group(1).split(",") if a.strip()}
-                  bad = used - allowed
-                  if bad:
-                      sys.exit(f"ERROR: disallowed axioms {bad} in: {entry}")
-              elif "does not depend on any axioms" in entry:
-                  checked += 1
-          if checked != len(theorems):
-              sys.exit(f"ERROR: expected {len(theorems)} axiom reports, got {checked}")
-          print(f"Verified {checked} kernel theorems (0 sorryAx, 0 custom axioms, 0 Lean.ofReduceBool).")
-          PY
-
-      - name: Run Lean unit test suite
+      - name: Enforce Track B+ hygiene ratchet (0 partial defs, panic bounds)
         run: |
-          .lake/build/bin/lean-emscripten-test
+          python3 scripts/check_proof_hygiene.py
 
   e2e-and-upstream-core:
-    name: E2E & Emscripten 7.0.3 Core Suite
+    name: Unit, E2E & Emscripten 7.0.3 Core Suite
     runs-on: ubuntu-24.04
     needs: build-proofs-and-unit-tests
     env:
@@ -109,7 +65,7 @@ jobs:
         with:
           path: |
             .lake/build
-          key: lake-${{ runner.os }}-${{ hashFiles('lean-toolchain', 'lakefile.toml', 'LeanEmscripten/**/*.lean', 'Tests/**/*.lean') }}
+          key: lake-${{ runner.os }}-${{ hashFiles('lean-toolchain', 'lakefile.toml', 'LeanEmscripten.lean', 'LeanEmscripten/**/*.lean', 'ProofAudit.lean', 'ProofAudit/**/*.lean', 'Tests/**/*.lean') }}
           restore-keys: |
             lake-${{ runner.os }}-${{ hashFiles('lean-toolchain', 'lakefile.toml') }}-
 
@@ -132,15 +88,24 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq wabt
 
-      - name: Setup Node.js 22
+      - name: Setup Node.js 24
         uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "24"
 
-      - name: Build & install lean-emscripten wrappers
+      - name: Build & install lean-emscripten wrappers and test binary
         run: |
-          lake build lean-emscripten
+          lake build lean-emscripten lean-emscripten-test
           bash scripts/install-bins.sh
+
+      - name: Run Lean unit test suite
+        env:
+          EMSDK: /home/runner/emsdk
+          EMSCRIPTEN_ROOT: /home/runner/emsdk/upstream/emscripten
+          EM_LLVM_ROOT: /home/runner/emsdk/upstream/bin
+          EM_CACHE: /home/runner/emsdk/upstream/emscripten/cache
+        run: |
+          .lake/build/bin/lean-emscripten-test
 
       - name: Run E2E verification suite
         env:
@@ -150,6 +115,17 @@ jobs:
           EM_CACHE: /home/runner/emsdk/upstream/emscripten/cache
         run: |
           bash scripts/verify_e2e.sh
+
+      - name: Run Elastic Stack, Tier-1 generic & Node JS-eval differential oracle
+        env:
+          EMSDK: /home/runner/emsdk
+          EMSCRIPTEN_ROOT: /home/runner/emsdk/upstream/emscripten
+          EM_LLVM_ROOT: /home/runner/emsdk/upstream/bin
+          EM_CACHE: /home/runner/emsdk/upstream/emscripten/cache
+        run: |
+          EMSDK_NODE="$(command -v node)" bash scripts/verify_elastic_stack.sh
+          EMSDK_NODE="$(command -v node)" bash scripts/verify_tier1_generic.sh
+          EMSDK_NODE="$(command -v node)" python3 scripts/verify_js_eval_vs_node.py
 
       - name: Run upstream Emscripten core compatibility suite
         env:

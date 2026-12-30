@@ -100,21 +100,22 @@ def getCflags (cfg : Config) (cache : Cache) (s : SettingsManager) (opts : EmccO
     if s.getBool "WASM_WORKERS" then #["-D__EMSCRIPTEN_WASM_WORKERS__=1"] else #[],
     -- Ports include dirs (`tools/compile.py:88`)
     portsAddCflags cache s opts.usePorts,
-    -- SIMD (Wasm SIMD + x86 SSE/AVX & ARM NEON emulation flags, `tools/compile.py:96-127`)
-    if userFlags.any (fun a => a == "-msimd128" || a.startsWith "-msse" || a.startsWith "-mavx" || a == "-mfpu=neon") &&
+    -- SIMD (Wasm SIMD + x86 SSE/AVX/FMA & ARM NEON emulation flags, `tools/compile.py:96-127`)
+    if userFlags.any (fun a => a == "-msimd128" || a.startsWith "-msse" || a.startsWith "-mavx" || a == "-mfma" || a == "-mfpu=neon") &&
        !userFlags.contains "-msimd128" && !userFlags.contains "-mrelaxed-simd" then
       #["-msimd128"]
     else #[],
-    if userFlags.any (fun a => a.startsWith "-msse" || a.startsWith "-mavx" || a == "-mfpu=neon") then
+    if userFlags.any (fun a => a.startsWith "-msse" || a.startsWith "-mavx" || a == "-mfma" || a == "-mfpu=neon") then
       Array.flatten #[
         #["-D__SSE__=1"],
-        if userFlags.any (fun a => a == "-msse2" || a == "-msse3" || a == "-mssse3" || a == "-msse4.1" || a == "-msse4.2" || a.startsWith "-mavx") then #["-D__SSE2__=1"] else #[],
-        if userFlags.any (fun a => a == "-msse3" || a == "-mssse3" || a == "-msse4.1" || a == "-msse4.2" || a.startsWith "-mavx") then #["-D__SSE3__=1"] else #[],
-        if userFlags.any (fun a => a == "-mssse3" || a == "-msse4.1" || a == "-msse4.2" || a.startsWith "-mavx") then #["-D__SSSE3__=1"] else #[],
-        if userFlags.any (fun a => a == "-msse4.1" || a == "-msse4.2" || a.startsWith "-mavx") then #["-D__SSE4_1__=1"] else #[],
-        if userFlags.any (fun a => a == "-msse4.2" || a.startsWith "-mavx") then #["-D__SSE4_2__=1"] else #[],
-        if userFlags.any (fun a => a.startsWith "-mavx") then #["-D__AVX__=1"] else #[],
+        if userFlags.any (fun a => a == "-msse2" || a == "-msse3" || a == "-mssse3" || a == "-msse4.1" || a == "-msse4.2" || a.startsWith "-mavx" || a == "-mfma") then #["-D__SSE2__=1"] else #[],
+        if userFlags.any (fun a => a == "-msse3" || a == "-mssse3" || a == "-msse4.1" || a == "-msse4.2" || a.startsWith "-mavx" || a == "-mfma") then #["-D__SSE3__=1"] else #[],
+        if userFlags.any (fun a => a == "-mssse3" || a == "-msse4.1" || a == "-msse4.2" || a.startsWith "-mavx" || a == "-mfma") then #["-D__SSSE3__=1"] else #[],
+        if userFlags.any (fun a => a == "-msse4.1" || a == "-msse4.2" || a.startsWith "-mavx" || a == "-mfma") then #["-D__SSE4_1__=1"] else #[],
+        if userFlags.any (fun a => a == "-msse4.2" || a.startsWith "-mavx" || a == "-mfma") then #["-D__SSE4_2__=1"] else #[],
+        if userFlags.any (fun a => a.startsWith "-mavx" || a == "-mfma") then #["-D__AVX__=1"] else #[],
         if userFlags.contains "-mavx2" then #["-D__AVX2__=1"] else #[],
+        if userFlags.contains "-mfma" then #["-D__FMA__=1"] else #[],
         if userFlags.contains "-mfpu=neon" then #["-D__ARM_NEON__=1"] else #[]
       ]
     else #[],
@@ -165,8 +166,8 @@ before passing to LLVM `clang`.
 def filterCompileArgs (args : Array String) : Array String := Id.run do
   let mut out : Array String := #[]
   let mut i : Nat := 0
-  while i < args.size do
-    let a := args[i]!
+  while h : i < args.size do
+    let a := args[i]
     if a == "-Wl" || a.startsWith "-Wl," || a == "-L" || a.startsWith "-L" ||
        a == "-l" || a.startsWith "-l" || a == "-Xlinker" ||
        a == "-o" || a.startsWith "-o" ||
@@ -179,7 +180,8 @@ def filterCompileArgs (args : Array String) : Array String := Id.run do
       else
         i := i + 1
     else if a == "-msse" || a == "-msse2" || a == "-msse3" || a == "-mssse3" ||
-            a == "-msse4.1" || a == "-msse4.2" || a == "-mavx" || a == "-mavx2" ||
+            a == "-msse4.1" || a == "-msse4.2" || a == "-msse4" ||
+            a == "-mavx" || a == "-mavx2" || a == "-mfma" ||
             a == "-mfpu=neon" || a == "-c" || a == "-S" || a == "-E" || a == "-fsyntax-only" then
       i := i + 1
     else
@@ -188,7 +190,7 @@ def filterCompileArgs (args : Array String) : Array String := Id.run do
   return out
 
 /--
-Compile a single source file (`.c`, `.cpp`, `.S`, `.ll`, etc.) to an object file (or `-S`/`-E` output)
+Compile a single source file (`.c`, `.cpp`, `.S`, `.ll`, etc.) to an object file (or `-S`/`-E`/`-M` output)
 using ONLY LLVM `clang`/`clang++`.
 -/
 def compileSourceFile (cfg : Config) (cache : Cache) (s : SettingsManager) (opts : EmccOptions)
@@ -196,30 +198,30 @@ def compileSourceFile (cfg : Config) (cache : Cache) (s : SettingsManager) (opts
     (extraClangArgs : Array String) (forceCxx : Bool := false) : IO Unit := do
   ensureSysroot cfg cache
   let portHdrFlags ← portsPrepareHeaders cfg cache s opts.usePorts
-  let isCxx := forceCxx || isCxxSourceFile srcFile.toString
+  let isCxx := forceCxx || isCxxSourceFile srcFile.toString ||
+    (match opts.inputLanguage with | some l => l.startsWith "c++" | none => false)
   let compiler := cfg.clangTool isCxx
   let baseFlags := getCflags cfg cache s opts isCxx extraClangArgs ++ portHdrFlags
   let filteredUser := filterCompileArgs extraClangArgs
 
   let modeFlag : Array String :=
-    if opts.dashE then #["-E"]
+    if opts.dashM then #[]
+    else if opts.dashE then #["-E"]
     else if opts.syntaxOnly then #["-fsyntax-only"]
     else if opts.dashS then #["-S"]
     else #["-c"]
 
   let mut cmdArgs := baseFlags ++ filteredUser ++ modeFlag ++ #[srcFile.toString]
-  if !opts.syntaxOnly && !(opts.dashE && outFile.toString == "-") then
+  let suppressDashO := opts.syntaxOnly || ((opts.dashE || opts.dashM) && outFile.toString == "-")
+  if !suppressDashO then
     cmdArgs := cmdArgs ++ #["-o", outFile.toString]
 
-  -- Respect `EMCC_CFLAGS` env var if set
-  if let some envCflags ← IO.getEnv "EMCC_CFLAGS" then
-    let extra := (envCflags.splitOn " ").filter (!·.isEmpty) |>.toArray
-    cmdArgs := cmdArgs ++ extra
-
-  -- Respect `EM_COMPILER_WRAPPER` (e.g. `ccache` / `sccache`) if configured
+  -- Respect `EM_COMPILER_WRAPPER` (e.g. `ccache` / `sccache`) if configured (parsed with shlexSplit)
   match cfg.compilerWrapper with
   | some w =>
-    let wParts := (w.splitOn " ").filter (!·.isEmpty) |>.toArray
+    let wParts := match shlexSplit w with
+      | .ok toks => toks
+      | .error _ => (w.splitOn " ").filter (fun (s : String) => !s.isEmpty) |>.toArray
     if h : wParts.size > 0 then
       checkCall cfg wParts[0] ((wParts.extract 1 wParts.size).push compiler ++ cmdArgs)
     else

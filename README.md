@@ -3,13 +3,13 @@
 A complete, production drop-in **Pure Lean 4** replacement for the [Emscripten](https://emscripten.org) toolchain (targeting **Emscripten 7.0.3** compatibility), with **only LLVM** (`clang`, `clang++`, `wasm-ld`, `llvm-ar`, `llvm-ranlib`, `llvm-nm`, `llvm-objcopy`, `llvm-objdump`, `llvm-size`, `llvm-strip`, `llvm-dwarfdump`, `llvm-symbolizer`, `llvm-dwp`, `clang-scan-deps`) retained as the external compiler/linker backend.
 
 - **Zero Python** during compilation, linking, optimization, packaging, port builds, or companion tool execution
-- **Zero Binaryen binaries** (`wasm-emscripten-finalize`, `wasm-metadce`, `wasm-opt`, `wasm-ctor-eval`, `wasm2js`, `wasm-split`, full-CFG + Wasm EH `ASYNCIFY`, `MEMORY64=2` lowering, WasmGC/multi-memory support, and `--stack-check` are all implemented natively in Lean 4)
-- **Zero Node.js / Closure Compiler / Java build-time dependencies** (`compiler.mjs`, `preprocessor.mjs`, `parseTools.mjs`, `jsifier.mjs`, `acorn-optimizer.mjs`, `--closure 1/2` with externs, and Pure Lean Embind `--emit-tsd` reflection are all implemented natively in Lean 4)
+- **Zero Binaryen binaries** (`wasm-emscripten-finalize`, `wasm-metadce`, `wasm-opt`, `wasm-ctor-eval`, `wasm-split`, full-CFG + Wasm EH `ASYNCIFY`, `MEMORY64=2` lowering, WasmGC/multi-memory support, and `--stack-check` are all implemented natively in Lean 4; legacy `-sWASM=0`/`wasm2js` is retired fail-closed)
+- **Zero Node.js / Closure Compiler / Java build-time dependencies** (`compiler.mjs`, `preprocessor.mjs`, `parseTools.mjs`, `jsifier.mjs`, `acorn-optimizer.mjs`, drop-in `--closure 1` verified AST minifier + JSDCE, and Pure Lean Embind `--emit-tsd` reflection are all implemented natively in Lean 4; unverified `--closure 2` property mangling is retired fail-closed)
 - **Zero external Lean dependencies** (pure Lean 4 `v4.36.0` + `Std`)
 - **Zero `emsdk` runtime requirement** when bundled with `scripts/bundle-dist.sh` (`<prefix>/share/emscripten` auto-discovery + 23 POSIX and 23 Windows `.cmd` wrappers)
 - **Smaller than Binaryen `wasm-opt -O3` on Lean 4 itself**: builds the full `FawadHa1der/lean4@qed64-wasm64` wasm64 runtime to **`109.38 MB`** (`109,380,797` B) vs upstream Emscripten 7.0.3 + Binaryen `wasm-opt -O3` at `109.39 MB` (`109,391,274` B), passing **97 / 97 `GATE PASSED`** (including QED64's resident FileWorker probe)
 - **Opt-in browser stack-safety & Tier-1 optimizations**: Local coloring (`-sWASM_LOCAL_COLORING=1`), tail-call promotion & SP hoisting (`-sWASM_TAIL_CALL=1 -sWASM_TAIL_CALL_HOIST_SP=1`), surgical & whole-module Pure-Wasm Pthread-Safe Elastic Linear Stack (`-sELASTIC_STACK=1`, `-sELASTIC_STACK_ONLY=...`), `-sERROR_ON_SIGNATURE_MISMATCH=1`, `-sWASM_NO_INLINE_FUNCS=...`, and `-sMIMALLOC_NEW_THROWS=1` ([`docs/STACK_OPTIMIZATION.md`](docs/STACK_OPTIMIZATION.md))
-- **186 machine-checked formal proofs** across 11 proof modules ([`docs/FORMAL_VERIFICATION.md`](docs/FORMAL_VERIFICATION.md), [`docs/UPSTREAM_FINDINGS.md`](docs/UPSTREAM_FINDINGS.md) — zero `sorry`, zero warnings, standard kernel axioms only)
+- **246 machine-checked formal proofs** across 17 proof modules & **`0 partial def`s** across all 69 production modules ([`docs/FORMAL_VERIFICATION.md`](docs/FORMAL_VERIFICATION.md), [`docs/TRACK_B_PLUS_ROADMAP.md`](docs/TRACK_B_PLUS_ROADMAP.md), [`docs/UPSTREAM_FINDINGS.md`](docs/UPSTREAM_FINDINGS.md) — zero `sorry`, zero warnings, zero user `@[implemented_by]`/`@[extern]`/`unsafe`, standard kernel axioms only)
 - **246 / 246 official upstream Emscripten 7.0.3 `test/core/` parity** (201 official `.out` golden matches + 45 live byte-for-byte differential checks against upstream Emscripten 7.0.3)
 
 ---
@@ -79,7 +79,7 @@ The bundled prefix automatically discovers `<prefix>/share/emscripten` and `<pre
 ### Compile & Run C / C++
 
 ```bash
-# Optimized C build + Pure Lean JS Closure optimizer
+# Optimized C build + drop-in --closure 1 (verified AST minifier + JSDCE)
 emcc -O3 --closure 1 hello.c -o hello.js
 node hello.js
 
@@ -112,8 +112,8 @@ emcc -O2 -pthread -sPTHREAD_POOL_SIZE=4 -sPROXY_TO_PTHREAD=1 mt.c -o mt.js
 emcc -O2 -sASYNCIFY=1 async_app.c -o async_app.js
 emcc -O2 -sJSPI=1 jspi_app.c -o jspi_app.js
 
-# Pure JS fallback (Wasm2Js — supports SIMD128, Wasm EH, MEMORY64)
-emcc -O2 -sWASM=0 app.c -o app_js_only.js
+# Opt-in certified post-link Wasm 3.0 validation
+emcc -O2 -sVALIDATE_WASM=1 app.c -o app.js
 
 # Embind + TypeScript declarations (--emit-tsd runs natively in Pure Lean)
 em++ -O2 --bind --emit-tsd bindings.d.ts bindings.cpp -o bindings.js
@@ -195,17 +195,17 @@ emcc --show-ports
 
 ## Architecture
 
-**64 Lean 4 modules** (~34.1K LOC total including 5.1K LOC of proofs & tests) organized in clean layers:
+**69 production Lean 4 modules** (`35.1K` LOC, **`0 partial def`s**) + **17 proof modules** (`11.5K` LOC, **246 top-level public theorems**) organized in clean layers:
 
 | Layer | Modules | Responsibilities |
 |---|---|---|
-| **Core & Encodings** | `Version`, `Utils`, `Diagnostics`, `ResponseFile`, `FileLock`, `TempFiles`, `Config`, `Process`, `Encoding/{Leb128,Base64,Vlq,Hash,Lz4}` | LEB128, Base64, Base64-VLQ, SHA-1/256/512, MiniLZ4, `@file` response files, native `IO.FS.Handle.lock`, standalone zero-emsdk `<prefix>/share/emscripten` auto-discovery, POSIX & Windows `.exe`/`.cmd` path resolution |
-| **Settings & CLI** | `Settings`, `FeatureMatrix`, `Cmdline` | All 227 public + 76 internal + 85 legacy settings (`EMSCRIPTEN_VERSION=7.0.3`, `ABORTING_MALLOC=0` under `ALLOW_MEMORY_GROWTH=1`), browser/Node minimum version feature matrix, complete GCC/Clang/Emscripten CLI parser |
-| **Pure Lean Wasm Engine** | `Wasm/{Types,Parser,Encoder,Metadata,Finalize,MetaDce,SizePasses,Optimize,Asyncify,CtorEval,Wasm2Js,Split}` | Full Wasm binary decoder/encoder (MVP, bulk-memory, SIMD128, legacy & modern `exnref` `try_table` EH, threads, memory64, table64, multi-memory, WasmGC `rec`/`sub`/`struct`/`array`/typed refs, custom/name/dylink.0 sections), metadata extraction (`em_asm`, `em_js`, `em_lib_deps`, `em_embind`), i64 legalization, `dynCall_*`, `--stack-check`, MetaDCE, full Pure Lean `wasm-opt` (`dedupTypes`, `foldImmutableGlobalsAndGc`, `--low-memory-unused` offset folding, zero-local elimination, cross-block single-use local stack forwarding, O(N) structured `block`/`br_if` → `if`/`if-else` conversion, local packing/reordering, size-aware inlining, `elem`-slot-preserving fixed-point duplicate function merging, call+`elem` frequency-optimal function reordering, full `SAFE_HEAP`, `fpcast-emu`, SIMD/Atomic `MEMORY64=2` lowering), full-CFG + Wasm EH Asyncify & live JSPI, loop-capable `CtorEval` + Embind `--emit-tsd` reflection, 256-opcode SIMD/EH/memory64 `Wasm2Js`, deferred-chunk `SPLIT_MODULE` |
-| **Pure Lean JS Compiler & Optimizer** | `Js/{Ast,Lexer,Parser,Printer,Manipulation,Eval,Preprocessor,ParseTools,Modules,Jsifier,Optimizer}`, `Html` | ES6+ JS lexer/parser/AST/evaluator executing 40/40 upstream `src/lib/*.js` libraries, `#if`/`#include`/`{{{ ... }}}` macro engine, full `parseTools` + wasm64 `SIZE_TYPE`/`LONG_TYPE`/`POINTER_TYPE`, `makeDynCall`, formal-param-preserving `__proxy`, Pure Lean JS AST optimizer & `--closure 1/2` with externs (~79.7% JS shrinkage), `MODULARIZE=1`/`instance`, HTML & `MINIMAL_RUNTIME=1` emitter |
-| **Compiler, Linker & Sysroot** | `Cache`, `SystemLibs`, `Ports`, `Compile`, `Building`, `Emscript`, `Link`, `Driver/Emcc` | All 39 system libraries (`WASMFS`, `WASM_WORKERS`, `libc-mt`, `mimalloc`, `libfetch`, `libGL`, ASan/UBSan, `libembind`), all **29 official + contrib Emscripten 7.0.3 port recipes**, 1,700+ `native_sigs.py` signatures parsed natively, `EMSCRIPTEN_KEEPALIVE` promotion, 10-phase link pipeline, self-contained CMake platform module, `EMPROFILE=1/2` |
+| **Core, Security & Encodings** | `Version`, `Utils`, `SysIO`, `AbiFingerprint`, `Diagnostics`, `ResponseFile`, `FileLock`, `TempFiles`, `Config`, `Process`, `Encoding/{Leb128,Base64,Vlq,Hash,Lz4}` | LEB128, Base64, Base64-VLQ, SHA-1/256/512, MiniLZ4, `@file` response files, canonical path containment & atomic staging, unified ABI cache fingerprinting (`Cache` & `Ports`), native `IO.FS.Handle.lock`, standalone zero-emsdk `<prefix>/share/emscripten` auto-discovery, POSIX & Windows `.exe`/`.cmd` path resolution |
+| **Settings & CLI** | `Settings`, `FeatureMatrix`, `Cmdline` | All 227 public + 76 internal + 85 legacy settings (`EMSCRIPTEN_VERSION=7.0.3`, `ABORTING_MALLOC=0` under `ALLOW_MEMORY_GROWTH=1`), browser/Node minimum version feature matrix, atomic `FlagArity` GCC/Clang/Emscripten CLI parser |
+| **Pure Lean Wasm Engine & Spec** | `Wasm/{Types,Parser,Encoder,Metadata,Finalize,MetaDce,SizePasses,Optimize,Asyncify,CtorEval,LocalColoring,TailCallOpt,ElasticStack,Split}`, `Wasm/Spec/{Semantics,Validate,Cfg}` | Full Wasm 3.0 binary decoder/encoder (MVP, bulk-memory, SIMD128, legacy & modern `exnref` `try_table` EH, threads, memory64, table64, multi-memory, WasmGC `rec`/`sub`/`struct`/`array`/typed refs, structured `ElemSegment` `0..7`, `tableInitExprs`, custom/name/dylink.0 sections), opt-in certified post-link validator (`-sVALIDATE_WASM=1`) & non-circular CFG verifier, metadata extraction, i64 legalization, `dynCall_*`, `--stack-check`, MetaDCE, full Pure Lean `wasm-opt`, full-CFG + Wasm EH Asyncify & live JSPI, loop-capable `CtorEval` + Embind `--emit-tsd` reflection, deferred-chunk `SPLIT_MODULE`, and browser stack-safety passes (legacy `-sWASM=0`/`wasm2js` is retired fail-closed) |
+| **Pure Lean JS Compiler & Optimizer** | `Js/{Ast,Lexer,Parser,Printer,Manipulation,Eval,Preprocessor,ParseTools,Modules,Jsifier,Optimizer}`, `Js/Spec/Escaping`, `Html` | ES6+ JS lexer/parser/AST/total fail-closed evaluator (`0 partial`, `0 !`) executing 40/40 upstream `src/lib/*.js` libraries (verified differentially against Node 24 via `verify_js_eval_vs_node.py` + opt-in `--js-eval=node`), `#if`/`#include`/`{{{ ... }}}` macro engine, full `parseTools` + wasm64 `SIZE_TYPE`/`LONG_TYPE`/`POINTER_TYPE`, `makeDynCall`, formal-param-preserving `__proxy`, verified Pure Lean JS AST optimizer + JSDCE & drop-in `--closure 1` AST minification (custom `--closure 2` mangler is retired fail-closed), `MODULARIZE=1`/`instance`, HTML & `MINIMAL_RUNTIME=1` emitter |
+| **Compiler, Linker & Sysroot** | `Cache`, `SystemLibs`, `Ports`, `Compile`, `Building`, `Emscript`, `Link`, `Driver/Emcc` | All 39 system libraries (`WASMFS`, `WASM_WORKERS`, `libc-mt`, `mimalloc`, `libfetch`, `libGL`, ASan/UBSan, `libembind`), all **29 official + contrib Emscripten 7.0.3 port recipes**, 1,700+ `native_sigs.py` signatures parsed natively, `EMSCRIPTEN_KEEPALIVE` promotion, typestate-checked 10-phase link pipeline, self-contained CMake platform module, `EMPROFILE=1/2` |
 | **23 Companion CLI Tools** | `Tools/{Binutils,BuildWrappers,Embuilder,FilePackager,WasmSourceMap,EmSymbolizer,WebIdlBinder,Emrun,Profiler}`, `Main` | All 23 Emscripten CLI tools including `Std.Http.Server`-based `emrun` and real LLVM-probe `gen_struct_info` |
-| **Formal Proofs** | `Proofs`, `Proofs/{Encodings,WasmBinary,WasmPasses,LocalColoring,TailCallOpt,ElasticStack,Tier1Generic,ConfigAndPorts,JsAndCompiler,IssueFixes}` | **186 kernel-checked public theorems** across 11 modules (zero `sorry`, zero warnings, standard axioms only — see [`docs/FORMAL_VERIFICATION.md`](docs/FORMAL_VERIFICATION.md), [`docs/STACK_OPTIMIZATION.md`](docs/STACK_OPTIMIZATION.md), & [`docs/UPSTREAM_FINDINGS.md`](docs/UPSTREAM_FINDINGS.md)): binary codecs & 44-opcode Wasm parser↔encoder round-trips, Wasm optimization & finalization passes, word-level `LocalColoring` soundness, `TailCallOpt` shadow-SP verification, `ElasticStack` structural/`mem0`-isolation/grow-plan/fail-closed `maxTargets` & glob-drift guards, `Tier1Generic` flags & stateful `-Wl,`/`-Xlinker` routing, `FeatureMatrix`/29-port DAG acyclicity, collision-free `shortIdent`/POSIX response escaping, and regression specs for Issues #1–#7 |
+| **Formal Proofs & Audit** | `Proofs`, `Proofs/{Encodings,WasmBinary,WasmPasses,LocalColoring,TailCallOpt,ElasticStack,Tier1Generic,ConfigAndPorts,JsAndCompiler,IssueFixes,Security,WasmSpec,DriverAndAbi,WasmPassValidators,JsCoreAndTools,EndToEnd}`, `ProofAudit` | **246 kernel-checked top-level public theorems** across 17 modules (zero `sorry`, zero warnings, zero user `@[implemented_by]`/`@[extern]`/`unsafe`, standard axioms only — see [`docs/FORMAL_VERIFICATION.md`](docs/FORMAL_VERIFICATION.md), [`docs/TRACK_B_PLUS_ROADMAP.md`](docs/TRACK_B_PLUS_ROADMAP.md), [`docs/STACK_OPTIMIZATION.md`](docs/STACK_OPTIMIZATION.md), & [`docs/UPSTREAM_FINDINGS.md`](docs/UPSTREAM_FINDINGS.md)) |
 
 ---
 
@@ -230,27 +230,30 @@ For browser stack-budget and surgical Elastic Linear Stack benchmarks on this wo
 
 ## Verification
 
-### 1. Formal Proofs (186 / 186 theorems, zero `sorry`, zero warnings, standard axioms only)
+### 1. Formal Proofs, Axiom Audit & Hygiene Ratchet (246 theorems, `0 partial`, zero `sorry`)
 
 ```bash
-lake build
+lake build                                        # Builds binary + checks all 246 theorems + compile-time ProofAudit
+python3 scripts/check_proof_hygiene.py            # Enforces 0 partial defs, panic ratchet, & docstring hygiene
+bash scripts/verify_proof_axioms.sh --adversarial # Fresh kernel axiom + @[implemented_by] audit + adversarial self-tests
 ```
 
-All 11 proof modules are imported directly by [`LeanEmscripten.lean`](LeanEmscripten.lean), so every `lake build` kernel-checks all 186 public theorems automatically. See [`docs/FORMAL_VERIFICATION.md`](docs/FORMAL_VERIFICATION.md) for the complete theorem catalog, `#print axioms` audit command, and architectural pushback on proofs vs tests, and [`docs/UPSTREAM_FINDINGS.md`](docs/UPSTREAM_FINDINGS.md) for the 7 upstream Emscripten 7.0.3 bugs uncovered during formalization.
+All 17 proof modules are imported directly by [`LeanEmscripten.lean`](LeanEmscripten.lean) and audited by [`ProofAudit`](ProofAudit.lean), so every `lake build` kernel-checks all 246 public theorems automatically. See [`docs/FORMAL_VERIFICATION.md`](docs/FORMAL_VERIFICATION.md) for the complete theorem catalog and architectural pushback on proofs vs tests, and [`docs/UPSTREAM_FINDINGS.md`](docs/UPSTREAM_FINDINGS.md) for the 7 upstream Emscripten 7.0.3 bugs uncovered during formalization.
 
-### 2. Unit Test Suite (588 / 588 passed, 0 failed)
+### 2. Unit Test Suite & Differential JS-Eval Oracle
 
 ```bash
-lake build lean-emscripten-test && lake exe lean-emscripten-test
+lake build lean-emscripten-test && lake exe lean-emscripten-test  # 710+ unit & regression checks
+python3 scripts/verify_js_eval_vs_node.py                         # 19 checks: 17 live --js-eval=lean vs Node 24 modes + fail-closed checks
 ```
 
-### 3. Exhaustive E2E & Strict LLVM-Only Isolation Suite (235 / 235 passed, 0 failed)
+### 3. Exhaustive E2E & Strict LLVM-Only Isolation Suite (228 / 228 passed, 0 failed)
 
 ```bash
 bash scripts/verify_e2e.sh
 ```
 
-Verifies all 11 areas end-to-end: differential C/C++ stdout parity across `-O0..-Oz`, static archives, C++ exceptions & `setjmp`/`longjmp`, JS interop, output formats (`.mjs`, `MODULARIZE`, `.html`, `MINIMAL_RUNTIME`, `STANDALONE_WASM`, `SINGLE_FILE`), memory/ABI modes (`MEMORY64=1/2`, `WASM_BIGINT=0`, `EVAL_CTORS`, `SAFE_HEAP`), `file_packager` (`--lz4`), dynamic linking (`MAIN_MODULE`+`SIDE_MODULE`), `ASYNCIFY`/`JSPI`, `Wasm2Js` (with SIMD128/EH/memory64), live `pthreads` & `WASM_WORKERS`, Embind + `--emit-tsd`, SIMD, ASan/UBSan, all 23 companion CLI tools, **32 / 32 strict `env -i` LLVM-only isolation checks**, all 29 port recipes, `--closure 1/2`, and standalone zero-`emsdk` distribution bundling.
+Verifies all 12 areas end-to-end: differential C/C++ stdout parity across `-O0..-Oz`, static archives, C++ exceptions & `setjmp`/`longjmp`, JS interop, output formats (`.mjs`, `MODULARIZE`, `.html`, `MINIMAL_RUNTIME`, `STANDALONE_WASM`, `SINGLE_FILE`), memory/ABI modes (`MEMORY64=1/2`, `WASM_BIGINT=0`, `EVAL_CTORS`, `SAFE_HEAP`), `file_packager` (`--lz4`), dynamic linking (`MAIN_MODULE`+`SIDE_MODULE`), `ASYNCIFY`/`JSPI`, fail-closed checks on retired `-sWASM=0` and `--closure 2`, drop-in `--closure 1` verified AST minification + JSDCE, live `pthreads` & `WASM_WORKERS`, Embind + `--emit-tsd`, SIMD, ASan/UBSan, all 23 companion CLI tools, **strict `env -i` LLVM-only isolation checks**, all 29 port recipes, standalone zero-`emsdk` distribution bundling, and Issues #1–#7 regressions (including headless Chromium).
 
 ### 4. Elastic Linear Stack, Local Coloring, Tail-Call & Generic Tier-1 E2E Suites (46 / 46 passed)
 

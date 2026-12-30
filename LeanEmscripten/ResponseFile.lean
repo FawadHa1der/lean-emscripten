@@ -15,35 +15,43 @@ def readResponseFile (filename : String) : IO (Array String) := do
   | .error err => throw (IO.userError s!"failed to parse response file '{filename}': {err}")
 
 /--
-Recursively expand `@file` and `-Wl,@file` response file arguments
+Fuel-bounded recursive helper expanding `@file` and `-Wl,@file` response file arguments
 (mirrors `tools/response_file.py:substitute_response_files`).
 Only expands `@path` if `path` exists as a regular file, matching clang/emcc behavior.
+Fails closed when `fuel` reaches `0` (guarding against cyclic response files).
 -/
-partial def substituteResponseFiles (args : Array String) (depth : Nat := 0) : IO (Array String) := do
+def substituteResponseFilesFuel : Nat → Array String → IO (Array String)
+  | 0, _ => throw (IO.userError "response file recursion limit exceeded")
+  | fuel + 1, args => do
+    let mut out : Array String := Array.mkEmpty args.size
+    for arg in args do
+      if arg.startsWith "@" && arg.length > 1 then
+        let path := strDrop arg 1
+        if ← isRegularFile path then
+          let nested ← readResponseFile path
+          let expanded ← substituteResponseFilesFuel fuel nested
+          out := out ++ expanded
+        else
+          out := out.push arg
+      else if arg.startsWith "-Wl,@" && arg.length > 5 then
+        let path := strDrop arg 5
+        if ← isRegularFile path then
+          let nested ← readResponseFile path
+          let expanded ← substituteResponseFilesFuel fuel nested
+          for tok in expanded do
+            out := out.push ("-Wl," ++ tok)
+        else
+          out := out.push arg
+      else
+        out := out.push arg
+    return out
+
+/-- Recursively expand `@file` and `-Wl,@file` response file arguments (depth cap = 64). -/
+def substituteResponseFiles (args : Array String) (depth : Nat := 0) : IO (Array String) :=
   if depth > 64 then
     throw (IO.userError "response file recursion limit exceeded")
-  let mut out : Array String := Array.mkEmpty args.size
-  for arg in args do
-    if arg.startsWith "@" && arg.length > 1 then
-      let path := strDrop arg 1
-      if ← isRegularFile path then
-        let nested ← readResponseFile path
-        let expanded ← substituteResponseFiles nested (depth + 1)
-        out := out ++ expanded
-      else
-        out := out.push arg
-    else if arg.startsWith "-Wl,@" && arg.length > 5 then
-      let path := strDrop arg 5
-      if ← isRegularFile path then
-        let nested ← readResponseFile path
-        let expanded ← substituteResponseFiles nested (depth + 1)
-        for tok in expanded do
-          out := out.push ("-Wl," ++ tok)
-      else
-        out := out.push arg
-    else
-      out := out.push arg
-  return out
+  else
+    substituteResponseFilesFuel (65 - depth) args
 
 /-- Single-pass char escaper for double-quoted POSIX response-file tokens (`\` → `\\`, `"` → `\"`). -/
 def escapeResponseChars : List Char → List Char
@@ -66,21 +74,8 @@ def writeResponseFile (path : System.FilePath) (args : Array String) : IO Unit :
   let content := "\n".intercalate (args.toList.map escapeResponseArg) ++ "\n"
   IO.FS.writeFile path content
 
-/-- Expand any `@response_file` arguments in `args` (with recursion depth guard). -/
-partial def expandResponseFiles (args : Array String) (depth : Nat := 8) : IO (Array String) := do
-  if depth == 0 then return args
-  let mut out : Array String := Array.mkEmpty args.size
-  for a in args do
-    if a.startsWith "@" && a.length > 1 then
-      let rspPath := strDrop a 1
-      if ← isRegularFile rspPath then
-        let sub ← readResponseFile rspPath
-        let expanded ← expandResponseFiles sub (depth - 1)
-        out := out ++ expanded
-      else
-        out := out.push a
-    else
-      out := out.push a
-  return out
+/-- Expand any `@response_file` and `-Wl,@response_file` arguments in `args` (with fail-closed recursion depth cap). -/
+def expandResponseFiles (args : Array String) (maxDepth : Nat := 32) : IO (Array String) :=
+  substituteResponseFilesFuel (maxDepth + 1) args
 
 end LeanEmscripten

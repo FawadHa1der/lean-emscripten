@@ -2,6 +2,7 @@ import Std.Data.HashMap
 import Std.Data.HashSet
 import LeanEmscripten.Wasm.Types
 import LeanEmscripten.Wasm.SizePasses
+import LeanEmscripten.Wasm.Spec.Cfg
 
 namespace LeanEmscripten.Wasm
 
@@ -155,14 +156,15 @@ private structure CfgBlockInfo where
   deriving Inhabited
 
 /--
-Build a sound intra-procedural CFG successor table for a structured WebAssembly function body.
-Returns `some succs` where `succs.size == instrs.size` and each entry lists successor
-instruction indices (`0 .. instrs.size`, where `instrs.size` is function exit).
-Returns `none` if the instruction stream has malformed nesting.
+Build a sound intra-procedural CFG successor table AND certified `Spec.CfgBlockEntry` witness
+stack at every PC for a structured WebAssembly function body.
+Returns `some (succs, blocksAt)` where `succs.size == blocksAt.size == instrs.size` and
+`Spec.verifyWasmCfg instrs succs blocksAt` certifies every control-flow edge (`LC-8`).
 -/
-def buildWasmCfg (instrs : Array Instr) : Option (Array (Array Nat)) := Id.run do
+def buildWasmCfgWithWitness (instrs : Array Instr)
+    : Option (Array (Array Nat) × Array (List Spec.CfgBlockEntry)) := Id.run do
   let n := instrs.size
-  if n == 0 then return some #[]
+  if n == 0 then return some (#[], #[])
 
   -- Pass 1: Match every opener (`block`/`loop`/`if`/`tryLegacy`/`tryTable`) with its
   -- `else`, `catch`/`catch_all`, and `end`/`delegate` positions.
@@ -209,16 +211,17 @@ def buildWasmCfg (instrs : Array Instr) : Option (Array (Array Nat)) := Id.run d
 
   if !openStack.isEmpty then return none
 
-  -- Pass 2: Compute exact CFG successors for every instruction index `0 .. n - 1`.
+  -- Pass 2: Compute exact CFG successors and certified block-stack witness for every PC `0 .. n - 1`.
   let exitNode := n
   let mut succs : Array (Array Nat) := Array.replicate n #[]
+  let mut blocksAt : Array (List Spec.CfgBlockEntry) := Array.replicate n []
   let mut frames : Array CfgBlockInfo := #[{ kind := 0, openIdx := 0, endIdx := funcEnd }]
 
   let labelTarget (fs : Array CfgBlockInfo) (depth : Nat) : Option Nat :=
     if depth >= fs.size then none
     else
       let f := fs[fs.size - 1 - depth]!
-      if f.kind == 2 then some f.openIdx -- loop header!
+      if f.kind == 2 then some (f.openIdx + 1) -- loop body entry (`CfgBlockEntry.branchTarget`)!
       else if f.kind == 0 then some exitNode -- func exit!
       else some f.endIdx
 
@@ -248,10 +251,33 @@ def buildWasmCfg (instrs : Array Instr) : Option (Array (Array Nat)) := Id.run d
           out := out.push tgt
     return out
 
+  let toSpecStack (fs : Array CfgBlockInfo) (exnEdges : Array Nat) : List Spec.CfgBlockEntry := Id.run do
+    let mut out : List Spec.CfgBlockEntry := []
+    for k in [:fs.size] do
+      let f := fs[k]!
+      let ck : Spec.CtrlKind := match f.kind with
+        | 0 => .func
+        | 1 => .block
+        | 2 => .loop
+        | 3 => .«if»
+        | 4 => .tryLegacy
+        | _ => .tryTable
+      let entry : Spec.CfgBlockEntry := {
+        kind := ck
+        startPc := f.openIdx
+        elsePc := f.elseIdx?
+        endPc := if f.kind == 0 then exitNode else f.endIdx
+        catches := if k + 1 == fs.size then exnEdges else #[]
+      }
+      out := entry :: out
+    return out
+
   for i in [:n] do
     let ins := instrs[i]!
     let next := if i + 1 < n then i + 1 else exitNode
-    let exnEdges := if instrMayThrow ins then activeCatchHandlers frames else #[]
+    let allCatches := activeCatchHandlers frames
+    let exnEdges := if instrMayThrow ins then allCatches else #[]
+    blocksAt := blocksAt.set! i (toSpecStack frames allCatches)
 
     match ins with
     | .block _ =>
@@ -266,6 +292,7 @@ def buildWasmCfg (instrs : Array Instr) : Option (Array (Array Nat)) := Id.run d
       let e := endOf.getD i (n - 1)
       let el? := elseOf.get? i
       frames := frames.push { kind := 3, openIdx := i, elseIdx? := el?, endIdx := e }
+      blocksAt := blocksAt.set! i (toSpecStack frames allCatches)
       let falseTarget := match el? with
         | some elIdx => if elIdx + 1 < n then elIdx + 1 else exitNode
         | none => e
@@ -325,7 +352,16 @@ def buildWasmCfg (instrs : Array Instr) : Option (Array (Array Nat)) := Id.run d
     | _ =>
       succs := succs.set! i (#[next] ++ exnEdges)
 
-  return some succs
+  return some (succs, blocksAt)
+
+/--
+Build a sound intra-procedural CFG successor table for a structured WebAssembly function body.
+Returns `some succs` where `succs.size == instrs.size` and each entry lists successor
+instruction indices (`0 .. instrs.size`, where `instrs.size` is function exit).
+Returns `none` if the instruction stream has malformed nesting.
+-/
+def buildWasmCfg (instrs : Array Instr) : Option (Array (Array Nat)) :=
+  (buildWasmCfgWithWitness instrs).map (·.1)
 
 /-- Compute backward liveness `(liveIn, liveOut)` arrays on a CFG. Returns `none` if iteration cap hit. -/
 def computeBackwardLiveness (instrs : Array Instr) (succs : Array (Array Nat))
@@ -472,7 +508,8 @@ def colorFunctionLocals (ft : FuncType) (body : FuncBody) (minLocalsToColor : Na
   if body.instrs.isEmpty then return body
 
   let nLocals := nParams + oldNonParams.size
-  let some succs := buildWasmCfg body.instrs | return body
+  let some (succs, blocksAt) := buildWasmCfgWithWitness body.instrs | return body
+  if !Spec.verifyWasmCfg body.instrs succs blocksAt then return body
   let some (liveIn, liveOut) := computeBackwardLiveness body.instrs succs nLocals | return body
 
   -- Build adjacency bitsets for interference graph using in-place `Array.modify` (zero COW copies!)

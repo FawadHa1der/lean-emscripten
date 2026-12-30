@@ -167,9 +167,18 @@ def extractDwarfMappings (cfg : Config) (wasmPath : System.FilePath)
       let dIdx := (strTrim (strDrop line 10)).toNat?.getD 0
       let baseName := fileNames.getD curFileIdx ""
       if !baseName.isEmpty && !baseName.startsWith "/" then
-        if let some dir := includeDirs.get? dIdx then
-          if !dir.isEmpty then
-            fileNames := fileNames.insert curFileIdx (dir ++ "/" ++ baseName)
+        if let some dir0 := includeDirs.get? dIdx then
+          let dir := if dir0.endsWith "/" && dir0 != "/" then strDropEnd dir0 1 else dir0
+          let fullDir :=
+            if !dir.isEmpty && !dir.startsWith "/" && dIdx != 0 then
+              match includeDirs.get? 0 with
+              | some compDir0 =>
+                let compDir := if compDir0.endsWith "/" && compDir0 != "/" then strDropEnd compDir0 1 else compDir0
+                if compDir.isEmpty then dir else if dir == "." then compDir else compDir ++ "/" ++ dir
+              | none => dir
+            else dir
+          if !fullDir.isEmpty && fullDir != "." then
+            fileNames := fileNames.insert curFileIdx (if fullDir == "/" then "/" ++ baseName else fullDir ++ "/" ++ baseName)
     else if line.startsWith "Address" && strContainsSubstr line "Line" && strContainsSubstr line "Column" then
       inRows := true
     else if inRows && line.startsWith "0x" then

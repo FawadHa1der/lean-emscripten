@@ -172,7 +172,7 @@ private def instrStackSig (_m : WasmModule) (localTypes : Array ValType) (global
     | 18 => some (#[.i64], #[.v128])
     | 19 => some (#[.f32], #[.v128])
     | 20 => some (#[.f64], #[.v128])
-    | 82 | 261 | 262 | 263 | 264 | 265 | 266 | 267 | 268 | 273 =>
+    | 82 | 261 | 262 | 263 | 264 | 265 | 266 | 267 | 268 | 275 =>
       some (#[.v128, .v128, .v128], #[.v128])
     | 83 | 99 | 100 | 131 | 132 | 163 | 164 | 195 | 196 =>
       some (#[.v128], #[.i32])
@@ -402,7 +402,7 @@ def flattenToASStmt (m : WasmModule) (ft : FuncType) (body : FuncBody)
 
   for idx in [:body.instrs.size] do
     let ins := body.instrs[idx]!
-    if frames.isEmpty then return none
+    if frames.isEmpty || frames.size > 4096 then return none
     let top := frames.back!
 
     -- Skip dead polymorphic instructions after unreachable/br/return/br_table/throw/rethrow
@@ -790,7 +790,13 @@ def flattenToASStmt (m : WasmModule) (ft : FuncType) (body : FuncBody)
             if finished.inElse then
               .ifElse finished.fid finished.condLocal finished.thenStmts finished.curStmts
             else
-              .ifElse finished.fid finished.condLocal finished.curStmts #[]
+              -- Fix #38(b): parametrized `if (param ...) (result ...)` without `else` passes params through unchanged!
+              let implicitElse : Array ASStmt :=
+                if finished.paramLocals.isEmpty || finished.resultLocals.isEmpty then #[]
+                else
+                  let cp := emitCopyLocals finished.paramLocals finished.resultLocals
+                  if cp.isEmpty then #[] else #[.atomic cp]
+              .ifElse finished.fid finished.condLocal finished.curStmts implicitElse
         frames := pushStmt frames stmt
         opStack := finished.entryStack
         if !finished.resultLocals.isEmpty then
@@ -882,6 +888,10 @@ def flattenToASStmt (m : WasmModule) (ft : FuncType) (body : FuncBody)
 
     | .call callee | .returnCall callee =>
       let isTail := match ins with | .returnCall _ => true | _ => false
+      let inActiveTry := frames.any fun f => (f.kind == 4 && !f.inCatch) || f.kind == 5
+      -- Fix #38(c): converting `return_call` to `call; br 0` inside an active `try`/`try_table` would catch
+      -- exceptions thrown by the tail callee (violating Wasm tail-call frame-pop semantics) -> fail closed!
+      if isTail && inActiveTry && asyncFuncs.contains callee then return none
       let some cft := m.getFunctionType? callee | return none
       if opStack.size < cft.params.size then return none
       let pStart := opStack.size - cft.params.size
@@ -922,6 +932,9 @@ def flattenToASStmt (m : WasmModule) (ft : FuncType) (body : FuncBody)
 
     | .callIndirect tidx tblIdx | .returnCallIndirect tidx tblIdx =>
       let isTail := match ins with | .returnCallIndirect _ _ => true | _ => false
+      let inActiveTry := frames.any fun f => (f.kind == 4 && !f.inCatch) || f.kind == 5
+      -- Fix #38(c): never demote `return_call_indirect` to `call_indirect` inside an active `try`/`try_table`
+      if isTail && inActiveTry && !ignoreIndirect then return none
       let some cft := m.types[tidx]? | return none
       let totalPop := cft.params.size + 1
       if opStack.size < totalPop then return none
@@ -984,71 +997,138 @@ def flattenToASStmt (m : WasmModule) (ft : FuncType) (body : FuncBody)
 
   return none
 
-/-- Collect all async `callId`s inside a single statement. -/
-partial def stmtCallIds : ASStmt → Array Nat
-  | .atomic _ | .tailCall _ _ => #[]
-  | .asyncCall cid _ _ => #[cid]
-  | .block _ body => body.foldl (init := #[]) fun acc s => acc ++ stmtCallIds s
-  | .loop _ body => body.foldl (init := #[]) fun acc s => acc ++ stmtCallIds s
-  | .ifElse _ _ t e =>
-    let ts := t.foldl (init := #[]) fun acc s => acc ++ stmtCallIds s
-    e.foldl (init := ts) fun acc s => acc ++ stmtCallIds s
-  | .tryLegacy _ _ body catches _ =>
-    let bs := body.foldl (init := #[]) fun acc s => acc ++ stmtCallIds s
-    catches.foldl (init := bs) fun acc (_, _, cBody) =>
-      cBody.foldl (init := acc) fun a s => a ++ stmtCallIds s
-  | .tryTable _ _ body => body.foldl (init := #[]) fun acc s => acc ++ stmtCallIds s
-  | .throwStmt _ _ | .throwRef _ | .rethrow _ => #[]
-  | .br _ | .brIf _ _ | .brTable _ _ _ | .unreachable => #[]
+/-- Compute per-position within-type indices for a result type array (fixes multi-value scratch overwrite, `#40`). -/
+def computeAsyncTypePositionIndices (ts : Array ValType) : Array Nat :=
+  ts.mapIdx fun i vt =>
+    (List.range i).countP fun j => ts[j]? == some vt
+
+/-- Collect all async `callId`s inside a single statement (total via structural `fuel`). -/
+def stmtCallIdsFuel : Nat → ASStmt → Array Nat
+  | 0, _ => #[]
+  | fuel + 1, s =>
+    match s with
+    | .atomic _ | .tailCall _ _ => #[]
+    | .asyncCall cid _ _ => #[cid]
+    | .block _ body => body.foldl (init := #[]) fun acc st => acc ++ stmtCallIdsFuel fuel st
+    | .loop _ body => body.foldl (init := #[]) fun acc st => acc ++ stmtCallIdsFuel fuel st
+    | .ifElse _ _ t e =>
+      let ts := t.foldl (init := #[]) fun acc st => acc ++ stmtCallIdsFuel fuel st
+      e.foldl (init := ts) fun acc st => acc ++ stmtCallIdsFuel fuel st
+    | .tryLegacy _ _ body catches _ =>
+      let bs := body.foldl (init := #[]) fun acc st => acc ++ stmtCallIdsFuel fuel st
+      catches.foldl (init := bs) fun acc (_, _, cBody) =>
+        cBody.foldl (init := acc) fun a st => a ++ stmtCallIdsFuel fuel st
+    | .tryTable _ _ body => body.foldl (init := #[]) fun acc st => acc ++ stmtCallIdsFuel fuel st
+    | .throwStmt _ _ | .throwRef _ | .rethrow _ => #[]
+    | .br _ | .brIf _ _ | .brTable _ _ _ | .unreachable => #[]
+
+def stmtCallIds (s : ASStmt) : Array Nat :=
+  stmtCallIdsFuel 16384 s
 
 def stmtsCallIds (ss : Array ASStmt) : Array Nat :=
   ss.foldl (init := #[]) fun acc s => acc ++ stmtCallIds s
 
-/-- Collect multi-value result signatures needed for `try_table` trampoline blocks. -/
-partial def collectMultiResultSigs (s : ASStmt) (acc : Array (Array ValType)) : Array (Array ValType) :=
-  match s with
-  | .block _ body | .loop _ body =>
-    body.foldl (init := acc) fun a st => collectMultiResultSigs st a
-  | .ifElse _ _ t e =>
-    let a1 := t.foldl (init := acc) fun a st => collectMultiResultSigs st a
-    e.foldl (init := a1) fun a st => collectMultiResultSigs st a
-  | .tryLegacy _ _ body catches _ =>
-    let a1 := body.foldl (init := acc) fun a st => collectMultiResultSigs st a
-    catches.foldl (init := a1) fun a (_, _, cb) =>
-      cb.foldl (init := a) fun a2 st => collectMultiResultSigs st a2
-  | .tryTable _ catches body =>
-    let a1 := catches.foldl (init := acc) fun a c =>
-      if c.targetLocals.size >= 2 then a.push (c.targetLocals.map (·.2)) else a
-    body.foldl (init := a1) fun a st => collectMultiResultSigs st a
-  | _ => acc
-
-/-- Check whether any statement in `ss` contains a `rethrow` targeting `fid`. -/
-partial def stmtsHasRethrow (fid : Nat) (ss : Array ASStmt) : Bool :=
-  ss.any fun s =>
+/-- Collect multi-value result signatures needed for `try_table` trampoline blocks (total via `fuel`). -/
+def collectMultiResultSigsFuel : Nat → ASStmt → Array (Array ValType) → Array (Array ValType)
+  | 0, _, acc => acc
+  | fuel + 1, s, acc =>
     match s with
-    | .rethrow tfid => tfid == fid
-    | .block _ b | .loop _ b | .tryTable _ _ b => stmtsHasRethrow fid b
-    | .ifElse _ _ t e => stmtsHasRethrow fid t || stmtsHasRethrow fid e
-    | .tryLegacy _ _ b cs _ =>
-      stmtsHasRethrow fid b || cs.any (fun (_, _, cb) => stmtsHasRethrow fid cb)
-    | _ => false
+    | .block _ body | .loop _ body =>
+      body.foldl (init := acc) fun a st => collectMultiResultSigsFuel fuel st a
+    | .ifElse _ _ t e =>
+      let a1 := t.foldl (init := acc) fun a st => collectMultiResultSigsFuel fuel st a
+      e.foldl (init := a1) fun a st => collectMultiResultSigsFuel fuel st a
+    | .tryLegacy _ _ body catches _ =>
+      let a1 := body.foldl (init := acc) fun a st => collectMultiResultSigsFuel fuel st a
+      catches.foldl (init := a1) fun a (_, _, cb) =>
+        cb.foldl (init := a) fun a2 st => collectMultiResultSigsFuel fuel st a2
+    | .tryTable _ catches body =>
+      let a1 := catches.foldl (init := acc) fun a c =>
+        if c.targetLocals.size >= 2 then a.push (c.targetLocals.map (·.2)) else a
+      body.foldl (init := a1) fun a st => collectMultiResultSigsFuel fuel st a
+    | _ => acc
 
-/-- Rewrite `.rethrow fid` inside a hoisted typed `catch $tag` arm into `.throwStmt tag cLocs`. -/
-partial def rewriteRethrow (fid tagIdx : Nat) (cLocs : Array (Nat × ValType))
+def collectMultiResultSigs (s : ASStmt) (acc : Array (Array ValType)) : Array (Array ValType) :=
+  collectMultiResultSigsFuel 16384 s acc
+
+/-- Check whether any statement in `ss` contains a `rethrow` targeting `fid` (total via `fuel`). -/
+def stmtsHasRethrowFuel (fid : Nat) : Nat → Array ASStmt → Bool
+  | 0, _ => false
+  | fuel + 1, ss =>
+    ss.any fun s =>
+      match s with
+      | .rethrow tfid => tfid == fid
+      | .block _ b | .loop _ b | .tryTable _ _ b => stmtsHasRethrowFuel fid fuel b
+      | .ifElse _ _ t e => stmtsHasRethrowFuel fid fuel t || stmtsHasRethrowFuel fid fuel e
+      | .tryLegacy _ _ b cs _ =>
+        stmtsHasRethrowFuel fid fuel b || cs.any (fun (_, _, cb) => stmtsHasRethrowFuel fid fuel cb)
+      | _ => false
+
+def stmtsHasRethrow (fid : Nat) (ss : Array ASStmt) : Bool :=
+  stmtsHasRethrowFuel fid 16384 ss
+
+/-- Check whether any nested `tryLegacy ... (some dFid)` inside `ss` delegates directly to `fid` (`#38a`, total via `fuel`). -/
+def stmtsHasDelegateToFuel (fid : Nat) : Nat → Array ASStmt → Bool
+  | 0, _ => false
+  | fuel + 1, ss =>
+    ss.any fun s =>
+      match s with
+      | .tryLegacy _ _ b cs dOpt =>
+        dOpt == some fid || stmtsHasDelegateToFuel fid fuel b ||
+        cs.any (fun (_, _, cb) => stmtsHasDelegateToFuel fid fuel cb)
+      | .block _ b | .loop _ b | .tryTable _ _ b => stmtsHasDelegateToFuel fid fuel b
+      | .ifElse _ _ t e => stmtsHasDelegateToFuel fid fuel t || stmtsHasDelegateToFuel fid fuel e
+      | _ => false
+
+def stmtsHasDelegateTo (fid : Nat) (ss : Array ASStmt) : Bool :=
+  stmtsHasDelegateToFuel fid 16384 ss
+
+/-- Scan an `ASStmt` array to find max simultaneous call return counts per `ValType` (`#40`, total via `fuel`). -/
+def collectAsyncMaxRetCountsFuel : Nat → Array ASStmt → Std.HashMap ValType Nat → Std.HashMap ValType Nat
+  | 0, _, acc => acc
+  | fuel + 1, stmts, acc => Id.run do
+    let mut m := acc
+    for st in stmts do
+      match st with
+      | .asyncCall _ _ retLocs =>
+        let mut localCounts : Std.HashMap ValType Nat := {}
+        for (_, vt) in retLocs do
+          localCounts := localCounts.insert vt (localCounts.getD vt 0 + 1)
+        for (vt, c) in localCounts.toList do
+          if c > m.getD vt 0 then m := m.insert vt c
+      | .block _ b | .loop _ b | .tryTable _ _ b =>
+        m := collectAsyncMaxRetCountsFuel fuel b m
+      | .ifElse _ _ tb eb =>
+        m := collectAsyncMaxRetCountsFuel fuel tb m
+        m := collectAsyncMaxRetCountsFuel fuel eb m
+      | .tryLegacy _ _ b cs _ =>
+        m := collectAsyncMaxRetCountsFuel fuel b m
+        for (_, _, cb) in cs do
+          m := collectAsyncMaxRetCountsFuel fuel cb m
+      | _ => pure ()
+    return m
+
+/-- Rewrite `.rethrow fid` inside a hoisted typed `catch $tag` arm into `.throwStmt tag cLocs` (total via `fuel`). -/
+def rewriteRethrowFuel (fid tagIdx : Nat) (cLocs : Array (Nat × ValType)) : Nat → Array ASStmt → Array ASStmt
+  | 0, ss => ss
+  | fuel + 1, ss =>
+    ss.map fun s =>
+      match s with
+      | .rethrow tfid => if tfid == fid then .throwStmt tagIdx cLocs else s
+      | .block f b => .block f (rewriteRethrowFuel fid tagIdx cLocs fuel b)
+      | .loop f b => .loop f (rewriteRethrowFuel fid tagIdx cLocs fuel b)
+      | .ifElse f c t e =>
+        .ifElse f c (rewriteRethrowFuel fid tagIdx cLocs fuel t) (rewriteRethrowFuel fid tagIdx cLocs fuel e)
+      | .tryTable f cs b => .tryTable f cs (rewriteRethrowFuel fid tagIdx cLocs fuel b)
+      | .tryLegacy f cal b cs d =>
+        let b' := rewriteRethrowFuel fid tagIdx cLocs fuel b
+        let cs' := cs.map fun (tOpt, ls, cb) => (tOpt, ls, rewriteRethrowFuel fid tagIdx cLocs fuel cb)
+        .tryLegacy f cal b' cs' d
+      | _ => s
+
+def rewriteRethrow (fid tagIdx : Nat) (cLocs : Array (Nat × ValType))
     (ss : Array ASStmt) : Array ASStmt :=
-  ss.map fun s =>
-    match s with
-    | .rethrow tfid => if tfid == fid then .throwStmt tagIdx cLocs else s
-    | .block f b => .block f (rewriteRethrow fid tagIdx cLocs b)
-    | .loop f b => .loop f (rewriteRethrow fid tagIdx cLocs b)
-    | .ifElse f c t e =>
-      .ifElse f c (rewriteRethrow fid tagIdx cLocs t) (rewriteRethrow fid tagIdx cLocs e)
-    | .tryTable f cs b => .tryTable f cs (rewriteRethrow fid tagIdx cLocs b)
-    | .tryLegacy f cal b cs d =>
-      let b' := rewriteRethrow fid tagIdx cLocs b
-      let cs' := cs.map fun (tOpt, ls, cb) => (tOpt, ls, rewriteRethrow fid tagIdx cLocs cb)
-      .tryLegacy f cal b' cs' d
-    | _ => s
+  rewriteRethrowFuel fid tagIdx cLocs 16384 ss
 
 /-- Resolve an explicit `targetFid` to its current Wasm de Bruijn label depth. -/
 def resolveFrameDepth (emittedFrames : Array (Option Nat)) (targetFid : Nat) : Nat := Id.run do
@@ -1147,257 +1227,271 @@ def emitTryTableCore (blockTypeFor : Array ValType → BlockType)
     out := out.push (.simple 0x0b) -- end $done
     return out
 
-/-- Emit a purely synchronous subtree directly without Asyncify guards (already inside `if (state == 0)`). -/
-partial def emitSyncStmt (blockTypeFor : Array ValType → BlockType)
+/-- Emit a purely synchronous subtree directly without Asyncify guards (already inside `if (state == 0)`, total via `fuel`). -/
+def emitSyncStmtFuel (blockTypeFor : Array ValType → BlockType)
+    (emitTailCall : Array Instr → Instr → Array Instr := fun args c => args.push c)
+    : Nat → Array (Option Nat) → ASStmt → Array Instr
+  | 0, _, _ => #[]
+  | fuel + 1, emittedFrames, s =>
+    match s with
+    | .atomic ins => ins
+    | .tailCall argsIns callIns => emitTailCall argsIns callIns
+    | .asyncCall _ callIns retLocs =>
+      let sets := (List.range retLocs.size).reverse.toArray.map fun ri => Instr.localSet retLocs[ri]!.1
+      callIns ++ sets
+    | .block fid body =>
+      let ef' := emittedFrames.push (some fid)
+      let inner := body.foldl (init := #[]) fun acc st => acc ++ emitSyncStmtFuel blockTypeFor emitTailCall fuel ef' st
+      #[.block .empty] ++ inner ++ #[.simple 0x0b]
+    | .loop fid body =>
+      let ef' := emittedFrames.push (some fid)
+      let inner := body.foldl (init := #[]) fun acc st => acc ++ emitSyncStmtFuel blockTypeFor emitTailCall fuel ef' st
+      #[.loop .empty] ++ inner ++ #[.simple 0x0b]
+    | .ifElse fid condLoc t e =>
+      let ef' := emittedFrames.push (some fid)
+      let tIns := t.foldl (init := #[]) fun acc st => acc ++ emitSyncStmtFuel blockTypeFor emitTailCall fuel ef' st
+      if e.isEmpty then
+        #[.localGet condLoc, .«if» .empty] ++ tIns ++ #[.simple 0x0b]
+      else
+        let eIns := e.foldl (init := #[]) fun acc st => acc ++ emitSyncStmtFuel blockTypeFor emitTailCall fuel ef' st
+        #[.localGet condLoc, .«if» .empty] ++ tIns ++ #[.simple 0x05] ++ eIns ++ #[.simple 0x0b]
+    | .tryLegacy fid _ body catches delegateFid => Id.run do
+      let efTry := emittedFrames.push (some fid)
+      let bodyIns := body.foldl (init := #[]) fun acc st => acc ++ emitSyncStmtFuel blockTypeFor emitTailCall fuel efTry st
+      match delegateFid with
+      | some dFid =>
+        let dDepth := resolveFrameDepth emittedFrames dFid
+        return #[.tryLegacy .empty] ++ bodyIns ++ #[.delegate dDepth]
+      | none =>
+        let mut out : Array Instr := #[.tryLegacy .empty] ++ bodyIns
+        for (tagOpt, cLocs, cBody) in catches do
+          out := out.push (match tagOpt with | some t => .catchLegacy t | none => .simple 0x19)
+          for ri in (List.range cLocs.size).reverse do
+            out := out.push (.localSet cLocs[ri]!.1)
+          out := out ++ cBody.foldl (init := #[]) fun acc st => acc ++ emitSyncStmtFuel blockTypeFor emitTailCall fuel efTry st
+        return out.push (.simple 0x0b)
+    | .tryTable fid catches body =>
+      emitTryTableCore blockTypeFor emittedFrames fid catches fun efBody =>
+        body.foldl (init := #[]) fun acc st => acc ++ emitSyncStmtFuel blockTypeFor emitTailCall fuel efBody st
+    | .throwStmt tagIdx argLocals =>
+      let args := argLocals.map fun (l, _) => Instr.localGet l
+      args.push (.throw tagIdx)
+    | .throwRef exnLocal => #[.localGet exnLocal, .simple 0x0a]
+    | .rethrow targetFid => #[.rethrow (resolveFrameDepth emittedFrames targetFid)]
+    | .br targetFid => #[.br (resolveFrameDepth emittedFrames targetFid)]
+    | .brIf condLoc targetFid => #[.localGet condLoc, .brIf (resolveFrameDepth emittedFrames targetFid)]
+    | .brTable idxLoc tgts defFid =>
+      let ds := tgts.map (resolveFrameDepth emittedFrames)
+      let dd := resolveFrameDepth emittedFrames defFid
+      #[.localGet idxLoc, .brTable ds dd]
+    | .unreachable => #[.simple 0x00]
+
+def emitSyncStmt (blockTypeFor : Array ValType → BlockType)
     (emittedFrames : Array (Option Nat)) (s : ASStmt)
     (emitTailCall : Array Instr → Instr → Array Instr := fun args c => args.push c) : Array Instr :=
-  match s with
-  | .atomic ins => ins
-  | .tailCall argsIns callIns => emitTailCall argsIns callIns
-  | .asyncCall _ callIns retLocs =>
-    let sets := (List.range retLocs.size).reverse.toArray.map fun ri => Instr.localSet retLocs[ri]!.1
-    callIns ++ sets
-  | .block fid body =>
-    let ef' := emittedFrames.push (some fid)
-    let inner := body.foldl (init := #[]) fun acc st => acc ++ emitSyncStmt blockTypeFor ef' st emitTailCall
-    #[.block .empty] ++ inner ++ #[.simple 0x0b]
-  | .loop fid body =>
-    let ef' := emittedFrames.push (some fid)
-    let inner := body.foldl (init := #[]) fun acc st => acc ++ emitSyncStmt blockTypeFor ef' st emitTailCall
-    #[.loop .empty] ++ inner ++ #[.simple 0x0b]
-  | .ifElse fid condLoc t e =>
-    let ef' := emittedFrames.push (some fid)
-    let tIns := t.foldl (init := #[]) fun acc st => acc ++ emitSyncStmt blockTypeFor ef' st emitTailCall
-    if e.isEmpty then
-      #[.localGet condLoc, .«if» .empty] ++ tIns ++ #[.simple 0x0b]
-    else
-      let eIns := e.foldl (init := #[]) fun acc st => acc ++ emitSyncStmt blockTypeFor ef' st emitTailCall
-      #[.localGet condLoc, .«if» .empty] ++ tIns ++ #[.simple 0x05] ++ eIns ++ #[.simple 0x0b]
-  | .tryLegacy fid _ body catches delegateFid => Id.run do
-    let efTry := emittedFrames.push (some fid)
-    let bodyIns := body.foldl (init := #[]) fun acc st => acc ++ emitSyncStmt blockTypeFor efTry st emitTailCall
-    match delegateFid with
-    | some dFid =>
-      let dDepth := resolveFrameDepth emittedFrames dFid
-      return #[.tryLegacy .empty] ++ bodyIns ++ #[.delegate dDepth]
-    | none =>
-      let mut out : Array Instr := #[.tryLegacy .empty] ++ bodyIns
-      for (tagOpt, cLocs, cBody) in catches do
-        out := out.push (match tagOpt with | some t => .catchLegacy t | none => .simple 0x19)
-        for ri in (List.range cLocs.size).reverse do
-          out := out.push (.localSet cLocs[ri]!.1)
-        out := out ++ cBody.foldl (init := #[]) fun acc st => acc ++ emitSyncStmt blockTypeFor efTry st emitTailCall
-      return out.push (.simple 0x0b)
-  | .tryTable fid catches body =>
-    emitTryTableCore blockTypeFor emittedFrames fid catches fun efBody =>
-      body.foldl (init := #[]) fun acc st => acc ++ emitSyncStmt blockTypeFor efBody st emitTailCall
-  | .throwStmt tagIdx argLocals =>
-    let args := argLocals.map fun (l, _) => Instr.localGet l
-    args.push (.throw tagIdx)
-  | .throwRef exnLocal => #[.localGet exnLocal, .simple 0x0a]
-  | .rethrow targetFid => #[.rethrow (resolveFrameDepth emittedFrames targetFid)]
-  | .br targetFid => #[.br (resolveFrameDepth emittedFrames targetFid)]
-  | .brIf condLoc targetFid => #[.localGet condLoc, .brIf (resolveFrameDepth emittedFrames targetFid)]
-  | .brTable idxLoc tgts defFid =>
-    let ds := tgts.map (resolveFrameDepth emittedFrames)
-    let dd := resolveFrameDepth emittedFrames defFid
-    #[.localGet idxLoc, .brTable ds dd]
-  | .unreachable => #[.simple 0x00]
+  emitSyncStmtFuel blockTypeFor emitTailCall 16384 emittedFrames s
 
 /-- Shared lowering context for emitting an Asyncify-instrumented statement tree. -/
 private structure EmitCtx where
   stateGlobalIdx : Nat
   callIdxLocal   : Nat
   unwindFid      : Nat
-  retTmpFor      : ValType → Nat
+  retTmpFor      : ValType → Nat → Nat
   blockTypeFor   : Array ValType → BlockType
 
-/-- Emit an array of statements, coalescing consecutive non-async statements into a single `if (state == 0)` block! -/
-private partial def emitAsyncStmts (ctx : EmitCtx) (emittedFrames : Array (Option Nat))
-    (stmts : Array ASStmt) : Array Instr := Id.run do
-  let mut out : Array Instr := #[]
-  let mut i := 0
-  while i < stmts.size do
-    -- Coalesce runs of non-async statements into ONE `if (state == 0) { ... }` guard!
-    if (stmtCallIds stmts[i]!).isEmpty then
-      let mut syncRun : Array ASStmt := #[]
-      while i < stmts.size && (stmtCallIds stmts[i]!).isEmpty do
-        syncRun := syncRun.push stmts[i]!
+/-- Emit an array of statements, coalescing consecutive non-async statements into a single `if (state == 0)` block (total via `fuel`). -/
+private def emitAsyncStmtsFuel (ctx : EmitCtx) : Nat → Array (Option Nat) → Array ASStmt → Array Instr
+  | 0, _, _ => #[]
+  | fuel + 1, emittedFrames, stmts => Id.run do
+    let mut out : Array Instr := #[]
+    let mut i := 0
+    while i < stmts.size do
+      -- Coalesce runs of non-async statements into ONE `if (state == 0) { ... }` guard!
+      if (stmtCallIds stmts[i]!).isEmpty then
+        let mut syncRun : Array ASStmt := #[]
+        while i < stmts.size && (stmtCallIds stmts[i]!).isEmpty do
+          syncRun := syncRun.push stmts[i]!
+          i := i + 1
+        let efGuard := emittedFrames.push none
+        let mut inner : Array Instr := #[]
+        for s in syncRun do
+          inner := inner ++ emitSyncStmt ctx.blockTypeFor efGuard s
+        if !inner.isEmpty then
+          out := out ++ #[.globalGet ctx.stateGlobalIdx, .simple 0x45, .«if» .empty] ++ inner ++ #[.simple 0x0b]
+      else
+        let s := stmts[i]!
         i := i + 1
-      let efGuard := emittedFrames.push none
-      let mut inner : Array Instr := #[]
-      for s in syncRun do
-        inner := inner ++ emitSyncStmt ctx.blockTypeFor efGuard s
-      if !inner.isEmpty then
-        out := out ++ #[.globalGet ctx.stateGlobalIdx, .simple 0x45, .«if» .empty] ++ inner ++ #[.simple 0x0b]
-    else
-      let s := stmts[i]!
-      i := i + 1
-      match s with
-      | .asyncCall cid callIns retLocs =>
-        -- Execute if normal (state == 0) OR rewinding directly to this call site (callIdxLocal == cid)
-        let efCallIf := emittedFrames.push none
-        let efUnwIf := efCallIf.push none
-        let unwDepth := resolveFrameDepth efUnwIf ctx.unwindFid
-        out := out ++ #[
-          .globalGet ctx.stateGlobalIdx, .simple 0x45,
-          .localGet ctx.callIdxLocal, .i32Const (cid : Int), .simple 0x46,
-          .simple 0x72,
-          .«if» .empty
-        ] ++ callIns
-        -- Save call return values into scratch locals BEFORE checking unwind so live locals are untouched on unwind!
-        let mut scratchPairs : Array (Nat × Nat) := #[]
-        for ri in (List.range retLocs.size).reverse do
-          let (dstLoc, vt) := retLocs[ri]!
-          let tmpLoc := ctx.retTmpFor vt
-          out := out.push (.localSet tmpLoc)
-          scratchPairs := scratchPairs.push (tmpLoc, dstLoc)
-        -- Check if callee started unwinding (`state == 1`)
-        out := out ++ #[
-          .globalGet ctx.stateGlobalIdx, .i32Const 1, .simple 0x46,
-          .«if» .empty,
-            .i32Const (cid : Int), .localSet ctx.callIdxLocal,
-            .br unwDepth,
-          .simple 0x0b,
-          -- Call completed cleanly (state is now 0); clear stale callIdxLocal & commit return values!
-          .i32Const 0, .localSet ctx.callIdxLocal
-        ]
-        for (tmpLoc, dstLoc) in scratchPairs do
-          if tmpLoc != dstLoc then
-            out := out.push (.localGet tmpLoc) |>.push (.localSet dstLoc)
-        out := out.push (.simple 0x0b)
+        match s with
+        | .asyncCall cid callIns retLocs =>
+          -- Execute if normal (state == 0) OR rewinding directly to this call site (callIdxLocal == cid)
+          let efCallIf := emittedFrames.push none
+          let efUnwIf := efCallIf.push none
+          let unwDepth := resolveFrameDepth efUnwIf ctx.unwindFid
+          out := out ++ #[
+            .globalGet ctx.stateGlobalIdx, .simple 0x45,
+            .localGet ctx.callIdxLocal, .i32Const (cid : Int), .simple 0x46,
+            .simple 0x72,
+            .«if» .empty
+          ] ++ callIns
+          -- Save call return values into DISTINCT per-position scratch locals BEFORE checking unwind (`#40`)!
+          let posIndices := computeAsyncTypePositionIndices (retLocs.map (·.2))
+          let mut scratchPairs : Array (Nat × Nat) := #[]
+          for ri in (List.range retLocs.size).reverse do
+            let (dstLoc, vt) := retLocs[ri]!
+            let tmpLoc := ctx.retTmpFor vt posIndices[ri]!
+            out := out.push (.localSet tmpLoc)
+            scratchPairs := scratchPairs.push (tmpLoc, dstLoc)
+          -- Check if callee started unwinding (`state == 1`)
+          out := out ++ #[
+            .globalGet ctx.stateGlobalIdx, .i32Const 1, .simple 0x46,
+            .«if» .empty,
+              .i32Const (cid : Int), .localSet ctx.callIdxLocal,
+              .br unwDepth,
+            .simple 0x0b,
+            -- Call completed cleanly (state is now 0); clear stale callIdxLocal & commit return values!
+            .i32Const 0, .localSet ctx.callIdxLocal
+          ]
+          for (tmpLoc, dstLoc) in scratchPairs do
+            if tmpLoc != dstLoc then
+              out := out.push (.localGet tmpLoc) |>.push (.localSet dstLoc)
+          out := out.push (.simple 0x0b)
 
-      | .block fid body =>
-        let ids := stmtsCallIds body
-        let efGuard := emittedFrames.push none
-        let efBlk := efGuard.push (some fid)
-        out := out ++
-          #[.globalGet ctx.stateGlobalIdx, .simple 0x45] ++
-          emitInCallIdSet ctx.callIdxLocal ids ++
-          #[.simple 0x72, .«if» .empty, .block .empty] ++
-          emitAsyncStmts ctx efBlk body ++
-          #[.simple 0x0b, .simple 0x0b]
+        | .block fid body =>
+          let ids := stmtsCallIds body
+          let efGuard := emittedFrames.push none
+          let efBlk := efGuard.push (some fid)
+          out := out ++
+            #[.globalGet ctx.stateGlobalIdx, .simple 0x45] ++
+            emitInCallIdSet ctx.callIdxLocal ids ++
+            #[.simple 0x72, .«if» .empty, .block .empty] ++
+            emitAsyncStmtsFuel ctx fuel efBlk body ++
+            #[.simple 0x0b, .simple 0x0b]
 
-      | .loop fid body =>
-        let ids := stmtsCallIds body
-        let efGuard := emittedFrames.push none
-        let efLoop := efGuard.push (some fid)
-        out := out ++
-          #[.globalGet ctx.stateGlobalIdx, .simple 0x45] ++
-          emitInCallIdSet ctx.callIdxLocal ids ++
-          #[.simple 0x72, .«if» .empty, .loop .empty] ++
-          emitAsyncStmts ctx efLoop body ++
-          #[.simple 0x0b, .simple 0x0b]
+        | .loop fid body =>
+          let ids := stmtsCallIds body
+          let efGuard := emittedFrames.push none
+          let efLoop := efGuard.push (some fid)
+          out := out ++
+            #[.globalGet ctx.stateGlobalIdx, .simple 0x45] ++
+            emitInCallIdSet ctx.callIdxLocal ids ++
+            #[.simple 0x72, .«if» .empty, .loop .empty] ++
+            emitAsyncStmtsFuel ctx fuel efLoop body ++
+            #[.simple 0x0b, .simple 0x0b]
 
-      | .ifElse fid condLoc thenBody elseBody =>
-        let thenIds := stmtsCallIds thenBody
-        let elseIds := stmtsCallIds elseBody
-        let allIds := thenIds ++ elseIds
-        let efGuard := emittedFrames.push none
-        let efIf := efGuard.push (some fid)
-        -- Outer guard: enter only if normal (state == 0) OR rewinding into either branch
-        out := out ++
-          #[.globalGet ctx.stateGlobalIdx, .simple 0x45] ++
-          emitInCallIdSet ctx.callIdxLocal allIds ++
-          #[.simple 0x72, .«if» .empty]
-        -- Inner branch condition: (state == 0 && condLocal != 0) || (state == 2 && callIdxLocal ∈ thenIds)
-        let condExpr : Array Instr :=
-          if thenIds.isEmpty then
-            #[.globalGet ctx.stateGlobalIdx, .simple 0x45, .localGet condLoc, .simple 0x45, .simple 0x45, .simple 0x71]
-          else
-            #[.globalGet ctx.stateGlobalIdx, .simple 0x45, .localGet condLoc, .simple 0x45, .simple 0x45, .simple 0x71,
-              .globalGet ctx.stateGlobalIdx, .i32Const 2, .simple 0x46] ++
-            emitInCallIdSet ctx.callIdxLocal thenIds ++
-            #[.simple 0x71, .simple 0x72]
-        out := out ++ condExpr ++ #[.«if» .empty] ++ emitAsyncStmts ctx efIf thenBody
-        if !elseBody.isEmpty then
-          out := out ++ #[.simple 0x05] ++ emitAsyncStmts ctx efIf elseBody
-        out := out ++ #[.simple 0x0b, .simple 0x0b]
+        | .ifElse fid condLoc thenBody elseBody =>
+          let thenIds := stmtsCallIds thenBody
+          let elseIds := stmtsCallIds elseBody
+          let allIds := thenIds ++ elseIds
+          let efGuard := emittedFrames.push none
+          let efIf := efGuard.push (some fid)
+          -- Outer guard: enter only if normal (state == 0) OR rewinding into either branch
+          out := out ++
+            #[.globalGet ctx.stateGlobalIdx, .simple 0x45] ++
+            emitInCallIdSet ctx.callIdxLocal allIds ++
+            #[.simple 0x72, .«if» .empty]
+          -- Inner branch condition: (state == 0 && condLocal != 0) || (state == 2 && callIdxLocal ∈ thenIds)
+          let condExpr : Array Instr :=
+            if thenIds.isEmpty then
+              #[.globalGet ctx.stateGlobalIdx, .simple 0x45, .localGet condLoc, .simple 0x45, .simple 0x45, .simple 0x71]
+            else
+              #[.globalGet ctx.stateGlobalIdx, .simple 0x45, .localGet condLoc, .simple 0x45, .simple 0x45, .simple 0x71,
+                .globalGet ctx.stateGlobalIdx, .i32Const 2, .simple 0x46] ++
+              emitInCallIdSet ctx.callIdxLocal thenIds ++
+              #[.simple 0x71, .simple 0x72]
+          out := out ++ condExpr ++ #[.«if» .empty] ++ emitAsyncStmtsFuel ctx fuel efIf thenBody
+          if !elseBody.isEmpty then
+            out := out ++ #[.simple 0x05] ++ emitAsyncStmtsFuel ctx fuel efIf elseBody
+          out := out ++ #[.simple 0x0b, .simple 0x0b]
 
-      | .tryTable fid catches body =>
-        let ids := stmtsCallIds body
-        let efGuard := emittedFrames.push none
-        out := out ++
-          #[.globalGet ctx.stateGlobalIdx, .simple 0x45] ++
-          emitInCallIdSet ctx.callIdxLocal ids ++
-          #[.simple 0x72, .«if» .empty] ++
-          emitTryTableCore ctx.blockTypeFor efGuard fid catches (fun efBody =>
-            emitAsyncStmts ctx efBody body) ++
-          #[.simple 0x0b]
+        | .tryTable fid catches body =>
+          let ids := stmtsCallIds body
+          let efGuard := emittedFrames.push none
+          out := out ++
+            #[.globalGet ctx.stateGlobalIdx, .simple 0x45] ++
+            emitInCallIdSet ctx.callIdxLocal ids ++
+            #[.simple 0x72, .«if» .empty] ++
+            emitTryTableCore ctx.blockTypeFor efGuard fid catches (fun efBody =>
+              emitAsyncStmtsFuel ctx fuel efBody body) ++
+            #[.simple 0x0b]
 
-      | .tryLegacy fid caughtArmLocal body catches delegateFid =>
-        let bodyIds := stmtsCallIds body
-        let catchesIds := catches.foldl (init := #[]) fun acc (_, _, cb) => acc ++ stmtsCallIds cb
-        let allIds := bodyIds ++ catchesIds
-        let efGuard := emittedFrames.push none
-        out := out ++
-          #[.globalGet ctx.stateGlobalIdx, .simple 0x45] ++
-          emitInCallIdSet ctx.callIdxLocal allIds ++
-          #[.simple 0x72, .«if» .empty]
-        match delegateFid with
-        | some dFid =>
-          let dDepth := resolveFrameDepth efGuard dFid
-          let efTry := efGuard.push (some fid)
-          out := out ++ #[.tryLegacy .empty] ++ emitAsyncStmts ctx efTry body ++ #[.delegate dDepth, .simple 0x0b]
-        | none =>
-          -- Only untyped `catch_all` arms with `rethrow fid` cannot be rewritten to `throw $tag`
-          let hasUntypedCatchRethrow := catches.any fun (tagOpt, _, cb) =>
-            tagOpt.isNone && stmtsHasRethrow fid cb
-          if catchesIds.isEmpty || hasUntypedCatchRethrow then
-            -- Inline catch arms directly inside `try ... catch ... end`
+        | .tryLegacy fid caughtArmLocal body catches delegateFid =>
+          let bodyIds := stmtsCallIds body
+          let catchesIds := catches.foldl (init := #[]) fun acc (_, _, cb) => acc ++ stmtsCallIds cb
+          let allIds := bodyIds ++ catchesIds
+          let efGuard := emittedFrames.push none
+          out := out ++
+            #[.globalGet ctx.stateGlobalIdx, .simple 0x45] ++
+            emitInCallIdSet ctx.callIdxLocal allIds ++
+            #[.simple 0x72, .«if» .empty]
+          match delegateFid with
+          | some dFid =>
+            let dDepth := resolveFrameDepth efGuard dFid
             let efTry := efGuard.push (some fid)
-            out := out ++ #[.tryLegacy .empty] ++ emitAsyncStmts ctx efTry body
-            for (tagOpt, cLocs, cBody) in catches do
-              out := out.push (match tagOpt with | some t => .catchLegacy t | none => .simple 0x19)
-              for ri in (List.range cLocs.size).reverse do
-                out := out.push (.localSet cLocs[ri]!.1)
-              out := out ++ cBody.foldl (init := #[]) fun acc st => acc ++ emitSyncStmt ctx.blockTypeFor efTry st
-            out := out ++ #[.simple 0x0b, .simple 0x0b]
-          else
-            -- Hoist catch arms outside `try` using `caughtArmLocal` so Asyncify can unwind/rewind inside catch bodies!
-            -- Any `rethrow fid` inside a typed `catch $tag` arm is rewritten to `throw $tag (cLocs)`.
-            let efOuterBlk := efGuard.push (some fid)
-            out := out.push (.block .empty)
-            -- Run try body when state == 0 || callIdxLocal ∈ bodyIds
-            out := out ++
-              #[.globalGet ctx.stateGlobalIdx, .simple 0x45] ++
-              emitInCallIdSet ctx.callIdxLocal bodyIds ++
-              #[.simple 0x72, .«if» .empty,
-                .globalGet ctx.stateGlobalIdx, .simple 0x45, .«if» .empty,
-                  .i32Const 0, .localSet caughtArmLocal,
-                .simple 0x0b]
-            let efTryIf := efOuterBlk.push none
-            let efTry := efTryIf.push none -- `br fid` inside try breaks outer block `efOuterBlk`
-            out := out ++ #[.tryLegacy .empty] ++ emitAsyncStmts ctx efTry body
-            for ci in [:catches.size] do
-              let (tagOpt, cLocs, _) := catches[ci]!
-              out := out.push (match tagOpt with | some t => .catchLegacy t | none => .simple 0x19)
-              for ri in (List.range cLocs.size).reverse do
-                out := out.push (.localSet cLocs[ri]!.1)
-              out := out ++ #[.i32Const ((ci + 1) : Int), .localSet caughtArmLocal]
-            out := out ++ #[.simple 0x0b, .simple 0x0b] -- end try, end body-guard if
-            -- Dispatch each catch arm outside `try`
-            for ci in [:catches.size] do
-              let (tagOpt, cLocs, cBody0) := catches[ci]!
-              let cBody := match tagOpt with
-                | some t => rewriteRethrow fid t cLocs cBody0
-                | none => cBody0
-              let armIds := stmtsCallIds cBody
-              let condArm : Array Instr :=
-                #[.globalGet ctx.stateGlobalIdx, .simple 0x45,
-                  .localGet caughtArmLocal, .i32Const ((ci + 1) : Int), .simple 0x46,
-                  .simple 0x71] ++
-                (if armIds.isEmpty then #[]
-                 else
-                   #[.globalGet ctx.stateGlobalIdx, .i32Const 2, .simple 0x46] ++
-                   emitInCallIdSet ctx.callIdxLocal armIds ++
-                   #[.simple 0x71, .simple 0x72])
-              let efArmIf := efOuterBlk.push none
-              out := out ++ condArm ++ #[.«if» .empty] ++ emitAsyncStmts ctx efArmIf cBody ++ #[.simple 0x0b]
-            out := out ++ #[.simple 0x0b, .simple 0x0b] -- end outer block, end outer guard if
+            out := out ++ #[.tryLegacy .empty] ++ emitAsyncStmtsFuel ctx fuel efTry body ++ #[.delegate dDepth, .simple 0x0b]
+          | none =>
+            -- Never hoist catch arms if an untyped catch_all uses `rethrow fid` OR an inner `try` delegates directly to `fid` (`#38a`)!
+            let hasUntypedCatchRethrow := catches.any fun (tagOpt, _, cb) =>
+              tagOpt.isNone && stmtsHasRethrow fid cb
+            let hasDelegToThis := stmtsHasDelegateTo fid body
+            if catchesIds.isEmpty || hasUntypedCatchRethrow || hasDelegToThis then
+              -- Inline catch arms directly inside `try ... catch ... end`
+              let efTry := efGuard.push (some fid)
+              out := out ++ #[.tryLegacy .empty] ++ emitAsyncStmtsFuel ctx fuel efTry body
+              for (tagOpt, cLocs, cBody) in catches do
+                out := out.push (match tagOpt with | some t => .catchLegacy t | none => .simple 0x19)
+                for ri in (List.range cLocs.size).reverse do
+                  out := out.push (.localSet cLocs[ri]!.1)
+                out := out ++ cBody.foldl (init := #[]) fun acc st => acc ++ emitSyncStmt ctx.blockTypeFor efTry st
+              out := out ++ #[.simple 0x0b, .simple 0x0b]
+            else
+              -- Hoist catch arms outside `try` using `caughtArmLocal` so Asyncify can unwind/rewind inside catch bodies!
+              -- Any `rethrow fid` inside a typed `catch $tag` arm is rewritten to `throw $tag (cLocs)`.
+              let efOuterBlk := efGuard.push (some fid)
+              out := out.push (.block .empty)
+              -- Run try body when state == 0 || callIdxLocal ∈ bodyIds
+              out := out ++
+                #[.globalGet ctx.stateGlobalIdx, .simple 0x45] ++
+                emitInCallIdSet ctx.callIdxLocal bodyIds ++
+                #[.simple 0x72, .«if» .empty,
+                  .globalGet ctx.stateGlobalIdx, .simple 0x45, .«if» .empty,
+                    .i32Const 0, .localSet caughtArmLocal,
+                  .simple 0x0b]
+              let efTryIf := efOuterBlk.push none
+              let efTry := efTryIf.push none -- `br fid` inside try breaks outer block `efOuterBlk`
+              out := out ++ #[.tryLegacy .empty] ++ emitAsyncStmtsFuel ctx fuel efTry body
+              for ci in [:catches.size] do
+                let (tagOpt, cLocs, _) := catches[ci]!
+                out := out.push (match tagOpt with | some t => .catchLegacy t | none => .simple 0x19)
+                for ri in (List.range cLocs.size).reverse do
+                  out := out.push (.localSet cLocs[ri]!.1)
+                out := out ++ #[.i32Const ((ci + 1) : Int), .localSet caughtArmLocal]
+              out := out ++ #[.simple 0x0b, .simple 0x0b] -- end try, end body-guard if
+              -- Dispatch each catch arm outside `try`
+              for ci in [:catches.size] do
+                let (tagOpt, cLocs, cBody0) := catches[ci]!
+                let cBody := match tagOpt with
+                  | some t => rewriteRethrow fid t cLocs cBody0
+                  | none => cBody0
+                let armIds := stmtsCallIds cBody
+                let condArm : Array Instr :=
+                  #[.globalGet ctx.stateGlobalIdx, .simple 0x45,
+                    .localGet caughtArmLocal, .i32Const ((ci + 1) : Int), .simple 0x46,
+                    .simple 0x71] ++
+                  (if armIds.isEmpty then #[]
+                   else
+                     #[.globalGet ctx.stateGlobalIdx, .i32Const 2, .simple 0x46] ++
+                     emitInCallIdSet ctx.callIdxLocal armIds ++
+                     #[.simple 0x71, .simple 0x72])
+                let efArmIf := efOuterBlk.push none
+                out := out ++ condArm ++ #[.«if» .empty] ++ emitAsyncStmtsFuel ctx fuel efArmIf cBody ++ #[.simple 0x0b]
+              out := out ++ #[.simple 0x0b, .simple 0x0b] -- end outer block, end outer guard if
 
-      | _ => pure ()
-  return out
+        | _ => pure ()
+    return out
+
+private def emitAsyncStmts (ctx : EmitCtx) (emittedFrames : Array (Option Nat))
+    (stmts : Array ASStmt) : Array Instr :=
+  emitAsyncStmtsFuel ctx 16384 emittedFrames stmts
 
 def emitDummyConst : ValType → Instr
   | .i32 => .i32Const 0
@@ -1447,17 +1541,17 @@ private def packLocalDecls (extraTypes : Array ValType) : Array LocalDecl := Id.
   return out
 
 /--
-Full-CFG Pure Lean `--asyncify` pass (complete Binaryen replacement).
-Supports arbitrary nested `block`/`loop`/`if`-`else`/`br`/`br_if`/`br_table`,
-Wasm Exception Handling (`try`/`catch`/`catch_all`/`delegate`/`try_table`/`throw`/`throw_ref`/`rethrow`),
-reference-typed locals, live operand stack values across async calls, `call_indirect`, recursion, and
-`ASYNCIFY_IMPORTS` / `ASYNCIFY_ADD` / `ASYNCIFY_REMOVE` / `ASYNCIFY_ONLY`.
+Checked full-CFG Pure Lean `--asyncify` pass (complete Binaryen replacement, `#40`):
+Fails closed (`.error msg`) if any reachable async function cannot be flattened cleanly
+(instead of silently skipping instrumentation and emitting broken unwind code!).
+Supports multi-value async call returns (`#40`), arbitrary nested control flow, Wasm EH,
+and `ASYNCIFY_IMPORTS` / `ASYNCIFY_ADD` / `ASYNCIFY_REMOVE` / `ASYNCIFY_ONLY`.
 -/
-def applyFullAsyncifyPass (m : WasmModule)
+def applyFullAsyncifyPassChecked (m : WasmModule)
     (asyncifyImports asyncifyAddList asyncifyRemoveList asyncifyOnlyList : Array String)
     (asyncifyIgnoreIndirect : Bool)
-    (exportGlobals : Bool := false) : WasmModule := Id.run do
-  if (m.getExport? "asyncify_start_unwind").isSome then return m
+    (exportGlobals : Bool := false) : Except String WasmModule := Id.run do
+  if (m.getExport? "asyncify_start_unwind").isSome then return .ok m
 
   let memIs64 :=
     (m.memories[0]?.map (·.is64) |>.getD false) ||
@@ -1608,7 +1702,8 @@ def applyFullAsyncifyPass (m : WasmModule)
     let body := newCodes[ci]!
     let some (stmts, funcRetLocals, flatLocalTypes, totalAsyncCalls) :=
       flattenToASStmt m ft body globalTypes memIs64 tbl64 tblElem asyncFuncs asyncifyIgnoreIndirect
-      | continue
+      | let fnLabel := (funcNameOf fIdx).getD s!"func#{fIdx}"
+        return .error s!"ASYNCIFY=1 failed closed: could not flatten async function '{fnLabel}' (unsupported opcode or return_call inside active try/try_table)"
     if totalAsyncCalls == 0 then continue
 
     -- Pre-intern any multi-value `try_table` catch trampoline block types into `mod`
@@ -1626,30 +1721,26 @@ def applyFullAsyncifyPass (m : WasmModule)
         | some tidx => .typeIdx tidx
         | none => .empty
 
-    -- Allocate Asyncify bookkeeping locals:
-    -- `callIdxLocal` (i32), `savePtrLocal` (ptrT), plus 1 return-scratch local per needed type
+    -- Allocate Asyncify bookkeeping locals + per-position multi-value return scratch pools (`#40`)
     let numSavedLocals := flatLocalTypes.size
     let callIdxLocal := numSavedLocals
     let savePtrLocal := numSavedLocals + 1
-    let retTmpI32 := numSavedLocals + 2
-    let retTmpI64 := numSavedLocals + 3
-    let retTmpF32 := numSavedLocals + 4
-    let retTmpF64 := numSavedLocals + 5
     let mut finalLocalTypes := flatLocalTypes
       |>.push .i32 |>.push ptrT
-      |>.push .i32 |>.push .i64 |>.push .f32 |>.push .f64
-    let mut extraTmpMap : Std.HashMap ValType Nat := {}
-    for extraVt in #[ValType.v128, ValType.funcref, ValType.externref, ValType.exnref] do
-      if flatLocalTypes.any (· == extraVt) then
-        extraTmpMap := extraTmpMap.insert extraVt finalLocalTypes.size
-        finalLocalTypes := finalLocalTypes.push extraVt
+    let maxRetCounts := collectAsyncMaxRetCountsFuel 16384 stmts {}
+    let mut retTmpPools : Std.HashMap ValType (Array Nat) := {}
+    for vt in #[ValType.i32, ValType.i64, ValType.f32, ValType.f64, ValType.v128, ValType.funcref, ValType.externref, ValType.exnref] do
+      let baseNeed := if vt == .i32 || vt == .i64 || vt == .f32 || vt == .f64 then 1 else 0
+      let cnt := max baseNeed (maxRetCounts.getD vt 0)
+      if cnt > 0 then
+        let mut pool : Array Nat := Array.mkEmpty cnt
+        for _ in [:cnt] do
+          pool := pool.push finalLocalTypes.size
+          finalLocalTypes := finalLocalTypes.push vt
+        retTmpPools := retTmpPools.insert vt pool
 
-    let retTmpFor : ValType → Nat
-      | .i32 => retTmpI32
-      | .i64 => retTmpI64
-      | .f32 => retTmpF32
-      | .f64 => retTmpF64
-      | vt => (extraTmpMap.get? vt).getD retTmpI32
+    let retTmpFor (vt : ValType) (pos : Nat) : Nat :=
+      ((retTmpPools.get? vt).bind (fun p => p[pos]?)).getD callIdxLocal
 
     -- Compute compact frame layout: `[callIdxLocal (4B) | storable locals...]`
     -- Reference-type locals (exnref/funcref/externref) cannot live in linear memory and are skipped.
@@ -1729,6 +1820,16 @@ def applyFullAsyncifyPass (m : WasmModule)
       instrs := fullInstrs
     }
 
-  return { mod with codes := newCodes }
+  return .ok { mod with codes := newCodes }
+
+/-- Backwards-compatible wrapper around `applyFullAsyncifyPassChecked`. -/
+def applyFullAsyncifyPass (m : WasmModule)
+    (asyncifyImports asyncifyAddList asyncifyRemoveList asyncifyOnlyList : Array String)
+    (asyncifyIgnoreIndirect : Bool)
+    (exportGlobals : Bool := false) : WasmModule :=
+  match applyFullAsyncifyPassChecked m asyncifyImports asyncifyAddList asyncifyRemoveList
+      asyncifyOnlyList asyncifyIgnoreIndirect exportGlobals with
+  | .ok mod' => mod'
+  | .error _ => m
 
 end LeanEmscripten.Wasm

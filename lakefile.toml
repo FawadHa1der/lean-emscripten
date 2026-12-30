@@ -1,9 +1,12 @@
 name = "lean-emscripten"
 version = "7.0.3"
-defaultTargets = ["lean-emscripten"]
+defaultTargets = ["lean-emscripten", "ProofAudit"]
 
 [[lean_lib]]
 name = "LeanEmscripten"
+
+[[lean_lib]]
+name = "ProofAudit"
 
 [[lean_exe]]
 name = "lean-emscripten"

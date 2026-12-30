@@ -29,6 +29,14 @@ inductive JsParam where
   | destruct (raw : String)
   deriving Inhabited
 
+/-- Property kind in an object literal (`{ k: v }`, `{ get k() {} }`, `{ set k(v) {} }`, `{ m() {} }`). -/
+inductive JsPropKind where
+  | init
+  | get
+  | set
+  | method
+  deriving BEq, Repr, Inhabited
+
 mutual
 /-- JavaScript AST Expression. -/
 inductive JsExpr where
@@ -39,6 +47,7 @@ inductive JsExpr where
   | undef
   | regex      (pattern : String) (flags : String)
   | template   (parts : Array String) (exprs : Array JsExpr)
+  | taggedTemplate (tag : JsExpr) (parts : Array String) (exprs : Array JsExpr)
   | ident      (name : String)
   | thisExpr
   | array      (elems : Array (Bool × JsExpr)) -- `(isSpread, expr)`
@@ -63,7 +72,7 @@ inductive JsExpr where
 
 /-- Object literal property entry (preserving computed keys, getters/setters, methods, spread). -/
 inductive JsObjProp where
-  | prop     (key : Sum String JsExpr) (val : JsExpr) (isMethod : Bool := false) (isAsync : Bool := false)
+  | prop     (key : Sum String JsExpr) (val : JsExpr) (kind : JsPropKind := .init) (isAsync : Bool := false)
   | spread   (arg : JsExpr)
   deriving Inhabited
 
@@ -92,14 +101,16 @@ inductive JsStmt where
   | labeled    (label : String) (stmt : JsStmt)
   | classDecl  (name : String) (rawSource : String)
   | exportDecl (stmt : JsStmt)
+  | exportDefault (expr : JsExpr)
+  | exportRaw  (rawSource : String)
   | importDecl (rawSource : String)
   deriving Inhabited
 
 /-- Left-hand side declaration target (identifier or array/object destructuring). -/
 inductive JsLValue where
   | ident       (name : String)
-  | arrayPat    (names : Array (Option String × Bool)) -- `(name?, isRest)`
-  | objectPat   (props : Array (String × String))      -- `(propKey, localName)`
+  | arrayPat    (names : Array (Option String × Bool × Option JsExpr)) -- `(name?, isRest, defaultVal?)`
+  | objectPat   (props : Array (String × String × Bool × Option JsExpr)) -- `(propKey, localName, isRest, defaultVal?)`
   deriving Inhabited
 end
 

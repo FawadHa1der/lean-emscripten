@@ -365,13 +365,93 @@ structure FuncBody where
   rawSize   : Nat := 0   -- byte size of body when parsed
   deriving Inhabited
 
-/-- Element segment (stored cleanly for round-trip + table manipulation). -/
+/-- Structured Wasm 3.0 element segment covering ALL 8 binary flag forms (`0..7`, #29). -/
 inductive ElemSegment where
-  /-- Active segment with table 0, offset expr, and function indices (`flags = 0`). -/
+  /-- `flags = 0`: active segment for table 0, offset expr, function indices. -/
   | activeFuncs (offsetExpr : Array Instr) (funcIndices : Array Nat)
-  /-- Any other flags (`1..7`) preserved verbatim as raw bytes after flags byte for lossless round-trip. -/
-  | raw (flags : Nat) (payload : ByteArray)
+  /-- `flags = 1`: passive segment, elemkind byte (`0x00`), function indices. -/
+  | passiveFuncs (elemKind : UInt8) (funcIndices : Array Nat)
+  /-- `flags = 2`: active segment for explicit `tableIdx`, offset expr, elemkind (`0x00`), function indices. -/
+  | activeTableFuncs (tableIdx : Nat) (offsetExpr : Array Instr) (elemKind : UInt8) (funcIndices : Array Nat)
+  /-- `flags = 3`: declarative segment, elemkind (`0x00`), function indices. -/
+  | declarativeFuncs (elemKind : UInt8) (funcIndices : Array Nat)
+  /-- `flags = 4`: active segment for table 0, offset expr, element init expressions (`funcref`). -/
+  | activeExprs (offsetExpr : Array Instr) (exprs : Array (Array Instr))
+  /-- `flags = 5`: passive segment, `refType`, element init expressions. -/
+  | passiveExprs (refType : ValType) (exprs : Array (Array Instr))
+  /-- `flags = 6`: active segment for explicit `tableIdx`, offset expr, `refType`, element init expressions. -/
+  | activeTableExprs (tableIdx : Nat) (offsetExpr : Array Instr) (refType : ValType) (exprs : Array (Array Instr))
+  /-- `flags = 7`: declarative segment, `refType`, element init expressions. -/
+  | declarativeExprs (refType : ValType) (exprs : Array (Array Instr))
   deriving Inhabited
+
+/-- Remap both instructions (offset + element init exprs) and direct function indices across ALL 8 `ElemSegment` forms (#29). -/
+def ElemSegment.mapAll (mapInstr : Instr → Instr) (mapFunc : Nat → Nat) : ElemSegment → ElemSegment
+  | .activeFuncs off fidxs =>
+    .activeFuncs (off.map mapInstr) (fidxs.map mapFunc)
+  | .passiveFuncs ek fidxs =>
+    .passiveFuncs ek (fidxs.map mapFunc)
+  | .activeTableFuncs tidx off ek fidxs =>
+    .activeTableFuncs tidx (off.map mapInstr) ek (fidxs.map mapFunc)
+  | .declarativeFuncs ek fidxs =>
+    .declarativeFuncs ek (fidxs.map mapFunc)
+  | .activeExprs off exprs =>
+    .activeExprs (off.map mapInstr) (exprs.map (·.map mapInstr))
+  | .passiveExprs rt exprs =>
+    .passiveExprs rt (exprs.map (·.map mapInstr))
+  | .activeTableExprs tidx off rt exprs =>
+    .activeTableExprs tidx (off.map mapInstr) rt (exprs.map (·.map mapInstr))
+  | .declarativeExprs rt exprs =>
+    .declarativeExprs rt (exprs.map (·.map mapInstr))
+
+/-- Remap function references (`funcIndices` AND `.refFunc`/`.call`/`.returnCall` inside exprs) across ALL 8 `ElemSegment` forms. -/
+def ElemSegment.mapFuncs (mapFunc : Nat → Nat) (el : ElemSegment) : ElemSegment :=
+  let mapRef : Instr → Instr
+    | .refFunc f => .refFunc (mapFunc f)
+    | .call f => .call (mapFunc f)
+    | .returnCall f => .returnCall (mapFunc f)
+    | other => other
+  el.mapAll mapRef mapFunc
+
+/-- Remap value types (for `refType` and exprs) across ALL 8 `ElemSegment` forms (#31). -/
+def ElemSegment.mapTypes (mapValType : ValType → ValType) (mapInstr : Instr → Instr) : ElemSegment → ElemSegment
+  | .activeFuncs off fidxs => .activeFuncs (off.map mapInstr) fidxs
+  | .passiveFuncs ek fidxs => .passiveFuncs ek fidxs
+  | .activeTableFuncs tidx off ek fidxs => .activeTableFuncs tidx (off.map mapInstr) ek fidxs
+  | .declarativeFuncs ek fidxs => .declarativeFuncs ek fidxs
+  | .activeExprs off exprs => .activeExprs (off.map mapInstr) (exprs.map (·.map mapInstr))
+  | .passiveExprs rt exprs => .passiveExprs (mapValType rt) (exprs.map (·.map mapInstr))
+  | .activeTableExprs tidx off rt exprs => .activeTableExprs tidx (off.map mapInstr) (mapValType rt) (exprs.map (·.map mapInstr))
+  | .declarativeExprs rt exprs => .declarativeExprs (mapValType rt) (exprs.map (·.map mapInstr))
+
+/-- Collect all function indices referenced directly or via `ref.func` across ALL 8 `ElemSegment` forms. -/
+def ElemSegment.collectFuncIndices : ElemSegment → Array Nat
+  | .activeFuncs _ fidxs => fidxs
+  | .passiveFuncs _ fidxs => fidxs
+  | .activeTableFuncs _ _ _ fidxs => fidxs
+  | .declarativeFuncs _ fidxs => fidxs
+  | .activeExprs _ exprs | .passiveExprs _ exprs | .activeTableExprs _ _ _ exprs | .declarativeExprs _ exprs =>
+    exprs.foldl (init := #[]) fun acc expr =>
+      expr.foldl (init := acc) fun acc2 ins =>
+        match ins with
+        | .refFunc f => acc2.push f
+        | _ => acc2
+
+/-- Collect all instructions (offset expr + init exprs) across ALL 8 `ElemSegment` forms. -/
+def ElemSegment.collectAllInstrs : ElemSegment → Array Instr
+  | .activeFuncs off _ => off
+  | .passiveFuncs _ _ => #[]
+  | .activeTableFuncs _ off _ _ => off
+  | .declarativeFuncs _ _ => #[]
+  | .activeExprs off exprs => exprs.foldl (init := off) fun acc e => acc ++ e
+  | .passiveExprs _ exprs => exprs.foldl (init := #[]) fun acc e => acc ++ e
+  | .activeTableExprs _ off _ exprs => exprs.foldl (init := off) fun acc e => acc ++ e
+  | .declarativeExprs _ exprs => exprs.foldl (init := #[]) fun acc e => acc ++ e
+
+/-- Return optional offset expression for active `ElemSegment`s. -/
+def ElemSegment.offsetExpr? : ElemSegment → Option (Array Instr)
+  | .activeFuncs off _ | .activeTableFuncs _ off _ _ | .activeExprs off _ | .activeTableExprs _ off _ _ => some off
+  | _ => none
 
 /-- Data segment (active or passive). -/
 structure DataSegment where
@@ -437,6 +517,8 @@ structure WasmModule where
   imports        : Array Import := #[]
   funcTypes      : Array Nat := #[]          -- type indices for defined functions
   tables         : Array TableType := #[]
+  /-- Optional Wasm 3.0 table initializer expressions (`0x40 0x00`, index-aligned with `tables`, #36). -/
+  tableInitExprs : Array (Option (Array Instr)) := #[]
   memories       : Array Limits := #[]
   tags           : Array TagType := #[]
   globals        : Array GlobalDef := #[]
@@ -477,6 +559,15 @@ def getMemoryLimits? (m : WasmModule) (memIdx : Nat) : Option Limits := Id.run d
       idx := idx + 1
   return m.memories[memIdx - idx]?
 
+/-- Resolve `TableType` for table index `tableIdx` across imported and defined tables. -/
+def getTableType? (m : WasmModule) (tableIdx : Nat) : Option TableType := Id.run do
+  let mut idx := 0
+  for imp in m.imports do
+    if let .table tt := imp.desc then
+      if idx == tableIdx then return some tt
+      idx := idx + 1
+  return m.tables[tableIdx - idx]?
+
 def getFuncImports (m : WasmModule) : Array (Import × Nat) :=
   m.imports.filterMap fun imp =>
     match imp.desc with
@@ -485,10 +576,9 @@ def getFuncImports (m : WasmModule) : Array (Import × Nat) :=
 
 def getFunctionTypeIdx? (m : WasmModule) (funcIdx : Nat) : Option Nat :=
   let funcImps := m.getFuncImports
-  if funcIdx < funcImps.size then
-    some funcImps[funcIdx]!.2
-  else
-    m.funcTypes[funcIdx - funcImps.size]?
+  match funcImps[funcIdx]? with
+  | some (_, tidx) => some tidx
+  | none => m.funcTypes[funcIdx - funcImps.size]?
 
 def getFunctionType? (m : WasmModule) (funcIdx : Nat) : Option FuncType :=
   (m.getFunctionTypeIdx? funcIdx).bind fun tidx => m.types[tidx]?
@@ -512,9 +602,52 @@ def getCodeSectionOffset (m : WasmModule) : Nat :=
 def getExport? (m : WasmModule) (name : String) : Option Export :=
   m.exports.find? fun e => e.name == name
 
-/-- Find existing identical `FuncType` index, or append a new one (keeping `gcTypeGroups` synced if present). -/
+/-- Flatten `gcTypeGroups` into index-aligned `SubType` array. -/
+def flatSubTypes (m : WasmModule) : Array SubType :=
+  m.gcTypeGroups.foldl (init := #[]) fun acc grp => acc ++ grp.subtypes
+
+/--
+True iff type index `idx` is a genuine function type (including WasmGC subtyped/non-final
+`func` types, but NEVER a WasmGC `struct`/`array` placeholder, #36).
+-/
+def isFuncTypeAt (m : WasmModule) (idx : Nat) : Bool :=
+  if m.gcTypeGroups.isEmpty then
+    idx < m.types.size
+  else
+    match m.flatSubTypes[idx]? with
+    | some st =>
+      match st.comp with
+      | .func _ => true
+      | _ => false
+    | none => false
+
+/--
+True iff type index `idx` is a plain final non-subtyped function type safe for
+deduplication/reuse by `internFuncType` (#36).
+-/
+def isPlainFuncTypeAt (m : WasmModule) (idx : Nat) : Bool :=
+  if m.gcTypeGroups.isEmpty then
+    idx < m.types.size
+  else
+    match m.flatSubTypes[idx]? with
+    | some st =>
+      match st.comp with
+      | .func _ => !st.explicitSub && st.supers.isEmpty && st.isFinal
+      | _ => false
+    | none => false
+
+/--
+Find existing identical plain final function `FuncType` index (NEVER aliasing a WasmGC
+`struct`/`array` or subtyped GC type, #36), or append a new one (keeping `gcTypeGroups` synced).
+-/
 def internFuncType (m : WasmModule) (ft : FuncType) : WasmModule × Nat :=
-  match m.types.findIdx? (· == ft) with
+  let rec findIdx (i : Nat) : Option Nat :=
+    if h : i < m.types.size then
+      if m.types[i] == ft && m.isPlainFuncTypeAt i then some i
+      else findIdx (i + 1)
+    else none
+  termination_by m.types.size - i
+  match findIdx 0 with
   | some idx => (m, idx)
   | none =>
     let gc' :=

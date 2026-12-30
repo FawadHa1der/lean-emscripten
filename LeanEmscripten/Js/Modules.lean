@@ -140,7 +140,10 @@ def loadAllLibraries (env : JsScope) (cts : CompileTimeState)
     match objVal with
     | .obj oid =>
       let pairs ← sc.getObjPairs oid
-      for (k, v) in pairs do
+      for (k, rawV) in pairs do
+        let v ← match ← sc.objGetGetter? oid k with
+          | some gfn => callJsVal sc gfn objVal #[]
+          | none => pure rawV
         sc.objSet libObj k v
         let (baseName, decOpt) := splitDecorator k
         match decOpt with

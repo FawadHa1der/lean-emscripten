@@ -4,6 +4,9 @@ import LeanEmscripten.Js.Eval
 
 namespace LeanEmscripten.Js
 
+private def charAt (cs : Array Char) (idx : Nat) : Char :=
+  cs.getD idx '\x00'
+
 /--
 Mangle syntax constructs that Closure/ES6 need placeholders for (`parseTools.mjs:mangleUnsupportedSyntax`).
 -/
@@ -22,7 +25,7 @@ def mangleUnsupportedSyntax (s : SettingsManager) (text : String) : String := Id
 
 /--
 Expand `{{{ code }}}` compile-time macros using the Pure Lean `Js.Eval` environment
-(exact port of `src/parseTools.mjs:processMacros`).
+(exact port of `src/parseTools.mjs:processMacros`, zero panics).
 -/
 def processMacros (env : JsScope) (s : SettingsManager) (text : String) (_filename : String := "<macro>") : IO String := do
   let cs := text.toList.toArray
@@ -30,12 +33,11 @@ def processMacros (env : JsScope) (s : SettingsManager) (text : String) (_filena
   let mut out : Array Char := Array.mkEmpty n
   let mut i : Nat := 0
   while i < n do
-    if i + 2 < n && cs[i]! == '{' && cs[i + 1]! == '{' && cs[i + 2]! == '{' then
-      -- Find closest closing `}}}`
+    if i + 2 < n && charAt cs i == '{' && charAt cs (i + 1) == '{' && charAt cs (i + 2) == '{' then
       let mut j := i + 3
       let mut foundEnd : Option Nat := none
       while j + 2 < n do
-        if cs[j]! == '}' && cs[j + 1]! == '}' && cs[j + 2]! == '}' then
+        if charAt cs j == '}' && charAt cs (j + 1) == '}' && charAt cs (j + 2) == '}' then
           foundEnd := some j
           break
         j := j + 1
@@ -49,10 +51,10 @@ def processMacros (env : JsScope) (s : SettingsManager) (text : String) (_filena
         for c in repl.toList do out := out.push c
         i := endIdx + 3
       | none =>
-        out := out.push cs[i]!
+        out := out.push (charAt cs i)
         i := i + 1
     else
-      out := out.push cs[i]!
+      out := out.push (charAt cs i)
       i := i + 1
   return mangleUnsupportedSyntax s (String.ofList out.toList)
 
@@ -77,107 +79,113 @@ private inductive ShowState where
   deriving BEq, Inhabited
 
 /--
-Pure Lean port of `src/parseTools.mjs:preprocess`.
+Total fuel-bounded preprocessor (fail-closed on `#include` cycles, zero panics).
 Handles `#if`, `#elif`, `#else`, `#endif`, `#include`, `#error`, `#warning`, `#preprocess`,
 and preserves CSS `<style>...</style>` blocks inside `.html`/`.htm` files.
 -/
-partial def preprocessText (env : JsScope) (srcDir : System.FilePath)
+def preprocessTextAux (includeFuel : Nat) (env : JsScope) (srcDir : System.FilePath)
     (text : String) (filename : String) (currentDir : System.FilePath) : IO String := do
-  let unix := text.replace "\r\n" "\n"
-  let rawLines := unix.splitOn "\n"
-  let lines :=
-    match rawLines.reverse with
-    | "" :: rest => rest.reverse
-    | _ => rawLines
-  let ext := (getFileSuffix filename).toLower
-  let isHtml := ext == ".html" || ext == ".htm"
-  let mut inStyle := false
-  let mut stack : Array ShowState := #[]
-  let showCurrent (st : Array ShowState) : Bool := st.all (· == .showLine)
+  match includeFuel with
+  | 0 => throw (IO.userError s!"{filename}: #include recursion limit exceeded")
+  | includeFuel + 1 =>
+    let unix := text.replace "\r\n" "\n"
+    let rawLines := unix.splitOn "\n"
+    let lines :=
+      match rawLines.reverse with
+      | "" :: rest => rest.reverse
+      | _ => rawLines
+    let ext := (getFileSuffix filename).toLower
+    let isHtml := ext == ".html" || ext == ".htm"
+    let mut inStyle := false
+    let mut stack : Array ShowState := #[]
+    let showCurrent (st : Array ShowState) : Bool := st.all (· == .showLine)
 
-  let mut outLines : Array String := Array.mkEmpty lines.length
-  let mut lineNum : Nat := 0
+    let mut outLines : Array String := Array.mkEmpty lines.length
+    let mut lineNum : Nat := 0
 
-  for line in lines do
-    lineNum := lineNum + 1
-    if isHtml then
-      if strContainsSubstr line "<style" && !inStyle then inStyle := true
-      if strContainsSubstr line "</style" && inStyle then inStyle := false
-      if inStyle then
-        if showCurrent stack then outLines := outLines.push line
-        continue
+    for line in lines do
+      lineNum := lineNum + 1
+      if isHtml then
+        if strContainsSubstr line "<style" && !inStyle then inStyle := true
+        if strContainsSubstr line "</style" && inStyle then inStyle := false
+        if inStyle then
+          if showCurrent stack then outLines := outLines.push line
+          continue
 
-    let trimmed := strTrim line
-    if trimmed.startsWith "#" then
-      let parts := (trimmed.splitOn " ").filter (!·.isEmpty)
-      let directive := parts.headD ""
-      let arg := strTrim (strDrop trimmed directive.length)
+      let trimmed := strTrim line
+      if trimmed.startsWith "#" then
+        let parts := (trimmed.splitOn " ").filter (!·.isEmpty)
+        let directive := parts.headD ""
+        let arg := strTrim (strDrop trimmed directive.length)
 
-      match directive with
-      | "#if" =>
-        if !showCurrent stack then
-          stack := stack.push .ignoreAll
-        else
-          let v ← evalJsExprStr env arg
-          stack := stack.push (if v.isTruthy then .showLine else .ignore)
-      | "#elif" =>
-        if stack.isEmpty then
-          throw (IO.userError s!"{filename}:{lineNum}: #elif without #if")
-        let top := stack.back!
-        stack := stack.pop
-        match top with
-        | .showLine | .ignoreAll =>
-          stack := stack.push .ignoreAll
-        | .ignore =>
+        match directive with
+        | "#if" =>
           if !showCurrent stack then
             stack := stack.push .ignoreAll
           else
             let v ← evalJsExprStr env arg
             stack := stack.push (if v.isTruthy then .showLine else .ignore)
-      | "#else" =>
-        if stack.isEmpty then
-          throw (IO.userError s!"{filename}:{lineNum}: #else without #if")
-        let top := stack.back!
-        stack := stack.pop
-        match top with
-        | .showLine | .ignoreAll => stack := stack.push .ignoreAll
-        | .ignore => stack := stack.push (if showCurrent stack then .showLine else .ignoreAll)
-      | "#endif" =>
-        if stack.isEmpty then
-          throw (IO.userError s!"{filename}:{lineNum}: #endif without #if")
-        stack := stack.pop
-      | "#include" =>
-        if showCurrent stack then
-          let incRaw := strTrim arg
-          let incName :=
-            if incRaw.length >= 2 && ((incRaw.startsWith "\"" && incRaw.endsWith "\"") || (incRaw.startsWith "'" && incRaw.endsWith "'")) then
-              strDropEnd (strDrop incRaw 1) 1
-            else incRaw
-          match ← findIncludeFile incName currentDir srcDir with
-          | some fullPath =>
-            let incText ← IO.FS.readFile fullPath
-            let incDir := System.FilePath.mk (pathDirname fullPath.toString)
-            let processed ← preprocessText env srcDir incText fullPath.toString incDir
-            outLines := outLines.push processed
-          | none =>
-            throw (IO.userError s!"{filename}:{lineNum}: #include file not found: '{incName}'")
-      | "#error" =>
-        if showCurrent stack then
-          throw (IO.userError s!"{filename}:{lineNum}: #error {arg}")
-      | "#warning" =>
-        if showCurrent stack then
-          IO.eprintln s!"warning: {filename}:{lineNum}: {arg}"
-      | "#preprocess" =>
-        pure ()
-      | _ =>
-        -- Not a preprocessor directive (e.g., CSS `#id` or JS private `#field`)
+        | "#elif" =>
+          match stack.back? with
+          | none => throw (IO.userError s!"{filename}:{lineNum}: #elif without #if")
+          | some top =>
+            stack := stack.pop
+            match top with
+            | .showLine | .ignoreAll =>
+              stack := stack.push .ignoreAll
+            | .ignore =>
+              if !showCurrent stack then
+                stack := stack.push .ignoreAll
+              else
+                let v ← evalJsExprStr env arg
+                stack := stack.push (if v.isTruthy then .showLine else .ignore)
+        | "#else" =>
+          match stack.back? with
+          | none => throw (IO.userError s!"{filename}:{lineNum}: #else without #if")
+          | some top =>
+            stack := stack.pop
+            match top with
+            | .showLine | .ignoreAll => stack := stack.push .ignoreAll
+            | .ignore => stack := stack.push (if showCurrent stack then .showLine else .ignoreAll)
+        | "#endif" =>
+          if stack.isEmpty then
+            throw (IO.userError s!"{filename}:{lineNum}: #endif without #if")
+          stack := stack.pop
+        | "#include" =>
+          if showCurrent stack then
+            let incRaw := strTrim arg
+            let incName :=
+              if incRaw.length >= 2 && ((incRaw.startsWith "\"" && incRaw.endsWith "\"") || (incRaw.startsWith "'" && incRaw.endsWith "'")) then
+                strDropEnd (strDrop incRaw 1) 1
+              else incRaw
+            match ← findIncludeFile incName currentDir srcDir with
+            | some fullPath =>
+              let incText ← IO.FS.readFile fullPath
+              let incDir := System.FilePath.mk (pathDirname fullPath.toString)
+              let processed ← preprocessTextAux includeFuel env srcDir incText fullPath.toString incDir
+              outLines := outLines.push processed
+            | none =>
+              throw (IO.userError s!"{filename}:{lineNum}: #include file not found: '{incName}'")
+        | "#error" =>
+          if showCurrent stack then
+            throw (IO.userError s!"{filename}:{lineNum}: #error {arg}")
+        | "#warning" =>
+          if showCurrent stack then
+            IO.eprintln s!"warning: {filename}:{lineNum}: {arg}"
+        | "#preprocess" =>
+          pure ()
+        | _ =>
+          if showCurrent stack then outLines := outLines.push line
+      else
         if showCurrent stack then outLines := outLines.push line
-    else
-      if showCurrent stack then outLines := outLines.push line
 
-  if !stack.isEmpty then
-    throw (IO.userError s!"{filename}: unterminated #if directive")
-  return "\n".intercalate outLines.toList ++ (if outLines.isEmpty then "" else "\n")
+    if !stack.isEmpty then
+      throw (IO.userError s!"{filename}: unterminated #if directive")
+    return "\n".intercalate outLines.toList ++ (if outLines.isEmpty then "" else "\n")
+
+def preprocessText (env : JsScope) (srcDir : System.FilePath)
+    (text : String) (filename : String) (currentDir : System.FilePath) : IO String :=
+  preprocessTextAux 64 env srcDir text filename currentDir
 
 /-- Preprocess a file from disk using `preprocessText`. -/
 def preprocessFile (env : JsScope) (srcDir : System.FilePath) (path : System.FilePath) : IO String := do

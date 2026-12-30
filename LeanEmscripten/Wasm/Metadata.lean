@@ -70,31 +70,34 @@ def getAddrFromExport (m : WasmModule) (exp : Export) : Option Nat := do
 Scan `__wasm_init_memory` (reached from `start` function) for `memory.init` instructions
 to determine linear-memory destination offsets of passive data segments (mirrors `parse_function_for_memory_inits`).
 -/
-partial def parseFuncForMemoryInits (m : WasmModule) (funcIdx : Nat)
-    (offsetMap : Std.HashMap Nat Nat) (depth : Nat := 0) : Std.HashMap Nat Nat := Id.run do
-  if depth > 4 then return offsetMap
-  let some body := m.getDefinedFuncBody? funcIdx | return offsetMap
-  let mut map := offsetMap
-  let mut constVals : Array Int := #[]
-  let mut callTargets : Array Nat := #[]
-  for ins in body.instrs do
-    match ins with
-    | .i32Const v => constVals := constVals.push v
-    | .i64Const v => constVals := constVals.push v
-    | .call callee => callTargets := callTargets.push callee
-    | .memoryInit segIdx 0 =>
-      if constVals.size >= 3 then
-        let destAddr := toUnsigned32 constVals[constVals.size - 3]!
-        map := map.insert segIdx destAddr
-    | _ => pure ()
-  for t in callTargets do
-    map := parseFuncForMemoryInits m t map (depth + 1)
-  return map
+def parseFuncForMemoryInits (m : WasmModule) (funcIdx : Nat)
+    (offsetMap : Std.HashMap Nat Nat) (fuel : Nat := 5) : Std.HashMap Nat Nat :=
+  match fuel with
+  | 0 => offsetMap
+  | fuel' + 1 => Id.run do
+    let some body := m.getDefinedFuncBody? funcIdx | return offsetMap
+    let mut map := offsetMap
+    let mut constVals : Array Int := #[]
+    let mut callTargets : Array Nat := #[]
+    for ins in body.instrs do
+      match ins with
+      | .i32Const v => constVals := constVals.push v
+      | .i64Const v => constVals := constVals.push v
+      | .call callee => callTargets := callTargets.push callee
+      | .memoryInit segIdx 0 =>
+        if constVals.size >= 3 then
+          if let some baseVal := constVals[constVals.size - 3]? then
+            let destAddr := toUnsigned32 baseVal
+            map := map.insert segIdx destAddr
+      | _ => pure ()
+    for t in callTargets do
+      map := parseFuncForMemoryInits m t map fuel'
+    return map
 
 /-- Build a map from passive data segment index -> linear memory destination offset. -/
 def getPassiveSegmentOffsets (m : WasmModule) : Std.HashMap Nat Nat :=
   match m.start with
-  | some startIdx => parseFuncForMemoryInits m startIdx {}
+  | some startIdx => parseFuncForMemoryInits m startIdx {} 5
   | none => {}
 
 /-- Locate the `(DataSegment, offsetWithinSegment)` containing linear memory `address`. -/

@@ -44,20 +44,20 @@ private def extractTemplateExprs (raw : String) : Array String := Id.run do
   let mut exprs : Array String := #[]
   let mut i : Nat := 0
   while i < n do
-    let c := cs[i]!
+    let c := cs.getD i '\x00'
     if c == '\\' && i + 1 < n then
       i := i + 2
-    else if c == '$' && i + 1 < n && cs[i + 1]! == '{' then
+    else if c == '$' && i + 1 < n && cs.getD (i + 1) '\x00' == '{' then
       i := i + 2
       let start := i
       let mut depth : Nat := 1
       while i < n && depth > 0 do
-        let ch := cs[i]!
+        let ch := cs.getD i '\x00'
         if ch == '\\' && i + 1 < n then i := i + 2
         else if ch == '\'' || ch == '"' || ch == '`' then
           let q := ch; i := i + 1
-          while i < n && cs[i]! != q do
-            if cs[i]! == '\\' && i + 1 < n then i := i + 2 else i := i + 1
+          while i < n && cs.getD i '\x00' != q do
+            if cs.getD i '\x00' == '\\' && i + 1 < n then i := i + 2 else i := i + 1
           if i < n then i := i + 1
         else if ch == '{' then depth := depth + 1; i := i + 1
         else if ch == '}' then depth := depth - 1; i := i + 1
@@ -69,40 +69,43 @@ private def extractTemplateExprs (raw : String) : Array String := Id.run do
   return exprs
 
 /-- Extract implicit JS library symbol dependencies by scanning identifier tokens (including `${...}` in templates)
-in snippet `code` (matching `src/jsifier.mjs:273-315`). -/
-private partial def calcImplicitDeps (code : String) (libMap : Std.HashMap String LibSymbol)
-    (selfName : String) : Array String := Id.run do
-  let toks := lexJs code
-  let mut deps : Std.HashSet String := {}
-  let mut typeofSyms : Std.HashSet String := {}
-  for i in [:toks.size] do
-    let tk := toks[i]!
-    match tk.kind with
-    | .template raw =>
-      for exprStr in extractTemplateExprs raw do
-        for d in calcImplicitDeps exprStr libMap selfName do
-          deps := deps.insert d
-    | .ident nm =>
-      let prevKind := if i > 0 then some toks[i - 1]!.kind else none
-      let nextKind := if i + 1 < toks.size then some toks[i + 1]!.kind else none
-      -- Ignore property accesses (`obj.foo`, `obj?.foo`)
-      if prevKind == some (.punct ".") || prevKind == some (.punct "?.") then continue
-      -- Ignore function/class declaration own names (`function foo`, `class Foo`)
-      if prevKind == some (.kw "function") || prevKind == some (.kw "class") then continue
-      -- Ignore object literal property keys (`{ foo: ... }`, `, foo: ...`)
-      if nextKind == some (.punct ":") && (prevKind == some (.punct "{") || prevKind == some (.punct ",")) then continue
-      -- Ignore `typeof foo` existence checks
-      if prevKind == some (.kw "typeof") then
-        if nextKind != some (.punct ".") then typeofSyms := typeofSyms.insert nm
-        continue
-      if typeofSyms.contains nm then continue
-      if nm != selfName && nm != mangleCSymbolName selfName && nm != "noExitRuntime" then
-        if libMap.contains ("$" ++ nm) then
-          deps := deps.insert ("$" ++ nm)
-        else if nm.startsWith "_" && libMap.contains (strDrop nm 1) then
-          deps := deps.insert (strDrop nm 1)
-    | _ => pure ()
-  return deps.toList.toArray
+in snippet `code` (matching `src/jsifier.mjs:273-315`, total fuel-bounded). -/
+private def calcImplicitDepsAux (fuel : Nat) (code : String) (libMap : Std.HashMap String LibSymbol)
+    (selfName : String) : Array String :=
+  match fuel with
+  | 0 => #[]
+  | fuel + 1 => Id.run do
+    let toks := lexJs code
+    let mut deps : Std.HashSet String := {}
+    let mut typeofSyms : Std.HashSet String := {}
+    for i in [:toks.size] do
+      let tk := toks.getD i { kind := .eof }
+      match tk.kind with
+      | .template raw =>
+        for exprStr in extractTemplateExprs raw do
+          for d in calcImplicitDepsAux fuel exprStr libMap selfName do
+            deps := deps.insert d
+      | .ident nm =>
+        let prevKind := if i > 0 then (toks[i - 1]?).map (·.kind) else none
+        let nextKind := (toks[i + 1]?).map (·.kind)
+        if prevKind == some (.punct ".") || prevKind == some (.punct "?.") then continue
+        if prevKind == some (.kw "function") || prevKind == some (.kw "class") then continue
+        if nextKind == some (.punct ":") && (prevKind == some (.punct "{") || prevKind == some (.punct ",")) then continue
+        if prevKind == some (.kw "typeof") then
+          if nextKind != some (.punct ".") then typeofSyms := typeofSyms.insert nm
+          continue
+        if typeofSyms.contains nm then continue
+        if nm != selfName && nm != mangleCSymbolName selfName && nm != "noExitRuntime" then
+          if libMap.contains ("$" ++ nm) then
+            deps := deps.insert ("$" ++ nm)
+          else if nm.startsWith "_" && libMap.contains (strDrop nm 1) then
+            deps := deps.insert (strDrop nm 1)
+      | _ => pure ()
+    return deps.toList.toArray
+
+private def calcImplicitDeps (code : String) (libMap : Std.HashMap String LibSymbol)
+    (selfName : String) : Array String :=
+  calcImplicitDepsAux 32 code libMap selfName
 
 /-- Compute transitive native dependencies for every library symbol (`--symbols-only`). -/
 def runJsSymbolsOnly (s : SettingsManager) (srcDir : System.FilePath) : IO JsSymInfo := do
