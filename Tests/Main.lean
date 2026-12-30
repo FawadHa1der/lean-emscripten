@@ -3493,6 +3493,25 @@ def testPr56ReviewFixes (r : TestRunner) : IO Unit := do
   r.check "PR56 R3: tableInitExprs rejects reference to defined (non-imported) global 0"
     (!(Wasm.Spec.validateWasmModule mTblInitDefGlobal).isOk)
 
+  -- Upstream #28656 / #28643: Source Map v3 VLQ fail-closed validation & ';' line reset
+  r.check "sourcemap#28656: empty mappings string is valid"
+    ((Tools.parseSourceMapJson "{\"version\":3,\"sources\":[\"a.c\"],\"mappings\":\"\"}").isOk)
+  r.check "sourcemap#28656: rejects Base64 '=' padding in VLQ mappings"
+    (!(Tools.parseSourceMapJson "{\"version\":3,\"sources\":[\"a.c\"],\"mappings\":\"AAAA,====\"}").isOk)
+  r.check "sourcemap#28656: rejects truncated continuation VLQ digit 'g'"
+    (!(Tools.parseSourceMapJson "{\"version\":3,\"sources\":[\"a.c\"],\"mappings\":\"AAAA,g\"}").isOk)
+  r.check "sourcemap#28656: rejects non-string mappings field"
+    (!(Tools.parseSourceMapJson "{\"version\":3,\"sources\":[\"a.c\"],\"mappings\":123}").isOk)
+  match Tools.parseSourceMapJson "{\"version\":3,\"sources\":[\"a.c\"],\"mappings\":\"IAAA;EACA\"}" with
+  | .ok psm =>
+    -- Line 0: genCol=4 (I=4), line 1: genCol reset to 0 then +2 (E=2) at srcLine=1 -> line 2
+    let e2 := psm.lookup 2
+    let e4 := psm.lookup 4
+    r.check "sourcemap#28656: ';' resets generated column to 0 per Source Map v3 spec"
+      ((e2.map (·.line) == some 2) && (e4.map (·.line) == some 1))
+  | .error _ =>
+    r.check "sourcemap#28656: valid multi-line mappings parsed" false
+
 def main : IO UInt32 := do
   let r : TestRunner := { passed := ← IO.mkRef 0, failed := ← IO.mkRef 0 }
   testEncodings r

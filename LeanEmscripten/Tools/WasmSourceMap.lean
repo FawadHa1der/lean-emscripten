@@ -52,46 +52,79 @@ def unescapeDwarfOctal (s : String) : String := Id.run do
       i := i + 1
   return String.fromUTF8! (ByteArray.mk bytes)
 
+/-- Pure decoding state for Source Map v3 VLQ mappings (`upstream #28656`, `#28643`). -/
+structure SourceMapDecodeState where
+  genCol  : Int := 0
+  srcIdx  : Int := 0
+  srcLine : Int := 0
+  srcCol  : Int := 0
+  entries : Std.TreeMap Nat SourceMapEntry compare := {}
+  deriving Inhabited
+
+/-- Decode comma-separated VLQ segments within a single Source Map v3 line.
+    Fails closed (`.error`) on any invalid Base64-VLQ segment (e.g. `'='` padding,
+    non-Base64 chars, or truncated continuation digits) instead of silently ignoring it. -/
+def parseSourceMapLineSegs (sourcesArr : Array String) (st : SourceMapDecodeState) :
+    List String → Except String SourceMapDecodeState
+  | [] => .ok st
+  | seg :: rest =>
+    if seg.isEmpty then
+      parseSourceMapLineSegs sourcesArr st rest
+    else
+      match Encoding.decodeVlqSegment seg with
+      | none => .error s!"invalid Base64-VLQ segment '{seg}'"
+      | some vals =>
+        let st' :=
+          match vals with
+          | dGenCol :: dSrcIdx :: dSrcLine :: dSrcCol :: _ =>
+            let genCol'  := st.genCol + dGenCol
+            let srcIdx'  := st.srcIdx + dSrcIdx
+            let srcLine' := st.srcLine + dSrcLine
+            let srcCol'  := st.srcCol + dSrcCol
+            let entries' :=
+              if genCol' >= 0 && srcIdx' >= 0 then
+                let addr := genCol'.toNat
+                let file := sourcesArr.getD srcIdx'.toNat ""
+                st.entries.insert addr {
+                  address := addr
+                  file := file
+                  line := (max 0 srcLine').toNat + 1
+                  column := (max 0 srcCol').toNat + 1
+                }
+              else st.entries
+            { genCol := genCol', srcIdx := srcIdx', srcLine := srcLine', srcCol := srcCol', entries := entries' }
+          | dGenCol :: _ =>
+            { st with genCol := st.genCol + dGenCol }
+          | [] => st
+        parseSourceMapLineSegs sourcesArr st' rest
+
+/-- Decode `;`-separated Source Map v3 mapping lines (resetting `genCol := 0` per line per spec). -/
+def parseSourceMapLines (sourcesArr : Array String) (st : SourceMapDecodeState) :
+    List String → Except String SourceMapDecodeState
+  | [] => .ok st
+  | line :: rest =>
+    match parseSourceMapLineSegs sourcesArr { st with genCol := 0 } (line.splitOn ",") with
+    | .error e => .error e
+    | .ok st' => parseSourceMapLines sourcesArr st' rest
+
+/-- Parse a complete Source Map v3 `"mappings"` string into an offset-indexed `TreeMap`. -/
+def parseSourceMapMappings (sourcesArr : Array String) (mappingsStr : String) :
+    Except String (Std.TreeMap Nat SourceMapEntry compare) :=
+  match parseSourceMapLines sourcesArr {} (mappingsStr.splitOn ";") with
+  | .ok st => .ok st.entries
+  | .error e => .error e
+
 /-- Parse a Source Map v3 JSON string into a `ParsedSourceMap` with `Std.TreeMap` floor lookup! -/
 def parseSourceMapJson (jsonStr : String) : Except String ParsedSourceMap := do
   let j ← Lean.Json.parse jsonStr
   let sourcesArr : Array String := match j.getObjVal? "sources" with
     | .ok (.arr xs) => xs.map fun x => match x with | .str s => s | _ => ""
     | _ => #[]
-  let mappingsStr : String := match j.getObjVal? "mappings" with
-    | .ok (.str s) => s
-    | _ => ""
-
-  let mut tree : Std.TreeMap Nat SourceMapEntry compare := {}
-  let mut genCol : Int := 0
-  let mut srcIdx : Int := 0
-  let mut srcLine : Int := 0
-  let mut srcCol : Int := 0
-
-  -- Wasm source maps put all mappings on line 0 separated by `,`
-  let segs := (mappingsStr.replace ";" ",").splitOn ","
-  for seg in segs do
-    if seg.isEmpty then continue
-    match Encoding.decodeVlqSegment seg with
-    | some vals =>
-      let arr := vals.toArray
-      if arr.size >= 1 then
-        genCol := genCol + arr[0]!
-      if arr.size >= 4 then
-        srcIdx := srcIdx + arr[1]!
-        srcLine := srcLine + arr[2]!
-        srcCol := srcCol + arr[3]!
-        if genCol >= 0 && srcIdx >= 0 then
-          let addr := genCol.toNat
-          let file := sourcesArr.getD srcIdx.toNat ""
-          let entry : SourceMapEntry := {
-            address := addr
-            file := file
-            line := (max 0 srcLine).toNat + 1
-            column := (max 0 srcCol).toNat + 1
-          }
-          tree := tree.insert addr entry
-    | none => pure ()
+  let mappingsStr : String ← match j.getObjVal? "mappings" with
+    | .ok (.str s) => .ok s
+    | .ok _ => .error "source map 'mappings' field must be a string"
+    | .error _ => .ok ""
+  let tree ← parseSourceMapMappings sourcesArr mappingsStr
   return { sources := sourcesArr, entries := tree }
 
 /-- Look up the closest source location at or before Wasm byte offset `addr` using `TreeMap.getEntryLE?`. -/

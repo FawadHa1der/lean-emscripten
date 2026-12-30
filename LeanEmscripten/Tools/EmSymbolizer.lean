@@ -124,7 +124,8 @@ def symbolizeAddress (cfg : Config) (wasmPath : System.FilePath) (addr : Nat)
           let fnName := (symbolizeViaNameSection rawBytes m fileRelAddr false).getD "??"
           return some s!"{fnName}\n{entry.file}:{entry.line}:{entry.column}"
         | none => return none
-      | .error _ => return none
+      | .error e =>
+        throw (IO.userError s!"failed to parse source map '{mp}': {e}")
 
   let tryNames : IO (Option String) :=
     return (symbolizeViaNameSection rawBytes m addr isCodeRel).map fun nm => s!"{nm}\n??:0:0"
@@ -188,8 +189,12 @@ def runEmSymbolizer (cfg : Config) (args : Array String) : IO UInt32 := do
     let addrStr := positional[j]!
     match parseAddress addrStr with
     | some addr =>
-      let res ← symbolizeAddress cfg wasmPath addr source extraFile addrType
-      IO.println res
+      try
+        let res ← symbolizeAddress cfg wasmPath addr source extraFile addrType
+        IO.println res
+      catch e =>
+        IO.eprintln s!"emsymbolizer: error: {e}"
+        return 1
     | none =>
       IO.eprintln s!"emsymbolizer: error: invalid address '{addrStr}'"
       return 1

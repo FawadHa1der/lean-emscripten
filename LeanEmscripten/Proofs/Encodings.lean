@@ -637,4 +637,41 @@ theorem parseRadixNat_prod_sound :
       List.foldl_append, List.foldl_cons, List.foldl_nil]
   all_goals decide
 
+-- ============================================================================
+-- Theorem 46: VLQ Malformed Padding & Truncated Continuation Rejection (#28656)
+-- ============================================================================
+
+/-- **Theorem 46 (`decodeVlqNatList` & `decodeVlqSegment` Fail-Closed on Invalid/Truncated VLQ, upstream `#28656`, `#28643`)**:
+Directly over production `Encoding.decodeVlqNatList` and `Encoding.decodeVlqSegment`:
+1. Any non-Base64 leading character `c` (`charToVlqDigit c = none`, e.g. `'='` padding) makes
+   `decodeVlqNatList (c :: rest) = none` and `decodeVlqSegment (String.ofList (c :: rest)) = none`
+   for EVERY tail `rest : List Char`.
+2. Any lone continuation character `c` (`charToVlqDigit c = some d` with `d ≥ 32`, e.g. `'g'` = 32)
+   with no trailing digit makes `decodeVlqNatList [c] = none` and `decodeVlqSegment (String.singleton c) = none`! -/
+theorem decodeVlq_rejects_invalid_and_truncated :
+    (∀ (c : Char) (rest : List Char), charToVlqDigit c = none →
+      decodeVlqNatList (c :: rest) = none ∧
+      decodeVlqSegment (String.ofList (c :: rest)) = none) ∧
+    (∀ (c : Char) (d : Nat), charToVlqDigit c = some d → d ≥ 32 →
+      decodeVlqNatList [c] = none ∧
+      decodeVlqSegment (String.singleton c) = none) ∧
+    (charToVlqDigit '=' = none ∧ decodeVlqSegment "====" = none ∧ decodeVlqSegment "g" = none) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro c rest hNone
+    have hNat : decodeVlqNatList (c :: rest) = none := by
+      simp [decodeVlqNatList, hNone]
+    refine ⟨hNat, ?_⟩
+    unfold decodeVlqSegment
+    rw [String.toList_ofList]
+    simp [decodeVlqSegment.go, decodeVlqIntList, hNat]
+  · intro c d hSome hGe
+    have hNotLt : ¬ (d < 32) := by omega
+    have hNat : decodeVlqNatList [c] = none := by
+      simp [decodeVlqNatList, hSome, hNotLt]
+    refine ⟨hNat, ?_⟩
+    unfold decodeVlqSegment
+    rw [String.toList_singleton]
+    simp [decodeVlqSegment.go, decodeVlqIntList, hNat]
+  · refine ⟨by decide, by decide, by decide⟩
+
 end LeanEmscripten.Proofs
