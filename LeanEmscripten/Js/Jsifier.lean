@@ -111,11 +111,11 @@ private def calcImplicitDeps (code : String) (libMap : Std.HashMap String LibSym
 def runJsSymbolsOnly (s : SettingsManager) (srcDir : System.FilePath) : IO JsSymInfo := do
   let env ← JsScope.mkRoot
   installStdJsBuiltins env
-  let cts ← CompileTimeState.init srcDir s
+  let cts ← CompileTimeState.init srcDir s (emitWarnings := false)
   hydrateSettingsIntoEnv env s
   loadStructInfoIntoEnv env srcDir (s.getBool "MEMORY64")
   installParseTools env cts
-  let libFiles := calculateLibraries s srcDir
+  let libFiles ← calculateLibrariesIO s srcDir
   let libMap ← loadAllLibraries env cts libFiles
 
   let mut asyncFuncs : Array String := #[]
@@ -200,7 +200,7 @@ def runJsify (s : SettingsManager) (srcDir : System.FilePath) : IO (String × Fo
         out := out ++ "\n// include: " ++ f ++ "\n" ++ txt ++ "\n// end include: " ++ f ++ "\n"
     return .str out
 
-  let libFiles := calculateLibraries s srcDir
+  let libFiles ← calculateLibrariesIO s srcDir
   let mut libMap ← loadAllLibraries env cts libFiles
 
   -- Determine root JS symbols to include

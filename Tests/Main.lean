@@ -3493,6 +3493,22 @@ def testPr56ReviewFixes (r : TestRunner) : IO Unit := do
   r.check "PR56 R3: tableInitExprs rejects reference to defined (non-imported) global 0"
     (!(Wasm.Spec.validateWasmModule mTblInitDefGlobal).isOk)
 
+  -- Upstream #26577: local `--js-library lib*.js` preference + single `#warning` emission
+  let fakeSysLib := System.FilePath.mk "/emsdk/src/lib"
+  r.checkEq "jslib#26577: existing local liba.js is NOT redirected to sysLibDir"
+    (Js.selectUserJsLibraryPath fakeSysLib "liba.js" true)
+    (System.FilePath.mk "liba.js")
+  r.checkEq "jslib#26577: existing local library_custom.js is NOT redirected to sysLibDir"
+    (Js.selectUserJsLibraryPath fakeSysLib "library_custom.js" true)
+    (System.FilePath.mk "library_custom.js")
+  r.checkEq "jslib#26577: non-local nodefs.js resolves to sysLibDir/libnodefs.js"
+    (Js.selectUserJsLibraryPath fakeSysLib "nodefs.js" false)
+    (fakeSysLib / "libnodefs.js")
+  r.check "jslib#26577: shouldEmitPreprocessorWarning suppresses when emitWarnings=false"
+    (!Js.shouldEmitPreprocessorWarning true false &&
+     !Js.shouldEmitPreprocessorWarning false true &&
+     Js.shouldEmitPreprocessorWarning true true)
+
 def main : IO UInt32 := do
   let r : TestRunner := { passed := ← IO.mkRef 0, failed := ← IO.mkRef 0 }
   testEncodings r
