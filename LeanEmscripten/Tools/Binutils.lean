@@ -26,21 +26,85 @@ def runEmnm (cfg : Config) (args : Array String) : IO UInt32 := do
 def runEmdwp (cfg : Config) (args : Array String) : IO UInt32 := do
   execProcess cfg (cfg.llvmTool "llvm-dwp") args
 
+/-- Check whether `emstrip` CLI flags explicitly request removing custom section `secName`
+    (via `-R <sec>`, `-R<sec>`, `-R=<sec>`, `--remove-section <sec>`, or `--remove-section=<sec>`). -/
+def emstripExplicitlyRemovesSectionList (secName : String) : List String → Bool
+  | [] => false
+  | "--" :: _ => false
+  | a :: rest =>
+    if a == "-R" || a == "--remove-section" then
+      match rest with
+      | v :: tail => (v == secName) || emstripExplicitlyRemovesSectionList secName tail
+      | [] => false
+    else if a == ("-R" ++ secName) || a == ("-R=" ++ secName) || a == ("--remove-section=" ++ secName) then
+      true
+    else
+      emstripExplicitlyRemovesSectionList secName rest
+
+/-- Check whether `emstrip` CLI flags already keep custom section `secName`
+    (via `--keep-section <sec>` or `--keep-section=<sec>`). -/
+def emstripExplicitlyKeepsSectionList (secName : String) : List String → Bool
+  | [] => false
+  | "--" :: _ => false
+  | a :: rest =>
+    if a == "--keep-section" then
+      match rest with
+      | v :: tail => (v == secName) || emstripExplicitlyKeepsSectionList secName tail
+      | [] => false
+    else if a == ("--keep-section=" ++ secName) then
+      true
+    else
+      emstripExplicitlyKeepsSectionList secName rest
+
+/-- Check whether `emstrip` CLI flags are a help/version query or `--only-keep-debug`
+    where injecting `--keep-section=dylink.0` would be inappropriate. -/
+def emstripSkipKeepDylinkList : List String → Bool
+  | [] => false
+  | "--" :: _ => false
+  | a :: rest =>
+    if a == "-h" || a == "--help" || a == "-V" || a == "--version" || a == "--only-keep-debug" then
+      true
+    else
+      emstripSkipKeepDylinkList rest
+
+/--
+Finalize `llvm-strip` argument list for `emstrip`: preserves the WebAssembly dynamic-linking
+`dylink.0` custom section by default (upstream `emscripten#26563`) unless the caller
+explicitly removes `dylink.0`, already keeps it, passes `--only-keep-debug`, or queries
+`--help`/`--version`. Directly proved in `Proofs/DriverAndAbi.lean`.
+-/
+def finalizeEmstripArgs (mapped : Array String) : Array String :=
+  let ls := mapped.toList
+  if ls.isEmpty ||
+     emstripSkipKeepDylinkList ls ||
+     emstripExplicitlyRemovesSectionList "dylink.0" ls ||
+     emstripExplicitlyKeepsSectionList "dylink.0" ls then
+    mapped
+  else
+    #["--keep-section=dylink.0"] ++ mapped
+
 /--
 `emstrip` — wraps LLVM `llvm-strip`; transparently maps positional `.js`/`.mjs`/`.html` targets
-to their companion `.wasm` binary while preserving flag-value pairs (`-o FILE`, `-N SYM`, `#43`).
+to their companion `.wasm` binary while preserving flag-value pairs (`-o FILE`, `-N SYM`, `#43`)
+and keeping the `dylink.0` custom section by default so `SIDE_MODULE=1` binaries remain linkable.
 -/
 def runEmstrip (cfg : Config) (args : Array String) : IO UInt32 := do
   let valueFlags : Array String := #[
-    "-o", "-K", "-N", "-R", "--keep-symbol", "--strip-symbol", "--remove-section", "--keep-section"
+    "-o", "-K", "-N", "-R", "-j", "-O", "-I", "-F",
+    "--keep-symbol", "--strip-symbol", "--remove-section", "--keep-section",
+    "--only-section", "--output-target", "--input-target", "--target"
   ]
   let mut mapped : Array String := Array.mkEmpty args.size
   let mut expectFlagVal := false
+  let mut afterDashDash := false
   for a in args do
     if expectFlagVal then
       mapped := mapped.push a
       expectFlagVal := false
-    else if a.startsWith "-" then
+    else if !afterDashDash && a == "--" then
+      mapped := mapped.push a
+      afterDashDash := true
+    else if !afterDashDash && a.startsWith "-" then
       mapped := mapped.push a
       if valueFlags.contains a then expectFlagVal := true
     else
@@ -53,7 +117,7 @@ def runEmstrip (cfg : Config) (args : Array String) : IO UInt32 := do
           mapped := mapped.push a
       else
         mapped := mapped.push a
-  execProcess cfg (cfg.llvmTool "llvm-strip") mapped
+  execProcess cfg (cfg.llvmTool "llvm-strip") (finalizeEmstripArgs mapped)
 
 /--
 `emsize` — wraps LLVM `llvm-size` (port of `emsize.py`).

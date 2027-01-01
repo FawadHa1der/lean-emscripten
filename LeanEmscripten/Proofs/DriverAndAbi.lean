@@ -2,6 +2,7 @@ import LeanEmscripten.AbiFingerprint
 import LeanEmscripten.Cmdline
 import LeanEmscripten.Driver.Emcc
 import LeanEmscripten.SystemLibs
+import LeanEmscripten.Tools.Binutils
 
 namespace LeanEmscripten.Proofs
 
@@ -537,5 +538,105 @@ theorem libstandalonewasm_defines_complete (memGrow isPure nocatch : Bool)
     (nocatch = true → "-DEMSCRIPTEN_NOCATCH" ∈ fs) := by
   cases memGrow <;> cases isPure <;> cases nocatch <;>
     simp [libstandalonewasmExtraCflags]
+
+/-- **Theorem DA-9a (`emstrip` Preserves `dylink.0` by Default, upstream `#26563`)**:
+For EVERY non-empty argument list `args` that does not query help/version/`--only-keep-debug`,
+explicitly remove `dylink.0`, or already keep `dylink.0`, `Tools.finalizeEmstripArgs args`
+prepends `"--keep-section=dylink.0"` so `SIDE_MODULE=1` binaries remain linkable after stripping. -/
+theorem finalizeEmstripArgs_preserves_dylink_by_default (args : Array String)
+    (hNonEmpty : args.toList.isEmpty = false)
+    (hNoSkip : Tools.emstripSkipKeepDylinkList args.toList = false)
+    (hNoRem : Tools.emstripExplicitlyRemovesSectionList "dylink.0" args.toList = false)
+    (hNoKeep : Tools.emstripExplicitlyKeepsSectionList "dylink.0" args.toList = false) :
+    "--keep-section=dylink.0" ∈ (Tools.finalizeEmstripArgs args).toList := by
+  unfold Tools.finalizeEmstripArgs
+  simp [hNonEmpty, hNoSkip, hNoRem, hNoKeep]
+
+/-- **Theorem DA-9b (`emstrip` Respects Explicit `dylink.0` Removal, upstream `#26563`)**:
+Whenever the caller explicitly requests removing `dylink.0`, `Tools.finalizeEmstripArgs`
+returns `args` unchanged without injecting `--keep-section=dylink.0`. -/
+theorem finalizeEmstripArgs_respects_explicit_remove (args : Array String)
+    (hRem : Tools.emstripExplicitlyRemovesSectionList "dylink.0" args.toList = true) :
+    Tools.finalizeEmstripArgs args = args := by
+  unfold Tools.finalizeEmstripArgs
+  simp [hRem]
+
+/-- **Theorem DA-9c (`emstripExplicitlyRemovesSectionList` Recognizes All Removal Flag Forms)**:
+For any non-empty section name `sec` and any trailing arguments `tail`, `-R <sec>`,
+`--remove-section <sec>`, `--remove-section=<sec>`, `-R<sec>`, and `-R=<sec>` at the head
+are universally detected as explicit removal. -/
+theorem emstripExplicitlyRemovesSectionList_forms (sec : String) (tail : List String)
+    (hNonEmpty : sec ≠ "") :
+    Tools.emstripExplicitlyRemovesSectionList sec ("-R" :: sec :: tail) = true ∧
+    Tools.emstripExplicitlyRemovesSectionList sec ("--remove-section" :: sec :: tail) = true ∧
+    Tools.emstripExplicitlyRemovesSectionList sec (("--remove-section=" ++ sec) :: tail) = true ∧
+    Tools.emstripExplicitlyRemovesSectionList sec (("-R" ++ sec) :: tail) = true ∧
+    Tools.emstripExplicitlyRemovesSectionList sec (("-R=" ++ sec) :: tail) = true := by
+  have hNeList : ∀ a b : String, a.toList ≠ b.toList → a ≠ b := fun _ _ h heq => h (congrArg String.toList heq)
+  have hEq1 : "--remove-section=" ++ sec ≠ "--" := hNeList _ _ (by simp [String.toList_append])
+  have hEq2 : "--remove-section=" ++ sec ≠ "-R" := hNeList _ _ (by simp [String.toList_append])
+  have hEq3 : "--remove-section=" ++ sec ≠ "--remove-section" := by
+    intro h
+    have hl := congrArg String.length h
+    have : "--remove-section=".length = 17 := rfl
+    have : "--remove-section".length = 16 := rfl
+    simp [String.length_append] at hl; omega
+  have hR1 : "-R" ++ sec ≠ "--" := hNeList _ _ (by simp [String.toList_append])
+  have hR2 : "-R" ++ sec ≠ "-R" := by
+    intro h
+    have hl := congrArg String.toList h
+    simp [String.toList_append] at hl
+    exact hNonEmpty (by cases sec; simp_all)
+  have hR3 : "-R" ++ sec ≠ "--remove-section" := hNeList _ _ (by simp [String.toList_append])
+  have hRe1 : "-R=" ++ sec ≠ "--" := hNeList _ _ (by simp [String.toList_append])
+  have hRe2 : "-R=" ++ sec ≠ "-R" := hNeList _ _ (by simp [String.toList_append])
+  have hRe3 : "-R=" ++ sec ≠ "--remove-section" := hNeList _ _ (by simp [String.toList_append])
+  refine ⟨by simp [Tools.emstripExplicitlyRemovesSectionList],
+          by simp [Tools.emstripExplicitlyRemovesSectionList], ?_, ?_, ?_⟩
+  · rw [Tools.emstripExplicitlyRemovesSectionList.eq_def]
+    split
+    · contradiction
+    · next heq => exact absurd (List.cons.inj heq).1 hEq1
+    · next a' rest' _ heq => cases heq; simp [hEq2, hEq3]
+  · rw [Tools.emstripExplicitlyRemovesSectionList.eq_def]
+    split
+    · contradiction
+    · next heq => exact absurd (List.cons.inj heq).1 hR1
+    · next a' rest' _ heq => cases heq; simp [hR2, hR3]
+  · rw [Tools.emstripExplicitlyRemovesSectionList.eq_def]
+    split
+    · contradiction
+    · next heq => exact absurd (List.cons.inj heq).1 hRe1
+    · next a' rest' _ heq => cases heq; simp [hRe2, hRe3]
+
+/-- **Theorem DA-9d (`Tools.finalizeEmstripArgs` Is Universally Idempotent)**:
+For EVERY argument array `args`, applying `finalizeEmstripArgs` twice produces the exact
+same array as applying it once (never duplicating `--keep-section=dylink.0`). -/
+theorem finalizeEmstripArgs_idempotent (args : Array String) :
+    Tools.finalizeEmstripArgs (Tools.finalizeEmstripArgs args) = Tools.finalizeEmstripArgs args := by
+  by_cases hc :
+      (args.toList.isEmpty || Tools.emstripSkipKeepDylinkList args.toList ||
+       Tools.emstripExplicitlyRemovesSectionList "dylink.0" args.toList ||
+       Tools.emstripExplicitlyKeepsSectionList "dylink.0" args.toList) = true
+  · have h1 : Tools.finalizeEmstripArgs args = args := by
+      unfold Tools.finalizeEmstripArgs; simp only [hc, ↓reduceIte]
+    rw [h1, h1]
+  · have hcf :
+        (args.toList.isEmpty || Tools.emstripSkipKeepDylinkList args.toList ||
+         Tools.emstripExplicitlyRemovesSectionList "dylink.0" args.toList ||
+         Tools.emstripExplicitlyKeepsSectionList "dylink.0" args.toList) = false :=
+      Bool.eq_false_iff.mpr hc
+    have h1 : Tools.finalizeEmstripArgs args = #["--keep-section=dylink.0"] ++ args := by
+      unfold Tools.finalizeEmstripArgs; simp only [hcf, Bool.false_eq_true, ↓reduceIte]
+    rw [h1]
+    unfold Tools.finalizeEmstripArgs
+    have hKeep :
+        Tools.emstripExplicitlyKeepsSectionList "dylink.0"
+          ((#["--keep-section=dylink.0"] ++ args).toList) = true := by
+      have hList : (#["--keep-section=dylink.0"] ++ args).toList = "--keep-section=dylink.0" :: args.toList := by
+        simp
+      rw [hList, Tools.emstripExplicitlyKeepsSectionList.eq_def]
+      simp
+    simp only [hKeep, Bool.or_true, ↓reduceIte]
 
 end LeanEmscripten.Proofs
