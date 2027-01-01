@@ -10,6 +10,7 @@ import LeanEmscripten.Link
 import LeanEmscripten.Tools.FilePackager
 import LeanEmscripten.Tools.WebIdlBinder
 import LeanEmscripten.Tools.Profiler
+import LeanEmscripten.Tools.WasmSourceMap
 import LeanEmscripten.Proofs.Security
 
 /-!
@@ -209,5 +210,92 @@ theorem renderEmProfileHtml_uses_verified_escapeHtml (n m : Nat) (payload : Stri
     unfold Js.Spec.escapeHtml at hc
     simpa [String.toList_ofList] using hc)
   exact ⟨hSafe.1, hSafe.2.1⟩
+
+-- ============================================================================
+-- JS-11 (upstream #28656 / #28643): Source Map v3 VLQ Fail-Closed Validation
+-- ============================================================================
+
+/-- **Theorem JS-11a (`parseSourceMapLineSegs` Fails Closed on ANY Invalid VLQ Segment, upstream `#28656`, `#28643`)**:
+For EVERY `sourcesArr`, initial state `st`, and segment list `segs`, if ANY non-empty segment
+`seg ∈ segs` fails `Encoding.decodeVlqSegment seg = none`, then `parseSourceMapLineSegs`
+NEVER returns `.ok` (`.isOk = false`)! -/
+theorem parseSourceMapLineSegs_rejects_invalid
+    (sourcesArr : Array String) (st : Tools.SourceMapDecodeState) (segs : List String)
+    (hBad : ∃ seg ∈ segs, seg.isEmpty = false ∧ Encoding.decodeVlqSegment seg = none) :
+    (Tools.parseSourceMapLineSegs sourcesArr st segs).isOk = false := by
+  induction segs generalizing st with
+  | nil =>
+    rcases hBad with ⟨_, hmem, _⟩; cases hmem
+  | cons s rest ih =>
+    rcases hBad with ⟨seg, hmem, hne, hnone⟩
+    simp only [List.mem_cons] at hmem
+    unfold Tools.parseSourceMapLineSegs
+    rcases hmem with rfl | hrest
+    · simp only [hne, Bool.false_eq_true, ↓reduceIte, hnone]
+      rfl
+    · by_cases he : s.isEmpty = true
+      · simp only [he, ↓reduceIte]
+        exact ih st ⟨seg, hrest, hne, hnone⟩
+      · simp only [he, Bool.false_eq_true, ↓reduceIte]
+        cases hdec : Encoding.decodeVlqSegment s with
+        | none => rfl
+        | some vals =>
+          exact ih _ ⟨seg, hrest, hne, hnone⟩
+
+/-- **Theorem JS-11b (`parseSourceMapMappings` Fails Closed Across Multi-Line Mappings)**:
+For EVERY `sourcesArr` and `mappingsStr`, if ANY `;`-delimited line contains ANY non-empty
+`,`-delimited segment whose Base64-VLQ decoding returns `none`, then `parseSourceMapMappings`
+ALWAYS fails closed (`.isOk = false`)! -/
+theorem parseSourceMapMappings_rejects_invalid_segment
+    (sourcesArr : Array String) (mappingsStr : String)
+    (hBad : ∃ line ∈ mappingsStr.splitOn ";",
+      ∃ seg ∈ line.splitOn ",", seg.isEmpty = false ∧ Encoding.decodeVlqSegment seg = none) :
+    (Tools.parseSourceMapMappings sourcesArr mappingsStr).isOk = false := by
+  have hLines : ∀ (st : Tools.SourceMapDecodeState) (lines : List String),
+      (∃ line ∈ lines, ∃ seg ∈ line.splitOn ",", seg.isEmpty = false ∧ Encoding.decodeVlqSegment seg = none) →
+      (Tools.parseSourceMapLines sourcesArr st lines).isOk = false := by
+    intro st lines
+    induction lines generalizing st with
+    | nil =>
+      intro h; rcases h with ⟨_, hmem, _⟩; cases hmem
+    | cons l ls ih =>
+      intro h
+      rcases h with ⟨line, hmem, hseg⟩
+      simp only [List.mem_cons] at hmem
+      unfold Tools.parseSourceMapLines
+      rcases hmem with rfl | hls
+      · have hFail := parseSourceMapLineSegs_rejects_invalid sourcesArr { st with genCol := 0 } (line.splitOn ",") hseg
+        cases hres : Tools.parseSourceMapLineSegs sourcesArr { st with genCol := 0 } (line.splitOn ",") with
+        | error e => rfl
+        | ok st' => rw [hres] at hFail; exact Bool.noConfusion hFail
+      · cases hres : Tools.parseSourceMapLineSegs sourcesArr { st with genCol := 0 } (l.splitOn ",") with
+        | error e => rfl
+        | ok st' => exact ih st' ⟨line, hls, hseg⟩
+  unfold Tools.parseSourceMapMappings
+  have hFail := hLines {} (mappingsStr.splitOn ";") hBad
+  cases hres : Tools.parseSourceMapLines sourcesArr {} (mappingsStr.splitOn ";") with
+  | error e => rfl
+  | ok st => rw [hres] at hFail; exact Bool.noConfusion hFail
+
+private theorem empty_splitOn_nonempty (sep : String) (hne : (sep == "") = false) :
+    "".splitOn sep = [""] := by
+  unfold String.splitOn
+  simp only [hne, Bool.false_eq_true, ↓reduceIte]
+  rw [String.splitOnAux.eq_1]
+  have h1 : String.Pos.Raw.atEnd "" 0 = true := by decide
+  have h2 : String.Pos.Raw.extract "" 0 0 = "" := by decide
+  simp [h1, h2]
+
+/-- **Theorem JS-11c (`parseSourceMapMappings` Accepts Empty `"mappings": ""`)**:
+For EVERY `sourcesArr : Array String`, an empty mappings string `""` succeeds cleanly with an empty `TreeMap`. -/
+theorem parseSourceMapMappings_empty_ok (sourcesArr : Array String) :
+    (Tools.parseSourceMapMappings sourcesArr "").isOk = true := by
+  have hEmpty := empty_splitOn_nonempty ";" (by decide)
+  have hEmpty2 := empty_splitOn_nonempty "," (by decide)
+  unfold Tools.parseSourceMapMappings
+  rw [hEmpty]
+  unfold Tools.parseSourceMapLines
+  rw [hEmpty2]
+  simp [Tools.parseSourceMapLineSegs, Tools.parseSourceMapLines, Except.isOk, Except.toBool]
 
 end LeanEmscripten.Proofs.JsCoreAndTools
