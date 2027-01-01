@@ -3493,6 +3493,20 @@ def testPr56ReviewFixes (r : TestRunner) : IO Unit := do
   r.check "PR56 R3: tableInitExprs rejects reference to defined (non-imported) global 0"
     (!(Wasm.Spec.validateWasmModule mTblInitDefGlobal).isOk)
 
+  -- Upstream #27723: -no-pthread / -mno-pthread / -sUSE_PTHREADS=0 negation
+  let stPt := (default : SettingsManager).setRaw "PTHREADS" (.bool true)
+    |>.setRaw "SHARED_MEMORY" (.bool true)
+  let stNeg := applyPthreadNegation stPt
+  r.check "pthread#27723: applyPthreadNegation disables PTHREADS" (!stNeg.getBool "PTHREADS")
+  r.check "pthread#27723: applyPthreadNegation clears implicit SHARED_MEMORY" (!stNeg.getBool "SHARED_MEMORY")
+  let stExplicitSm := { stPt with userSettings := stPt.userSettings.insert "SHARED_MEMORY" "1" }
+  let stNegSm := applyPthreadNegation stExplicitSm
+  r.check "pthread#27723: applyPthreadNegation preserves explicit SHARED_MEMORY=1"
+    (!stNegSm.getBool "PTHREADS" && stNegSm.getBool "SHARED_MEMORY")
+  r.checkEq "pthread#27723: stripPthreadArgs strips all -pthread occurrences"
+    (stripPthreadArgs #["-O2", "-pthread", "foo.c", "-pthread"])
+    #["-O2", "foo.c"]
+
 def main : IO UInt32 := do
   let r : TestRunner := { passed := ← IO.mkRef 0, failed := ← IO.mkRef 0 }
   testEncodings r
