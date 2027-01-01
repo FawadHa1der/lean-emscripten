@@ -333,4 +333,58 @@ theorem syslibs_sjlj_abi_sound (s : SettingsManager) :
     have hf : (s.getStr "SUPPORT_LONGJMP" == "wasm") = false := beq_false_of_ne hne
     simp [hf]
 
+/-- **Theorem 66a (`syslibReproducibleFlags` Covers All Host Roots, upstream `#28305`)**:
+For EVERY `(emRoot, cacheRoot, tmpDir?)`, `syslibReproducibleFlags` unconditionally emits:
+1. `-fdebug-compilation-dir=/emsdk/emscripten` (preventing host CWD leakage into `DW_AT_comp_dir`)
+2. `-ffile-prefix-map=<emRoot>=/emsdk/emscripten`
+3. `-ffile-prefix-map=<cacheRoot>=/emsdk/cache` (covering secondary caches outside the SDK)
+4. `-ffile-prefix-map=<td>=/emsdk/emscripten` whenever `tmpDir? = some td`. -/
+theorem syslibReproducibleFlags_covers_all_roots (emRoot cacheRoot : System.FilePath)
+    (tmpDir? : Option System.FilePath) :
+    let fs := (syslibReproducibleFlags emRoot cacheRoot tmpDir?).toList
+    "-fdebug-compilation-dir=/emsdk/emscripten" ∈ fs ∧
+    s!"-ffile-prefix-map={emRoot}=/emsdk/emscripten" ∈ fs ∧
+    s!"-ffile-prefix-map={cacheRoot}=/emsdk/cache" ∈ fs ∧
+    (∀ td, tmpDir? = some td → s!"-ffile-prefix-map={td}=/emsdk/emscripten" ∈ fs) := by
+  cases tmpDir? with
+  | none => simp [syslibReproducibleFlags]
+  | some td => simp [syslibReproducibleFlags]
+
+/-- **Theorem 66b (`syslibReproducibleFlags` Cache Rule Precedence)**:
+`cacheRoot`'s `-ffile-prefix-map` always appears AFTER `emRoot`'s rule so that when the cache
+lives inside `emRoot` (e.g. `<emRoot>/cache`), Clang's last-matching-prefix rule maps cache
+headers identically to `/emsdk/cache` as for an external secondary cache. -/
+theorem syslibReproducibleFlags_cache_after_sdk (emRoot cacheRoot : System.FilePath)
+    (tmpDir? : Option System.FilePath) :
+    (syslibReproducibleFlags emRoot cacheRoot tmpDir?)[1]? =
+      some s!"-ffile-prefix-map={emRoot}=/emsdk/emscripten" ∧
+    (syslibReproducibleFlags emRoot cacheRoot tmpDir?)[2]? =
+      some s!"-ffile-prefix-map={cacheRoot}=/emsdk/cache" := by
+  cases tmpDir? <;> simp [syslibReproducibleFlags]
+
+/-- **Theorem 66c (`relativizeUnderRoot` Strips Host SDK Prefix)**:
+For any non-trailing-slash `root` and relative subpath `rel`, `relativizeUnderRoot root (root ++ "/" ++ rel)`
+recovers `rel` verbatim (keeping Clang/LTO `ModuleID` independent of the host SDK location). -/
+theorem relativizeUnderRoot_strips_prefix (root rel : String)
+    (hNoSlash : root.endsWith "/" = false) :
+    relativizeUnderRoot root (root ++ "/" ++ rel) = rel := by
+  have hpfx : (if root.endsWith "/" = true then root else root ++ "/") = root ++ "/" := by
+    simp [hNoSlash]
+  have hSw : (root ++ "/" ++ rel).startsWith (root ++ "/") = true := by
+    rw [String.startsWith_string_iff]
+    exact ⟨rel.toList, by simp [String.toList_append]⟩
+  unfold relativizeUnderRoot
+  dsimp only
+  rw [hpfx, hSw]
+  simp only [↓reduceIte]
+  apply String.toList_injective
+  unfold strDrop
+  have hCopy : ((root ++ "/" ++ rel).drop (root ++ "/").length).toString =
+      ((root ++ "/" ++ rel).drop (root ++ "/").length).copy := rfl
+  rw [hCopy, String.toList_copy_drop]
+  have hList : (root ++ "/" ++ rel).toList = (root ++ "/").toList ++ rel.toList := by
+    simp [String.toList_append]
+  have hLen : (root ++ "/").length = (root ++ "/").toList.length := (String.length_toList).symm
+  rw [hList, hLen, List.drop_left]
+
 end LeanEmscripten.Proofs
