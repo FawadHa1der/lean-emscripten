@@ -3493,6 +3493,26 @@ def testPr56ReviewFixes (r : TestRunner) : IO Unit := do
   r.check "PR56 R3: tableInitExprs rejects reference to defined (non-imported) global 0"
     (!(Wasm.Spec.validateWasmModule mTblInitDefGlobal).isOk)
 
+  -- Upstream #18745 + growableHeap composition: Atomics.* and (growMemViews(), HEAP*) instrumentation
+  let atomAsan := Js.runHeapTransform "function f(p){return Atomics.load(HEAP32, p>>2);}" .asanify
+  r.check "asan#18745: Atomics.load instrumented with _asan_js_check_index + ___asan_loadN"
+    (strContainsSubstr atomAsan "_asan_js_check_index(HEAP32" && strContainsSubstr atomAsan "___asan_loadN")
+  let atomStoreAsan := Js.runHeapTransform "function f(p,v){Atomics.store(HEAP32, p>>2, v);}" .asanify
+  r.check "asan#18745: Atomics.store instrumented with _asan_js_check_index + ___asan_storeN"
+    (strContainsSubstr atomStoreAsan "_asan_js_check_index(HEAP32" && strContainsSubstr atomStoreAsan "___asan_storeN")
+  let atomRmwAsan := Js.runHeapTransform "function f(p,v){return Atomics.compareExchange(HEAP32, p>>2, 0, v);}" .asanify
+  r.check "asan#18745: Atomics.compareExchange instrumented with _asan_js_check_index + ___asan_storeN"
+    (strContainsSubstr atomRmwAsan "_asan_js_check_index(HEAP32" && strContainsSubstr atomRmwAsan "___asan_storeN")
+  let atomSafe := Js.runHeapTransform "function f(p){return Atomics.load(HEAP32, p>>2);}" .safeHeap
+  r.check "asan#18745: Atomics.load instrumented with SAFE_HEAP_INDEX"
+    (strContainsSubstr atomSafe "SAFE_HEAP_INDEX(HEAP32" && strContainsSubstr atomSafe "\"loading\"")
+  let growThenSafe := Js.runHeapTransform (Js.runHeapTransform "function f(p){return HEAP32[p];}" .growableHeap) .safeHeap
+  r.check "asan#18745: growableHeap followed by safeHeap still instruments (growMemViews(), HEAP32)[p]"
+    (strContainsSubstr growThenSafe "growMemViews()" && strContainsSubstr growThenSafe "SAFE_HEAP_INDEX(HEAP32")
+  let growThenAsanAtom := Js.runHeapTransform (Js.runHeapTransform "function f(p){return Atomics.load(HEAP32, p);}" .growableHeap) .asanify
+  r.check "asan#18745: growableHeap followed by asanify still instruments Atomics.load((growMemViews(), HEAP32), p)"
+    (strContainsSubstr growThenAsanAtom "growMemViews()" && strContainsSubstr growThenAsanAtom "_asan_js_check_index(HEAP32")
+
 def main : IO UInt32 := do
   let r : TestRunner := { passed := ← IO.mkRef 0, failed := ← IO.mkRef 0 }
   testEncodings r

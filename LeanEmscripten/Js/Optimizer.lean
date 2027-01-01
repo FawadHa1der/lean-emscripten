@@ -16,7 +16,7 @@ private def charAt (cs : Array Char) (idx : Nat) : Char :=
   cs.getD idx '\x00'
 
 /-- Emscripten heap view names recognized by AST instrumentation passes. -/
-private def isEmscriptenHeapName (nm : String) : Bool :=
+def isEmscriptenHeapName (nm : String) : Bool :=
   nm == "HEAP8" || nm == "HEAPU8" || nm == "HEAP16" || nm == "HEAPU16" ||
   nm == "HEAP32" || nm == "HEAPU32" || nm == "HEAPF32" || nm == "HEAPF64" ||
   nm == "HEAP64" || nm == "HEAPU64"
@@ -45,6 +45,45 @@ inductive HeapTransformKind where
   | littleEndianHeap
   deriving BEq, Repr
 
+/-- Extract the underlying Emscripten heap view name from either a bare `HEAP*` identifier or
+    a `growableHeap`-wrapped `(growMemViews(), HEAP*)` sequence expression. -/
+def extractEmscriptenHeapView? : JsExpr → Option String
+  | .ident nm => if isEmscriptenHeapName nm then some nm else none
+  | .seq xs =>
+    match xs.toList with
+    | [.call (.ident "growMemViews") args false, .ident nm] =>
+      if args.isEmpty && isEmscriptenHeapName nm then some nm else none
+    | _ => none
+  | _ => none
+
+/-- Classify JS `Atomics.<prop>(heap, idx, ...)` memory operations (`false` = load, `true` = store/RMW). -/
+def atomicsHeapAccessIsWrite? : String → Option Bool
+  | "load" | "wait" | "waitAsync" => some false
+  | "store" | "add" | "sub" | "and" | "or" | "xor" | "exchange" | "compareExchange" => some true
+  | _ => none
+
+/-- Wrap a heap element index expression with the check required by `kind`. -/
+def wrapHeapIndex (kind : HeapTransformKind) (heapNm : String) (idx' : JsExpr) (isWrite : Bool) : JsExpr :=
+  match kind with
+  | .unsignPointers => .binary ">>>" idx' (.num 0.0 "0")
+  | .safeHeap =>
+    .call (.ident "SAFE_HEAP_INDEX")
+      #[(false, .ident heapNm), (false, idx'), (false, .str (if isWrite then "storing" else "loading"))] false
+  | .asanify =>
+    .call (.ident "_asan_js_check_index")
+      #[(false, .ident heapNm), (false, idx'), (false, .ident (if isWrite then "___asan_storeN" else "___asan_loadN"))] false
+  | _ => idx'
+
+private def wrapGrowSeqIfNeeded (obj inner : JsExpr) : JsExpr :=
+  match obj with
+  | .seq xs =>
+    match xs.toList with
+    | [.call (.ident "growMemViews") args false, _] =>
+      if args.isEmpty then .seq #[.call (.ident "growMemViews") #[] false, inner]
+      else inner
+    | _ => inner
+  | _ => inner
+
 mutual
 def transformExprHeapAux (fuel : Nat) (kind : HeapTransformKind) (e : JsExpr) : JsExpr :=
   match fuel with
@@ -56,51 +95,76 @@ def transformExprHeapAux (fuel : Nat) (kind : HeapTransformKind) (e : JsExpr) : 
         .seq #[.call (.ident "growMemViews") #[] false, .ident nm]
       else
         .ident nm
-    | .index (.ident heapNm) idx opt =>
+    | .index obj idx opt =>
       let idx' := transformExprHeapAux fuel kind idx
-      if isEmscriptenHeapName heapNm then
+      match extractEmscriptenHeapView? obj with
+      | some heapNm =>
         match kind with
-        | .unsignPointers => .index (.ident heapNm) (.binary ">>>" idx' (.num 0.0 "0")) opt
-        | .growableHeap => .index (.seq #[.call (.ident "growMemViews") #[] false, .ident heapNm]) idx' opt
-        | .safeHeap =>
-          .index (.ident heapNm) (.call (.ident "SAFE_HEAP_INDEX") #[(false, .ident heapNm), (false, idx'), (false, .str "loading")] false) opt
-        | .asanify =>
-          .index (.ident heapNm) (.call (.ident "_asan_js_check_index") #[(false, .ident heapNm), (false, idx'), (false, .ident "___asan_loadN")] false) opt
+        | .growableHeap =>
+          .index (.seq #[.call (.ident "growMemViews") #[] false, .ident heapNm]) idx' opt
+        | .unsignPointers | .safeHeap | .asanify =>
+          .index obj (wrapHeapIndex kind heapNm idx' false) opt
         | .littleEndianHeap =>
           match littleEndianHelper? heapNm with
           | some (w, loadFn, _) =>
-            .call (.ident loadFn) #[(false, .binary "*" idx' (.num (Float.ofNat w) (toString w)))] false
-          | none => .index (.ident heapNm) idx' opt
-      else
-        .index (.ident heapNm) idx' opt
-    | .assign op (.index (.ident heapNm) idx opt) rhs =>
+            let call := .call (.ident loadFn) #[(false, .binary "*" idx' (.num (Float.ofNat w) (toString w)))] false
+            wrapGrowSeqIfNeeded obj call
+          | none => .index obj idx' opt
+      | none =>
+        .index (transformExprHeapAux fuel kind obj) idx' opt
+    | .assign op (.index obj idx opt) rhs =>
       let idx' := transformExprHeapAux fuel kind idx
       let rhs' := transformExprHeapAux fuel kind rhs
-      if isEmscriptenHeapName heapNm then
+      match extractEmscriptenHeapView? obj with
+      | some heapNm =>
         match kind with
-        | .unsignPointers => .assign op (.index (.ident heapNm) (.binary ">>>" idx' (.num 0.0 "0")) opt) rhs'
-        | .growableHeap => .assign op (.index (.seq #[.call (.ident "growMemViews") #[] false, .ident heapNm]) idx' opt) rhs'
-        | .safeHeap =>
-          .assign op (.index (.ident heapNm) (.call (.ident "SAFE_HEAP_INDEX") #[(false, .ident heapNm), (false, idx'), (false, .str "storing")] false) opt) rhs'
-        | .asanify =>
-          .assign op (.index (.ident heapNm) (.call (.ident "_asan_js_check_index") #[(false, .ident heapNm), (false, idx'), (false, .ident "___asan_storeN")] false) opt) rhs'
+        | .growableHeap =>
+          .assign op (.index (.seq #[.call (.ident "growMemViews") #[] false, .ident heapNm]) idx' opt) rhs'
+        | .unsignPointers | .safeHeap | .asanify =>
+          .assign op (.index obj (wrapHeapIndex kind heapNm idx' true) opt) rhs'
         | .littleEndianHeap =>
           if op == "=" then
             match littleEndianHelper? heapNm with
             | some (w, _, storeFn) =>
-              .call (.ident storeFn) #[(false, .binary "*" idx' (.num (Float.ofNat w) (toString w))), (false, rhs')] false
-            | none => .assign op (.index (.ident heapNm) idx' opt) rhs'
+              let call := .call (.ident storeFn) #[(false, .binary "*" idx' (.num (Float.ofNat w) (toString w))), (false, rhs')] false
+              wrapGrowSeqIfNeeded obj call
+            | none => .assign op (.index obj idx' opt) rhs'
           else
-            .assign op (.index (.ident heapNm) idx' opt) rhs'
-      else
-        .assign op (.index (.ident heapNm) idx' opt) rhs'
+            .assign op (.index obj idx' opt) rhs'
+      | none =>
+        .assign op (.index (transformExprHeapAux fuel kind obj) idx' opt) rhs'
     | .assign op (.ident lhsNm) rhs =>
       let rhs' := transformExprHeapAux fuel kind rhs
       .assign op (.ident lhsNm) rhs'
+    | .update op pre (.index obj idx opt) =>
+      let idx' := transformExprHeapAux fuel kind idx
+      match extractEmscriptenHeapView? obj with
+      | some heapNm =>
+        match kind with
+        | .growableHeap =>
+          .update op pre (.index (.seq #[.call (.ident "growMemViews") #[] false, .ident heapNm]) idx' opt)
+        | .unsignPointers | .safeHeap | .asanify =>
+          .update op pre (.index obj (wrapHeapIndex kind heapNm idx' true) opt)
+        | .littleEndianHeap =>
+          .update op pre (.index obj idx' opt)
+      | none =>
+        .update op pre (.index (transformExprHeapAux fuel kind obj) idx' opt)
     | .call (.member (.ident "Atomics") prop false) args opt =>
       let args' := args.map fun (sp, a) => (sp, transformExprHeapAux fuel kind a)
       if kind == .littleEndianHeap then
         .call (.ident ("LE_ATOMICS_" ++ prop.toUpper)) args' opt
+      else if kind == .asanify || kind == .safeHeap || kind == .unsignPointers then
+        match atomicsHeapAccessIsWrite? prop, args'[0]?, args'[1]? with
+        | some isWrite, some (false, arrExpr), some (false, idxExpr) =>
+          match extractEmscriptenHeapView? arrExpr with
+          | some heapNm =>
+            let wrapped := wrapHeapIndex kind heapNm idxExpr isWrite
+            let args'' := args'.setIfInBounds 1 (false, wrapped)
+            .call (.member (.ident "Atomics") prop false) args'' opt
+          | none =>
+            .call (.member (.ident "Atomics") prop false) args' opt
+        | _, _, _ =>
+          .call (.member (.ident "Atomics") prop false) args' opt
       else
         .call (.member (.ident "Atomics") prop false) args' opt
     | .unary op a => .unary op (transformExprHeapAux fuel kind a)
@@ -110,7 +174,6 @@ def transformExprHeapAux (fuel : Nat) (kind : HeapTransformKind) (e : JsExpr) : 
     | .cond t c a => .cond (transformExprHeapAux fuel kind t) (transformExprHeapAux fuel kind c) (transformExprHeapAux fuel kind a)
     | .seq xs => .seq (xs.map (transformExprHeapAux fuel kind))
     | .member o p opt => .member (transformExprHeapAux fuel kind o) p opt
-    | .index o i opt => .index (transformExprHeapAux fuel kind o) (transformExprHeapAux fuel kind i) opt
     | .call c args opt => .call (transformExprHeapAux fuel kind c) (args.map fun (sp, a) => (sp, transformExprHeapAux fuel kind a)) opt
     | .newExpr c args => .newExpr (transformExprHeapAux fuel kind c) (args.map fun (sp, a) => (sp, transformExprHeapAux fuel kind a))
     | .array xs => .array (xs.map fun (sp, a) => (sp, transformExprHeapAux fuel kind a))
