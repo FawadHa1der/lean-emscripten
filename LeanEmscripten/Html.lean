@@ -9,21 +9,51 @@ import LeanEmscripten.Js.Spec.Escaping
 
 namespace LeanEmscripten
 
-/-- Simple pure-Lean HTML whitespace minifier (collapses inter-tag whitespace). -/
-def minifyHtml (html : String) : String := Id.run do
-  let mut out : Array String := #[]
-  let mut inScriptOrStyle := false
-  for line in html.splitOn "\n" do
-    let t := strTrim line
-    if t.isEmpty then continue
-    let tl := t.toLower
-    if strContainsSubstr tl "<script" || strContainsSubstr tl "<style" then inScriptOrStyle := true
-    if inScriptOrStyle then
-      out := out.push line
+/-- Raw-text element state for `minifyHtml` (`upstream #27600`):
+    `<script>` and `<style>` are tracked independently so `</style` inside `<script>`
+    (or `</script` inside `<style>`) never prematurely exits raw-text preservation, and
+    blank lines inside `<script>` / `<style>` (e.g. JS template literals) are preserved verbatim. -/
+inductive HtmlMinifyState where
+  | normal
+  | inScript
+  | inStyle
+  deriving BEq, Repr, Inhabited
+
+/-- Pure per-line state transition for `minifyHtml` (directly proved in `Proofs/Security.lean`). -/
+def minifyHtmlStep (st : HtmlMinifyState) (line : String) : HtmlMinifyState × Option String :=
+  let t := strTrim line
+  let tl := t.toLower
+  match st with
+  | .inScript =>
+    let nextSt := if strContainsSubstr tl "</script" then .normal else .inScript
+    (nextSt, some line)
+  | .inStyle =>
+    let nextSt := if strContainsSubstr tl "</style" then .normal else .inStyle
+    (nextSt, some line)
+  | .normal =>
+    if t.isEmpty then
+      (.normal, none)
     else
-      out := out.push t
-    if strContainsSubstr tl "</script" || strContainsSubstr tl "</style" then inScriptOrStyle := false
-  return "\n".intercalate out.toList
+      let opensScript := strContainsSubstr tl "<script" && !strContainsSubstr tl "</script"
+      let opensStyle  := !opensScript && strContainsSubstr tl "<style" && !strContainsSubstr tl "</style"
+      let nextSt :=
+        if opensScript then .inScript
+        else if opensStyle then .inStyle
+        else .normal
+      (nextSt, some (if opensScript || opensStyle then line else t))
+
+/-- Pure structural line driver for `minifyHtml` (directly proved in `Proofs/Security.lean`). -/
+def minifyHtmlLines (st : HtmlMinifyState) : List String → List String
+  | [] => []
+  | line :: rest =>
+    match minifyHtmlStep st line with
+    | (st', some kept) => kept :: minifyHtmlLines st' rest
+    | (st', none) => minifyHtmlLines st' rest
+
+/-- Simple pure-Lean HTML whitespace minifier (collapses inter-tag whitespace while preserving
+    `<script>` and `<style>` bodies verbatim, including blank lines and embedded tag text). -/
+def minifyHtml (html : String) : String :=
+  "\n".intercalate (minifyHtmlLines .normal (html.splitOn "\n"))
 
 /--
 Build an inline `<script>...</script>` tag with verified `</script` escaping (#37)

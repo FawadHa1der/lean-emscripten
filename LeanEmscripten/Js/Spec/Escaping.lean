@@ -208,4 +208,38 @@ def splicePlaceholdersSinglePass (template : String) (repls : List (String × St
     chunks := chunks.push (String.ofList litBuf.toList)
   return String.join chunks.toList
 
+-- ============================================================================
+-- HTML5-Safe Binary JS String Encoding (`SINGLE_FILE_BINARY_ENCODE=1`, #27600)
+-- ============================================================================
+
+/-- Pure byte-level character encoder for `SINGLE_FILE_BINARY_ENCODE=1` (`upstream #27600`):
+    Escapes `quoteByte` (`'` or `"`), NUL (`\x00`), CR (`\r`), LF (`\n`), backslash (`\\`),
+    and `<` (`\x3c`) so embedded Wasm JS string literals are NUL-free, single-line, and
+    contain zero `<` characters (eliminating `</script`, `</style`, `<!--`, and `<script`
+    HTML5 script-state hazards while decoding losslessly via `charCodeAt`). -/
+def binaryEncodeByteChars (quoteByte : UInt8) (b : UInt8) : List Char :=
+  if b == quoteByte then ['\\', Char.ofNat quoteByte.toNat]
+  else if b == 0x00 then ['\\', 'x', '0', '0']
+  else if b == 0x0d then ['\\', 'r']
+  else if b == 0x0a then ['\\', 'n']
+  else if b == 0x5c then ['\\', '\\']
+  else if b == 0x3c then ['\\', 'x', '3', 'c']
+  else [Char.ofNat b.toNat]
+
+/-- Pure list-level binary-to-JS-string body encoder (directly proved in `Proofs/Security.lean`). -/
+def binaryEncodeBytesChars (quoteByte : UInt8) (bs : List UInt8) : List Char :=
+  bs.flatMap (binaryEncodeByteChars quoteByte)
+
+/-- Pure JS string-escape decoder for `binaryEncodeByteChars` output (used to prove
+    exact byte-for-byte round-trip recovery in `Proofs/Security.lean`). -/
+def decodeBinaryJsStringChars : List Char → List UInt8
+  | [] => []
+  | '\\' :: 'x' :: '0' :: '0' :: rest => 0x00 :: decodeBinaryJsStringChars rest
+  | '\\' :: 'x' :: '3' :: 'c' :: rest => 0x3c :: decodeBinaryJsStringChars rest
+  | '\\' :: 'r' :: rest => 0x0d :: decodeBinaryJsStringChars rest
+  | '\\' :: 'n' :: rest => 0x0a :: decodeBinaryJsStringChars rest
+  | '\\' :: '\\' :: rest => 0x5c :: decodeBinaryJsStringChars rest
+  | '\\' :: c :: rest => UInt8.ofNat c.toNat :: decodeBinaryJsStringChars rest
+  | c :: rest => UInt8.ofNat c.toNat :: decodeBinaryJsStringChars rest
+
 end LeanEmscripten.Js.Spec
