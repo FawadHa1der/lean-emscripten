@@ -3493,6 +3493,33 @@ def testPr56ReviewFixes (r : TestRunner) : IO Unit := do
   r.check "PR56 R3: tableInitExprs rejects reference to defined (non-imported) global 0"
     (!(Wasm.Spec.validateWasmModule mTblInitDefGlobal).isOk)
 
+  -- Upstream #28658 / #28644: Wasm extended-const expression evaluation in Metadata
+  r.checkEq "metadata#28658: i32.add extended-const evaluates sum"
+    (Wasm.evalConstExpr #[.i32Const 1024, .i32Const 64, .simple 0x6a, .simple 0x0b])
+    (some 1088)
+  r.checkEq "metadata#28658: nested i32.mul + i32.sub evaluates correctly"
+    (Wasm.evalConstExpr #[.i32Const 10, .i32Const 20, .simple 0x6c, .i32Const 8, .simple 0x6b, .simple 0x0b])
+    (some 192)
+  r.checkEq "metadata#28658: Wasm64 PIC global.get + i64.add > 4GB evaluates exact offset"
+    (Wasm.evalConstExpr #[.globalGet 0, .i64Const 0x100000000, .simple 0x7c, .i64Const 96, .simple 0x7c, .simple 0x0b])
+    (some 0x100000060)
+  let extConstMod : Wasm.WasmModule := {
+    imports := #[{ module := "env", field := "__memory_base", desc := .global .i32 false }]
+    globals := #[
+      { valType := .i32, mutable := false, init := #[.globalGet 0, .i32Const 1024, .simple 0x6a, .i32Const 16, .simple 0x6a, .simple 0x0b] }
+    ]
+    exports := #[{ name := "__em_js__hello", kind := .global, index := 1 }]
+    datas := #[{
+      flags := 0, memIdx := 0
+      offsetExpr := some #[.globalGet 0, .i32Const 1024, .simple 0x6a, .simple 0x0b]
+      data := ByteArray.mk (Array.replicate 16 0x41) ++ "()<::>{return 42;}\x00".toUTF8
+    }]
+  }
+  let extMeta := Wasm.extractMetadata extConstMod
+  r.checkEq "metadata#28658: extractMetadata resolves EM_JS string via extended-const global + segment offset"
+    (extMeta.emJsFuncs.get? "hello")
+    (some "()<::>{return 42;}")
+
 def main : IO UInt32 := do
   let r : TestRunner := { passed := ← IO.mkRef 0, failed := ← IO.mkRef 0 }
   testEncodings r
