@@ -3493,6 +3493,39 @@ def testPr56ReviewFixes (r : TestRunner) : IO Unit := do
   r.check "PR56 R3: tableInitExprs rejects reference to defined (non-imported) global 0"
     (!(Wasm.Spec.validateWasmModule mTblInitDefGlobal).isOk)
 
+  -- Upstream #25127 & #22279: SAFE_HEAP supports Memory64, 4GB Wasm32, atomics, and SIMD
+  let mSafe64 : Wasm.WasmModule := {
+    types := #[{ params := #[.i64], results := #[.i32] }, { params := #[.i64, .i32], results := #[] }]
+    funcTypes := #[0, 1]
+    memories := #[{ flags := Wasm.limitsIs64, initial := 1 }]
+    codes := #[
+      { locals := #[], instrs := #[.localGet 0, .memOp 0x28 { align := 2, offset := 4 }, .simple 0x0b] },
+      { locals := #[], instrs := #[.localGet 0, .localGet 1, .memOp 0x36 { align := 2, offset := 8 }, .simple 0x0b] }
+    ]
+  }
+  let mSafe64Out := Wasm.applySafeHeapPass mSafe64
+  r.check "safeHeap#25127: Memory64 module gets safe_check helper appended"
+    (mSafe64Out.codes.size == mSafe64.codes.size + 1)
+  r.check "safeHeap#25127: Memory64 instrumented module passes Wasm 3.0 validator"
+    (Wasm.Spec.validateWasmModule mSafe64Out).isOk
+
+  let mSafeAtomicSimd : Wasm.WasmModule := {
+    types := #[{ params := #[.i32], results := #[.i32] }, { params := #[.i32, .v128], results := #[] }]
+    funcTypes := #[0, 1]
+    memories := #[{ flags := Wasm.limitsHasMax ||| Wasm.limitsShared, initial := 1, maximum := some 2 }]
+    codes := #[
+      { locals := #[], instrs := #[.localGet 0, .atomicMem 0x10 { align := 2, offset := 0 }, .simple 0x0b] },
+      { locals := #[], instrs := #[.localGet 0, .localGet 1, .simdMem 11 { align := 4, offset := 0 }, .simple 0x0b] }
+    ]
+  }
+  let mSafeASOut := Wasm.applySafeHeapPass mSafeAtomicSimd
+  r.check "safeHeap#22279: atomic + SIMD instrumented module passes Wasm 3.0 validator"
+    (Wasm.Spec.validateWasmModule mSafeASOut).isOk
+  r.check "safeHeap#25127: 4GB Wasm32 (65536 pages) top-of-memory access does not wrap/fault"
+    (Wasm.safeHeapAddrCheck false 0xFFFFFFFC 0 4 3 65536 == (true, true))
+  r.check "safeHeap#25127: Memory64 null access segfaults"
+    ((Wasm.safeHeapAddrCheck true 0 0 4 3 16).1 == false)
+
 def main : IO UInt32 := do
   let r : TestRunner := { passed := ← IO.mkRef 0, failed := ← IO.mkRef 0 }
   testEncodings r
